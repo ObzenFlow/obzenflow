@@ -102,10 +102,10 @@ pub fn export_jsonl(run_dir: &Path, output: Option<&Path>) -> Result<(), Journal
 }
 
 /// `inspect` writes a summary of a run to `out`, and then a filtered list of the
-/// stage data journals of the run. The summary gives the state of the run and the
-/// answers of the recorded flow to a plain replay, a plain resume and a rebuild.
-/// It also lists the sink stages that a rebuild can name. `stage` selects one
-/// stage key, and `event_type` selects rows.
+/// stage data journals of the run. The summary gives the state of the run, and it
+/// tells if you can replay the run, resume it or rebuild from it. For a rebuild, the
+/// summary also gives the sink stages that a rebuild of the run can write to. `stage`
+/// selects one stage key, and `event_type` selects rows.
 pub async fn inspect<W: Write>(
     run_dir: &Path,
     stage: Option<&str>,
@@ -254,7 +254,7 @@ async fn verdict(
         Ok(None) if verb == ReplayVerb::Rebuild => {
             let sinks = rebuildable_sinks(&evidence);
             format!(
-                "admitted: {command} --stage <sink>\nsinks: {}",
+                "admitted: {command} --stage <stage>\nsink stages: {}",
                 if sinks.is_empty() {
                     "none".to_string()
                 } else {

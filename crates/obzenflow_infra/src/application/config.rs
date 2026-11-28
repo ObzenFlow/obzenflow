@@ -61,9 +61,11 @@ pub enum OnTerminalArg {
 
 const ADMISSION_TABLE: &str = "\
 Archive admission (the flag is --allow-incomplete-archive)
-Replay uses the named run. Resume and rebuild follow replay and rebuild links
-and read the ancestors that they need to finish reconstruction. Apply each
-column to that run.
+A replay reads the run in its flag. A resume or a rebuild of a replay reads the
+run that the replay read. A resume or a rebuild of a rebuild run reads the run
+that the rebuild run read. A resume or a rebuild also reads each ancestor that
+is necessary to complete the reconstruction. Apply each column to the run that
+the command reads.
 Archive          | --replay-from | --resume-from            | --rebuild-from
 completed, every source finite and ended naturally
                  | admitted      | refused, no work left    | admitted
@@ -79,7 +81,7 @@ ObzenFlow refuses all three verbs for a run that still has a live writer.
 ObzenFlow refuses all three verbs for a flow with a cycle.
 ObzenFlow refuses a resume when the connector of a source cannot continue its recorded input.
 ObzenFlow refuses a rebuild of a sink stage that the run did not record.
-ObzenFlow refuses a rebuild of a stage whose port method is not exactly_once, in this build or in the history of the run.";
+ObzenFlow refuses a rebuild of a sink stage if this build or the history of the run gives its port method a guarantee other than exactly_once.";
 
 #[derive(Parser, Debug, Clone)]
 #[command(about = "ObzenFlow Application", after_long_help = ADMISSION_TABLE)]
@@ -205,10 +207,10 @@ pub struct FlowConfig {
         long,
         conflicts_with = "replay_from",
         requires = "stage",
-        help = "Rebuild the destinations of the named sinks from a recorded run",
-        long_help = "Rebuild the destinations of the named sinks from a recorded run.\n\n\
-            A rebuild reads a run that completed, was cancelled, was interrupted, failed or did \
-            not start. Use --allow-incomplete-archive only to open a run whose system.log is \
+        help = "Rebuild the destinations of the selected sink stages from a recorded run",
+        long_help = "Rebuild the destinations of the selected sink stages from a recorded run.\n\n\
+            A rebuild can read a completed, cancelled, interrupted or failed run, and a run that \
+            did not start. Use --allow-incomplete-archive only to open a run whose system.log is \
             missing.\n\n\
             See Archive admission below."
     )]
@@ -217,7 +219,8 @@ pub struct FlowConfig {
     #[arg(
         long,
         requires = "rebuild_from",
-        help = "Name a sink whose destination the rebuild writes. Repeat the flag for each sink"
+        help = "Select a sink stage whose destination the rebuild writes to. Repeat the flag for \
+                each sink stage"
     )]
     pub stage: Vec<String>,
 
@@ -1208,7 +1211,7 @@ impl FlowConfig {
             {
                 return Err(ConfigError::at(
                     key,
-                    "Do not set it with --rebuild-from. A rebuild is a run of its own.",
+                    "Do not set it with --rebuild-from. A rebuild reads the run that --rebuild-from gives.",
                 ));
             }
         }
@@ -1221,7 +1224,7 @@ impl FlowConfig {
         if verify && rebuild_from.is_some() {
             return Err(ConfigError::at(
                 "archive.verify",
-                "It needs archive.replay_from. A rebuild writes destinations, so verification cannot compare it as a bounded replay.",
+                "Use it only with archive.replay_from. Verification compares only a replay with its source run.",
             ));
         }
 
@@ -1256,7 +1259,7 @@ impl FlowConfig {
         } else if allow_incomplete_archive {
             return Err(ConfigError::at(
                 "archive.allow_incomplete_archive",
-                "It needs archive.replay_from, archive.resume_from or --rebuild-from.",
+                "Use it only with archive.replay_from, archive.resume_from or --rebuild-from.",
             ));
         } else if verify {
             return Err(ConfigError::at(
@@ -2859,9 +2862,9 @@ resume_from = "/tmp/recorded"
             short.contains(&format!("{flag_summary}\n")),
             "expected {flag_summary:?} in {short}"
         );
-        let rebuild_detail = "A rebuild reads a run that completed, was cancelled, was \
-            interrupted, failed or did not start. Use --allow-incomplete-archive only to open a \
-            run whose system.log is missing.";
+        let rebuild_detail = "A rebuild can read a completed, cancelled, interrupted or failed \
+            run, and a run that did not start. Use --allow-incomplete-archive only to open a run \
+            whose system.log is missing.";
         assert!(
             long.contains(rebuild_detail),
             "expected {rebuild_detail:?} in {long}"
@@ -3508,7 +3511,8 @@ port = "abc"
                 (true, false, false) => format!("ObzenFlow refuses a replay when {subject}."),
                 (false, false, true) => format!("ObzenFlow refuses a rebuild of {subject}."),
                 (replay, resume, rebuild) => panic!(
-                    "{subject}: replay {replay}, resume {resume}, rebuild {rebuild} has no line"
+                    "{subject}: the table has no line for replay {replay}, resume {resume} and \
+                     rebuild {rebuild}"
                 ),
             }
         }
@@ -3547,11 +3551,15 @@ port = "abc"
 
             let mut lines = vec![
                 "Archive admission (the flag is --allow-incomplete-archive)".to_string(),
-                "Replay uses the named run. Resume and rebuild follow replay and rebuild links"
+                "A replay reads the run in its flag. A resume or a rebuild of a replay reads the"
                     .to_string(),
-                "and read the ancestors that they need to finish reconstruction. Apply each"
+                "run that the replay read. A resume or a rebuild of a rebuild run reads the run"
                     .to_string(),
-                "column to that run.".to_string(),
+                "that the rebuild run read. A resume or a rebuild also reads each ancestor that"
+                    .to_string(),
+                "is necessary to complete the reconstruction. Apply each column to the run that"
+                    .to_string(),
+                "the command reads.".to_string(),
                 "Archive          | --replay-from | --resume-from            | --rebuild-from"
                     .to_string(),
             ];
@@ -3606,8 +3614,8 @@ port = "abc"
                 },
             ));
             lines.push(check_line(
-                "a stage whose port method is not exactly_once, in this build or in the history \
-                 of the run",
+                "a sink stage if this build or the history of the run gives its port method a \
+                 guarantee other than exactly_once",
                 &archive(ArchiveStatus::Cancelled, finished()),
                 &continuing,
                 "totals_report",

@@ -336,7 +336,7 @@ fn set_aside_tail(file: &mut File, path: &Path, length: u64) -> Result<(), Effec
         .and_then(|()| file.sync_all())
         .map_err(|error| io_failure(path, error))?;
     tracing::warn!(
-        "the CSV register moved the bytes after offset {length} of {} into {}. Before this write, the history of this run records {length} bytes of this file.",
+        "The CSV sink moved the bytes after offset {length} of {} into {}. The history of this run records {length} bytes of this file before this write.",
         path.display(),
         damage.display()
     );
@@ -397,7 +397,10 @@ fn poisoned_lock() -> EffectError {
 
 fn io_failure(path: &Path, error: io::Error) -> EffectError {
     EffectError::DestinationUnwritable {
-        message: format!("CSV register {} failed: {error}", path.display()),
+        message: format!(
+            "An I/O call of the CSV sink failed on {} ({error}).",
+            path.display()
+        ),
     }
 }
 
@@ -933,7 +936,7 @@ mod tests {
         {
             let error = OpenRegister::open(&layout(&path), recorded, continues_history)
                 .err()
-                .expect("a directory at the register's path is refused");
+                .expect("the register refuses a directory at its file path");
             assert!(
                 matches!(&error, EffectError::DestinationUnwritable { message }
                     if message.starts_with("The CSV sink cannot open")),
@@ -962,7 +965,7 @@ mod tests {
         .unwrap();
         let error = OpenRegister::open(&layout(&path), Some(&recorded), true)
             .err()
-            .expect("a set-aside that cannot create its damage file is refused");
+            .expect("the register stops when it cannot create its damage file");
         assert!(
             matches!(error, EffectError::DestinationUnwritable { .. }),
             "{error}"
@@ -983,7 +986,7 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         let error = OpenRegister::open(&layout(&path), Some(&recorded), true)
             .err()
-            .expect("a removed file is refused");
+            .expect("the register refuses a removed file");
         assert!(
             matches!(error, EffectError::DestinationChanged { .. }),
             "{error}"

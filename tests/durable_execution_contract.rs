@@ -4396,7 +4396,7 @@ mod payment_demo {
                  recording at input ",
                 cancelled.display()
             )) && log.contains(&format!(
-                "Resume {} to finish this run's work.",
+                "Resume {} to complete the work of this run.",
                 head.display()
             )),
             "{name}: the stop names the stage and the resume: {log}"
@@ -5838,14 +5838,12 @@ mod flash_sale {
         let output = read_log(&log);
         let remedy = output
             .lines()
-            .find(|line| line.starts_with("To continue this run, restore what "))
+            .find(|line| line.starts_with("To continue this run, make the build"))
             .unwrap_or_else(|| panic!("{name}: the failure names its remedy: {output}"));
         let dir_name = |run: &Path| run.file_name().unwrap().to_string_lossy().into_owned();
         assert!(
-            remedy.contains(&format!(
-                "{} recorded. Then add --resume-from ",
-                dir_name(&killed)
-            )) && remedy.ends_with(&format!("{}.", dir_name(&refused))),
+            remedy.contains(&format!("{}. Then add --resume-from ", dir_name(&killed)))
+                && remedy.ends_with(&format!("{}.", dir_name(&refused))),
             "{name}: {remedy}"
         );
 
@@ -6921,12 +6919,12 @@ mod at_most_once {
         assert_eq!(
             read_lines::<String>(&partner_log(&scenario)),
             acted,
-            "the partner gets no call"
+            "the partner receives no call"
         );
         let output = read_log(&log);
         assert!(
-            output.contains("because its port method declares at_most_once, not exactly_once.")
-                && output.contains("Restore what 'partner' wrote from your own copy."),
+            output.contains("because its port method declares at_most_once.")
+                && output.contains("Restore the destination of 'partner' from a copy."),
             "{output}"
         );
     }
@@ -7596,7 +7594,7 @@ mod csv_register {
         let output = read_log(&log);
         let remedy = output
             .lines()
-            .find(|line| line.starts_with("To continue this run, restore what "))
+            .find(|line| line.starts_with("To continue this run, make the build"))
             .unwrap_or_else(|| panic!("missing recovery instructions: {output}"));
         assert!(
             remedy.contains(&flow_id(&run)) && remedy.ends_with(&format!("{}.", flow_id(&refused))),
@@ -7653,7 +7651,7 @@ mod csv_register {
     fn run_files(run: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
         std::fs::read_dir(run)
             .expect("read the run directory")
-            .map(|entry| entry.expect("a run file").path())
+            .map(|entry| entry.expect("the run directory lists a file").path())
             .filter(|path| path.is_file())
             .map(|path| {
                 let bytes = std::fs::read(&path).expect("read a run file");
@@ -7689,16 +7687,16 @@ mod csv_register {
         let output = read_log(&log);
         let remedy = output
             .lines()
-            .find(|line| line.starts_with("To continue this run, restore what "))
-            .unwrap_or_else(|| panic!("missing recovery instructions: {output}"));
+            .find(|line| line.starts_with("To continue this run, make the build"))
+            .unwrap_or_else(|| panic!("the output contains no recovery line: {output}"));
         assert!(
             remedy.contains(&format!(
-                ", or rebuild register with --rebuild-from {} --stage register. Then add \
-                 --resume-from {}.",
+                " To restore the destination of register, you can also start the flow with \
+                 --rebuild-from {} --stage register. Then add --resume-from {}.",
                 refused.display(),
                 refused.display()
             )),
-            "the footer names both remedies with no flag: {remedy}"
+            "the footer contains the restore and the rebuild with no flag: {remedy}"
         );
         assert!(!remedy.contains("--allow-incomplete-archive"), "{remedy}");
         (killed, refused)
@@ -7726,16 +7724,16 @@ mod csv_register {
         let output = read_log(&log);
         let remedy = output
             .lines()
-            .find(|line| line.starts_with("To continue this run, restore what "))
-            .unwrap_or_else(|| panic!("missing recovery instructions: {output}"));
+            .find(|line| line.starts_with("To continue this run, make the build"))
+            .unwrap_or_else(|| panic!("the output contains no recovery line: {output}"));
         assert!(
             remedy.contains(&format!(
-                ", or rebuild register with --rebuild-from {} --stage register. Then add \
-                 --resume-from {}.",
+                " To restore the destination of register, you can also start the flow with \
+                 --rebuild-from {} --stage register. Then add --resume-from {}.",
                 refused.display(),
                 refused.display()
             )),
-            "the footer names both remedies with no flag: {remedy}"
+            "the footer contains the restore and the rebuild with no flag: {remedy}"
         );
         assert!(!remedy.contains("--allow-incomplete-archive"), "{remedy}");
 
@@ -7780,7 +7778,7 @@ mod csv_register {
         assert_eq!(
             manifest["recorded_flow_id"],
             Archive::read(&killed).await.manifest()["recorded_flow_id"],
-            "the rebuild mints identities in the recorded run's namespace"
+            "the rebuild makes its identities in the namespace of the recorded run"
         );
         assert_eq!(
             manifest["rebuild"]["stages"],
@@ -7794,8 +7792,8 @@ mod csv_register {
         let output = read_log(&log);
         assert!(
             output.contains(
-                "The recording has a result for 2 calls of register. The rebuild made these \
-                 calls again."
+                "The recording contains an outcome for 2 calls of register. The rebuild made \
+                 these calls again."
             ),
             "{output}"
         );
@@ -7809,7 +7807,7 @@ mod csv_register {
         );
         assert!(
             damage_files(&scenario).is_empty(),
-            "neither the rebuild of a missing file nor the resume moves bytes aside"
+            "the rebuild and the resume move no bytes into a damage file"
         );
         assert_eq!(
             decided(&scenario),
@@ -7852,7 +7850,7 @@ mod csv_register {
         assert_eq!(
             std::fs::read(&file).unwrap(),
             recorded,
-            "the register holds the bytes of the history's last recorded write"
+            "the register file contains the bytes of the last write that the history recorded"
         );
         assert_eq!(
             Archive::read(&rebuilt).await.status(),
@@ -7890,11 +7888,14 @@ mod csv_register {
         );
         let rebuilt = child.run().await;
         let log = child.log.clone();
-        assert!(!child.exit().await.success(), "the rebuild stops by itself");
+        assert!(
+            !child.exit().await.success(),
+            "the rebuild stops without a signal from the test"
+        );
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
             payment_rows(&ORDERS[..1]),
-            "the register makes again only the call whose input came before the hold"
+            "the register makes again only the call of the input before the held input"
         );
         assert_eq!(gateway_calls(&scenario).len(), calls);
         let archive = Archive::read(&rebuilt).await;
@@ -7925,8 +7926,10 @@ mod csv_register {
             log_tail(&log)
         );
         assert!(
-            read_log(&log)
-                .contains("The destination holds only what this rebuild wrote before it stopped."),
+            read_log(&log).contains(
+                "The destination contains only the data that this rebuild wrote before it \
+                     stopped."
+            ),
             "{}",
             log_tail(&log)
         );
@@ -7962,7 +7965,7 @@ mod csv_register {
         assert_eq!(
             damage_files(&scenario),
             [damage],
-            "the resume moves nothing aside"
+            "the resume moves no bytes into a damage file"
         );
     }
 
@@ -7991,7 +7994,7 @@ mod csv_register {
         let rebuilt = std::fs::canonicalize(&rebuilt).unwrap();
         assert!(
             output.contains(&format!(
-                "Resuming {}, the run that {} rebuilt.",
+                "This resume continues {}, the run that {} read.",
                 refused.display(),
                 rebuilt.display()
             )),
@@ -8051,7 +8054,10 @@ mod csv_register {
             )),
             "{output}"
         );
-        assert!(!file.exists(), "a refused rebuild writes no register");
+        assert!(
+            !file.exists(),
+            "a refused rebuild does not write the register file"
+        );
         assert_eq!(
             inspected_verdict(&inspected(&killed), "rebuild:"),
             format!(
@@ -8092,7 +8098,7 @@ mod csv_register {
         assert!(!child.exit().await.success());
         let held = std::fs::read(&file).unwrap();
         let lock = std::fs::File::open(&file).unwrap();
-        lock.try_lock().expect("the test holds the register");
+        lock.try_lock().expect("the test locks the register file");
         let child = Child::spawn(&scenario, resume(&killed), None);
         let refused = child.run().await;
         let log = child.log.clone();
@@ -8100,7 +8106,7 @@ mod csv_register {
         assert_eq!(
             std::fs::read(&file).unwrap(),
             held,
-            "a held file keeps its bytes"
+            "a locked file keeps its bytes"
         );
         let output = read_log(&log);
         assert!(

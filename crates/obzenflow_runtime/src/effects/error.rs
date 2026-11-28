@@ -16,9 +16,9 @@ pub enum EffectError {
     #[error("{message}")]
     DestinationChanged { message: String },
 
-    /// This run cannot write to the destination. This error does not show a
-    /// change to the destination. The stage stops before the call settles, so a
-    /// later run makes the call.
+    /// A system returns `DestinationUnwritable` when the run cannot write to the
+    /// destination. The runtime records no outcome and stops the stage, so a later
+    /// run makes the call.
     #[error("{message}")]
     DestinationUnwritable { message: String },
 

@@ -422,9 +422,8 @@ pub enum TransformState<H> {
     /// All events processed, EOF forwarded downstream
     Drained,
 
-    /// The stage reached the end of its recording in a rebuild. It wrote a
-    /// truncated end after its committed output. It reads no more input until
-    /// the pipeline cancels it.
+    /// In a rebuild, the stage holds an input whose call has no recorded outcome.
+    /// It wrote a truncated end and waits for the pipeline to cancel it.
     Held,
 
     /// Unrecoverable error occurred
@@ -566,7 +565,7 @@ pub enum TransformEvent<H> {
     /// Every input from inside the cycle reached its end
     CycleClosed,
 
-    /// A rebuild reached the end of the recording of this stage.
+    /// In a rebuild, a call of the stage has no recorded outcome.
     RecordingEnded,
 
     /// Unrecoverable error occurred
@@ -1229,7 +1228,7 @@ impl<H: UnifiedTransformHandler + Send + Sync + 'static> TransformAction<H> {
                 }
                 tracing::info!(
                     stage_name = %ctx.stage_name,
-                    "{} holds an input that its recording does not answer",
+                    "The stage {} holds an input whose call has no recorded outcome",
                     ctx.stage_label()
                 );
                 Ok(())

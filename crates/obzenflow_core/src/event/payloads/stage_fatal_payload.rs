@@ -49,8 +49,9 @@ pub enum StageFatalReason {
     UnusedFactHistory,
     /// The destination cannot continue from its last recorded state.
     DestinationChanged,
-    /// This run cannot write to the destination. This stop does not show a
-    /// change to the destination.
+    /// The run cannot write to the destination, so the stage stops before the
+    /// call settles. [`StageFatalReason::departs_from_archive`] returns `false` for
+    /// this reason.
     DestinationUnwritable,
     ConfigurationInvariant,
     EffectTargetAssertionMismatch,

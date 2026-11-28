@@ -786,18 +786,18 @@ fn banner_followed_link_names_link_kind() {
     let rebuild = Path::new("/runs/b");
     assert_eq!(
         followed_link_line(ReplayVerb::Resume, opened, requested, None),
-        "Resuming /runs/r1, the run that runs/p replays."
+        "This resume continues /runs/r1, the run that runs/p replays."
     );
     assert_eq!(
         followed_link_line(ReplayVerb::Rebuild, opened, requested, None),
-        "Rebuilding from /runs/r1, the run that runs/p replays."
+        "This rebuild reads /runs/r1, the run that runs/p replays."
     );
     assert_eq!(
         followed_link_line(ReplayVerb::Resume, opened, requested, Some(rebuild)),
-        "Resuming /runs/r1, the run that /runs/b rebuilt."
+        "This resume continues /runs/r1, the run that /runs/b read."
     );
     assert_eq!(
         followed_link_line(ReplayVerb::Rebuild, opened, requested, Some(rebuild)),
-        "Rebuilding from /runs/r1, the run that /runs/b rebuilt."
+        "This rebuild reads /runs/r1, the run that /runs/b read."
     );
 }

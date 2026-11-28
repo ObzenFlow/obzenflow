@@ -1408,7 +1408,7 @@ mod tests {
             .unwrap();
         assert!(
             ended.try_recv().is_err(),
-            "the hold is reported after the end"
+            "the stage reports that it holds an input after it writes its end"
         );
         StatefulAction::<Total>::ReportHold
             .execute_resources(resources)
@@ -1431,7 +1431,7 @@ mod tests {
                 .await
                 .unwrap()
                 .is_empty(),
-            "a hold records no failure"
+            "a held stage records no failure"
         );
     }
 

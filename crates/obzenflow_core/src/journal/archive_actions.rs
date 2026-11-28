@@ -2,13 +2,8 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! `archive_actions` admits a replay, a resume or a rebuild of a run, with or
-//! without a warning, or refuses it. It uses the archive evidence of the run and
-//! the flow evidence. [`decide`] first checks the flow for a cycle, and then
-//! checks for a live writer. For a resume, it then checks the no-work-left row
-//! and the sources. For a rebuild, it then checks each named sink stage and
-//! admits every archive row. It checks the archive rows of a replay and a resume
-//! last.
+//! `archive_actions` contains [`decide`], which admits or refuses a replay, a resume
+//! or a rebuild of a recorded run.
 
 use super::archive::EffectGuarantee;
 use super::ArchiveStatus;
@@ -17,7 +12,7 @@ use crate::source::{ResumeRefusal, SourceContinuation};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-/// `ReplayVerb` is the archive verb that an operator gives for a recorded run.
+/// `ReplayVerb` tells if an operator replays, resumes or rebuilds from a recorded run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplayVerb {
     /// `Replay` reconstructs a bounded recording and drains at its end.
@@ -25,14 +20,14 @@ pub enum ReplayVerb {
     /// `Resume` resumes a recorded run from the last fact that it committed. The
     /// new run catches up on the recording and then continues with live work.
     Resume,
-    /// `Rebuild` reconstructs a recorded run and writes the destinations of the
-    /// sink stages that the operator names. It answers every other effect from
-    /// the recording.
+    /// `Rebuild` reconstructs a recorded run and writes again only to the
+    /// destinations of the sink stages that the operator selects.
     Rebuild,
 }
 
 impl ReplayVerb {
-    /// `word` returns the verb as operators write it, for example `rebuild`.
+    /// `word` returns the word of the verb in its flag, for example `rebuild` in
+    /// `--rebuild-from`.
     pub const fn word(self) -> &'static str {
         match self {
             Self::Replay => "replay",
@@ -68,8 +63,7 @@ pub enum FailureEvidence {
     DepartedFromArchive,
 }
 
-/// `ArchiveEvidence` holds what an archive records about its status, live
-/// writers, sources, sinks and guarantees, and about how a failed resume failed.
+/// `ArchiveEvidence` contains what [`decide`] reads from an archive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchiveEvidence {
     pub status: ArchiveStatus,
@@ -133,7 +127,7 @@ pub enum ArchiveRefusal {
     NotStarted {
         run: PathBuf,
     },
-    /// The flow has a cycle. `members` names the stages on that cycle.
+    /// The flow has a cycle through the stages in `members`.
     Cycle {
         verb: ReplayVerb,
         run: PathBuf,
@@ -144,8 +138,8 @@ pub enum ArchiveRefusal {
         run: PathBuf,
         refusals: Vec<(String, ResumeRefusal)>,
     },
-    /// A rebuild cannot call one or more of the sink stages that it names.
-    /// `sinks` lists the sink stages that the run recorded.
+    /// A rebuild cannot call the port methods of one or more selected sink stages.
+    /// `sinks` contains the sink stages that the run recorded.
     Destinations {
         run: PathBuf,
         refusals: Vec<(String, DestinationRefusal)>,
@@ -153,15 +147,17 @@ pub enum ArchiveRefusal {
     },
 }
 
-/// `DestinationRefusal` tells why a rebuild cannot call a named sink stage.
+/// `DestinationRefusal` tells why a rebuild cannot call the port method of a selected
+/// sink stage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DestinationRefusal {
-    /// The run's manifest does not list the stage as a sink stage.
+    /// The run did not record the stage as a sink stage.
     Unrecorded,
-    /// This build's port method declares a guarantee other than `exactly_once`.
+    /// In this build, the port method of the stage declares `guarantee`, which is
+    /// not `exactly_once`.
     Declares { guarantee: EffectGuarantee },
-    /// The history recorded the stage's calls under a guarantee other than
-    /// `exactly_once`.
+    /// The history of the run recorded the calls of the stage with `guarantee`,
+    /// which is not `exactly_once`.
     Recorded { guarantee: EffectGuarantee },
 }
 
@@ -249,8 +245,7 @@ impl fmt::Display for ArchiveWarning {
 }
 
 /// `decide` admits `verb` over `run`, with or without a warning, or refuses it.
-/// `stages` names the sink stages of a rebuild, and a replay or a resume names
-/// none.
+/// `stages` contains the sink stages that the operator selects for a rebuild.
 pub fn decide(
     verb: ReplayVerb,
     run: &Path,
@@ -353,6 +348,9 @@ fn quoted_list(names: &[String]) -> String {
     }
 }
 
+const EXACTLY_ONCE_RULE: &str = "A rebuild calls only a port method whose guarantee is \
+                                 exactly_once in this build and in the history of the run.";
+
 fn destinations_refusal(
     run: &Path,
     refusals: &[(String, DestinationRefusal)],
@@ -373,12 +371,12 @@ fn destinations_refusal(
             ),
             DestinationRefusal::Declares { guarantee } => format!(
                 "ObzenFlow cannot rebuild '{stage}' from {}, because its port method declares \
-                 {guarantee}, not exactly_once.",
+                 {guarantee}. {EXACTLY_ONCE_RULE}",
                 run.display()
             ),
             DestinationRefusal::Recorded { guarantee } => format!(
                 "ObzenFlow cannot rebuild '{stage}' from {}, because the history of {} recorded \
-                 its calls under {guarantee}, not exactly_once.",
+                 its calls with the guarantee {guarantee}. {EXACTLY_ONCE_RULE}",
                 run.display(),
                 run.display()
             ),
@@ -850,7 +848,8 @@ mod tests {
         assert_eq!(
             refusal.to_string(),
             "ObzenFlow cannot rebuild 'case_register' from /runs/r1, because its port method \
-             declares at_most_once, not exactly_once."
+             declares at_most_once. A rebuild calls only a port method whose guarantee is \
+             exactly_once in this build and in the history of the run."
         );
     }
 
@@ -871,7 +870,8 @@ mod tests {
         assert_eq!(
             refusal.to_string(),
             "ObzenFlow cannot rebuild 'totals_report' from /runs/r1, because its port method \
-             declares at_least_once, not exactly_once."
+             declares at_least_once. A rebuild calls only a port method whose guarantee is \
+             exactly_once in this build and in the history of the run."
         );
     }
 
@@ -886,7 +886,9 @@ mod tests {
         assert_eq!(
             refusal.to_string(),
             "ObzenFlow cannot rebuild 'case_register' from /runs/r1, because the history of \
-             /runs/r1 recorded its calls under at_most_once, not exactly_once."
+             /runs/r1 recorded its calls with the guarantee at_most_once. A rebuild calls only a \
+             port method whose guarantee is exactly_once in this build and in the history of the \
+             run."
         );
     }
 

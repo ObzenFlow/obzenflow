@@ -80,9 +80,11 @@ pub enum ReplayError {
     /// A torn resumed run merges with the archive it resumed from, which is
     /// missing or unreadable (FLOWIP-134i B6).
     #[error(
-        "ObzenFlow cannot {} {}. Its reconstruction did not complete, and the archive that it \
-         resumed from, {}, is missing.",
+        "ObzenFlow cannot {} {}, because its ancestor {} is missing. {} did not complete its \
+         reconstruction, so ObzenFlow must also read {}.",
         .verb.phrase(),
+        .archive.display(),
+        .ancestor.display(),
         .archive.display(),
         .ancestor.display()
     )]
@@ -93,9 +95,11 @@ pub enum ReplayError {
     },
 
     #[error(
-        "ObzenFlow cannot {} {}. Its reconstruction did not complete, and ObzenFlow cannot read \
-         the archive that it resumed from, {}. {}",
+        "ObzenFlow cannot {} {}, because ObzenFlow cannot read its ancestor {}. {} did not \
+         complete its reconstruction, so ObzenFlow must also read {}. {}",
         .verb.phrase(),
+        .archive.display(),
+        .ancestor.display(),
         .archive.display(),
         .ancestor.display(),
         .source
@@ -109,9 +113,11 @@ pub enum ReplayError {
 
     /// The ancestor that a torn resumed run merges with has no `system.log`.
     #[error(
-        "ObzenFlow cannot {} {}. Its reconstruction did not complete, and the archive that it \
-         resumed from, {}, has no system.log.",
+        "ObzenFlow cannot {} {}, because its ancestor {} has no system.log. {} did not complete \
+         its reconstruction, so ObzenFlow must also read {}.",
         .verb.phrase(),
+        .archive.display(),
+        .ancestor.display(),
         .archive.display(),
         .ancestor.display()
     )]
@@ -124,12 +130,13 @@ pub enum ReplayError {
 
     /// A torn resumed run's source records are not a prefix of its ancestor's.
     #[error(
-        "ObzenFlow cannot {} {}. Its reconstruction did not complete, and the archive that it \
-         resumed from, {}, disagrees with it at source '{}'.",
+        "ObzenFlow cannot {} {}, because source '{}' has different records in {} and in its \
+         ancestor {}.",
         .verb.phrase(),
         .archive.display(),
-        .ancestor.display(),
-        .stage_key
+        .stage_key,
+        .archive.display(),
+        .ancestor.display()
     )]
     AncestorDisagrees {
         verb: ReplayVerb,
@@ -140,8 +147,7 @@ pub enum ReplayError {
 
     /// Archives of one merged lineage record different identity namespaces.
     #[error(
-        "ObzenFlow cannot {} {}. Its reconstruction did not complete, and the archive that it \
-         resumed from, {}, records a different identity namespace.",
+        "ObzenFlow cannot {} {}, because its ancestor {} records a different identity namespace.",
         .verb.phrase(),
         .archive.display(),
         .ancestor.display()
@@ -152,8 +158,8 @@ pub enum ReplayError {
         ancestor: PathBuf,
     },
 
-    /// Another run resumed this run. A resume or a rebuild starts only from the
-    /// head of a history.
+    /// Another run resumed the archive. A resume or a rebuild starts only from
+    /// the head of a history.
     #[error(
         "ObzenFlow cannot {} {}, because another run resumed it. {} is the head of this history.",
         .verb.phrase(),
@@ -175,8 +181,9 @@ pub enum ReplayError {
 
     /// A resumed run whose parent carries no claim never took it over (B12).
     #[error(
-        "ObzenFlow cannot {} {}, because it stopped before it took over {}.",
+        "ObzenFlow cannot {} {}, because {} stopped before it continued {}.",
         .verb.phrase(),
+        .archive.display(),
         .archive.display(),
         .parent.display()
     )]
@@ -188,11 +195,12 @@ pub enum ReplayError {
 
     /// A resumed run that lost its parent's claim to another run (B12).
     #[error(
-        "ObzenFlow cannot {} {}, because {} continued {} and this run did not.",
+        "ObzenFlow cannot {} {}, because {} continued {}, and {} did not.",
         .verb.phrase(),
         .archive.display(),
         .head.display(),
-        .parent.display()
+        .parent.display(),
+        .archive.display()
     )]
     ContinuedByAnother {
         verb: ReplayVerb,
@@ -211,8 +219,10 @@ pub enum ReplayError {
 
     /// Resuming a replay resumes the run it reproduces, which is missing (B13).
     #[error(
-        "ObzenFlow cannot {} {}, because the run that it replays, {}, is missing.",
+        "ObzenFlow cannot {} {}, because {} is missing. {} is a replay of {}.",
         .verb.phrase(),
+        .replay.display(),
+        .replayed.display(),
         .replay.display(),
         .replayed.display()
     )]
@@ -222,10 +232,12 @@ pub enum ReplayError {
         replayed: PathBuf,
     },
 
-    /// A rebuild run's link leads to the run that it rebuilt, which is missing.
+    /// The archive is a rebuild run, and the run that it read is missing.
     #[error(
-        "ObzenFlow cannot {} {}, because the run that it rebuilt, {}, is missing.",
+        "ObzenFlow cannot {} {}, because {} is missing. {} is a rebuild run that read {}.",
         .verb.phrase(),
+        .rebuild.display(),
+        .rebuilt.display(),
         .rebuild.display(),
         .rebuilt.display()
     )]
@@ -324,8 +336,8 @@ pub trait ReplayArchive: Send + Sync {
         None
     }
 
-    /// `recorded_guarantees` returns the guarantees that the manifest of the
-    /// archive records for a stage.
+    /// `recorded_guarantees` returns the guarantees that the run manifest records for
+    /// the calls of a stage.
     fn recorded_guarantees(&self, _: &str) -> Vec<super::manifest::EffectGuarantee> {
         Vec::new()
     }

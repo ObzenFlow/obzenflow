@@ -2,16 +2,15 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! `execution` holds the execution modes of a live run, a replay, a resume and
-//! a rebuild.
+//! `execution` gives the runtime a strategy for each run mode.
 //!
 //! At startup, [`RuntimeExecution`] selects a strategy from the operator's
 //! [`RuntimeMode`]. [`Live`](RuntimeMode::Live) processes new work.
 //! [`Replay`](RuntimeMode::Replay) reconstructs the recording and drains at its
 //! end. [`Resume`](RuntimeMode::Resume) catches up to the recorded position
 //! for each stage, then continues live. [`Rebuild`](RuntimeMode::Rebuild)
-//! reconstructs the recording and calls again only the recorded successes of
-//! the sink stages that the operator names.
+//! reconstructs the recording and writes again only to the destinations of the
+//! sink stages that the operator selects.
 
 use crate::metrics::observations::ObservationRegistry;
 use obzenflow_core::event::observability::ObservationRecorder;
@@ -39,8 +38,8 @@ pub enum RuntimeMode {
     /// `Resume` resumes a recorded run from the last fact that it committed. The
     /// new run catches up on the recording and then continues with live work.
     Resume,
-    /// `Rebuild` reconstructs a recording and calls again the recorded successes
-    /// of the sink stages in `stages`.
+    /// `Rebuild` reconstructs a recording and writes again only to the
+    /// destinations of the sink stages in `stages`.
     Rebuild { stages: Vec<StageId> },
 }
 
@@ -112,14 +111,15 @@ pub enum UnrecordedEffect {
     RecordingEnded,
 }
 
-/// `RecordedSuccess` tells what a cursor whose recording holds a success means
-/// at a position.
+/// `RecordedSuccess` tells what the effect runtime does at a position with a
+/// call whose recorded outcome is a success.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordedSuccess {
-    /// The position answers the call from its record.
+    /// The runtime returns the recorded outcome to the stage and does not call the
+    /// system.
     Reproduce,
-    /// The position makes the call again and compares its request and its reply
-    /// with the record.
+    /// The runtime calls the system again and compares the request and the reply
+    /// with the recorded call.
     Execute,
 }
 
@@ -169,8 +169,8 @@ pub trait ExecutionStrategy: std::fmt::Debug + Send + Sync {
     /// continues past the cursor.
     fn missing_outcome(&self, at: ExecutionPosition, recording: StageRecording)
         -> UnrecordedEffect;
-    /// `recorded_success` tells what a cursor whose recording holds a success
-    /// means at this position.
+    /// `recorded_success` tells what the effect runtime does at this position with
+    /// a call whose recorded outcome is a success.
     fn recorded_success(&self, _at: ExecutionPosition) -> RecordedSuccess {
         RecordedSuccess::Reproduce
     }
@@ -825,8 +825,8 @@ impl RuntimeExecution {
         self.strategy.missing_outcome(at, recording)
     }
 
-    /// `recorded_success` tells what a cursor whose recording holds a success
-    /// means at this position.
+    /// `recorded_success` tells what the effect runtime does at this position with
+    /// a call whose recorded outcome is a success.
     pub fn recorded_success(&self, at: ExecutionPosition) -> RecordedSuccess {
         self.strategy.recorded_success(at)
     }
@@ -1172,7 +1172,10 @@ mod tests {
                 control.record_hold();
             }
             control.record_share_end(case_register);
-            assert!(ended.try_recv().is_err(), "a named sink has not ended");
+            assert!(
+                ended.try_recv().is_err(),
+                "a selected sink stage did not reach its share end"
+            );
             control.record_share_end(unopened_alerts);
             if !hold_first {
                 assert!(ended.try_recv().is_err(), "no stage holds yet");
@@ -1181,7 +1184,10 @@ mod tests {
             assert!(ended.try_recv().is_ok());
             control.record_hold();
             control.record_share_end(case_register);
-            assert!(ended.try_recv().is_err(), "the pipeline is told once");
+            assert!(
+                ended.try_recv().is_err(),
+                "the rebuild tells the pipeline one time"
+            );
         }
     }
 

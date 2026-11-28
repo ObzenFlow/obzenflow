@@ -1952,9 +1952,8 @@ pub fn validate_stage_typing_metadata(
     Ok(())
 }
 
-/// `archive_flow_evidence` returns the facts that archive admission reads from
-/// the flow itself. These facts are the cycle members, the declared continuation
-/// of each source and the guarantees of each effectful stage.
+/// `archive_flow_evidence` returns the evidence that archive admission reads
+/// from the flow.
 pub fn archive_flow_evidence(
     topology: &obzenflow_topology::Topology,
     descriptors: &HashMap<String, Box<dyn StageDescriptor>>,

@@ -99,8 +99,8 @@ pub enum ApplicationError {
     /// A replay refused before any work, printed verbatim.
     ReplayRefused(String),
 
-    /// ObzenFlow refused a rebuild before the rebuild started. The error shows
-    /// only the text of the refusal.
+    /// ObzenFlow refused a rebuild before the rebuild created its run directory.
+    /// `Display` prints only the text of the refusal.
     RebuildRefused(String),
 
     /// Other error
@@ -276,12 +276,16 @@ fn refusal_text(refusal: &ArchiveRefusal) -> String {
             verb: ReplayVerb::Rebuild,
             members,
             run,
-        } => format!(
-            "--rebuild-from does not support cyclic topologies; cycle members: {}\nTo read \
-             this run without rebuilding from it, run: obzenflow show {}",
-            members.join(", "),
-            shell_path(run)
-        ),
+        } => {
+            let quoted: Vec<String> = members.iter().map(|member| format!("'{member}'")).collect();
+            format!(
+                "ObzenFlow cannot rebuild from {}, because the flow has a cycle through {}.\nTo \
+                 read this run, use obzenflow show {}.",
+                run.display(),
+                super::presentation::and_list(&quoted),
+                shell_path(run)
+            )
+        }
         ArchiveRefusal::StillRunning { verb, .. } => {
             format!(
                 "{refusal}\nStop the run. Then {} it again.",
@@ -314,12 +318,12 @@ fn refusal_text(refusal: &ArchiveRefusal) -> String {
                 };
                 let remedy = match destination {
                     DestinationRefusal::Unrecorded => {
-                        "To write a destination that the run did not write, start a new run. A \
-                         new run makes every effect call again."
+                        "Start a new run to write to that destination. A new run makes every \
+                         effect call again."
                             .to_string()
                     }
                     DestinationRefusal::Declares { .. } | DestinationRefusal::Recorded { .. } => {
-                        format!("Restore what '{stage}' wrote from your own copy.")
+                        format!("Restore the destination of '{stage}' from a copy.")
                     }
                 };
                 format!("{cause}\n{remedy}")
@@ -404,9 +408,12 @@ pub(crate) fn replay_error_text(error: &ReplayError) -> String {
             ancestor,
             source,
         } => format!(
-            "ObzenFlow cannot {} {}. Its reconstruction did not complete, and ObzenFlow cannot \
-             read the archive that it resumed from, {}. {}\nRestore {}. Then {} {} again.",
+            "ObzenFlow cannot {} {}, because ObzenFlow cannot read its ancestor {}. {} did not \
+             complete its reconstruction, so ObzenFlow must also read {}. {}\nRestore {}. Then \
+             {} {} again.",
             verb_phrase(*verb),
+            archive.display(),
+            ancestor.display(),
             archive.display(),
             ancestor.display(),
             replay_error_text(source),
@@ -420,8 +427,8 @@ pub(crate) fn replay_error_text(error: &ReplayError) -> String {
             ancestor,
             system_log,
         } => format!(
-            "{error}\nRestore {} from a copy. Then {} {} again. To open {} as interrupted from \
-             its stage journals instead, {} {} with --allow-incomplete-archive.",
+            "{error}\nRestore {} from a copy. Then {} {} again. To read {} from its stage \
+             journals without system.log, {} {} with --allow-incomplete-archive.",
             system_log.display(),
             verb_phrase(*verb),
             archive.display(),
@@ -473,7 +480,10 @@ pub(crate) fn replay_error_text(error: &ReplayError) -> String {
 pub(crate) fn resume_advice_text(run: &Path, advice: &Result<ResumeAdvice, ReplayError>) -> String {
     match advice {
         Ok(advice) => match &advice.admission {
-            Ok(_) => format!("Resume {} to finish this run's work.", advice.run.display()),
+            Ok(_) => format!(
+                "Resume {} to complete the work of this run.",
+                advice.run.display()
+            ),
             Err(refusal) => refusal_text(refusal),
         },
         Err(error) => resume_read_error(run, error),
@@ -492,8 +502,8 @@ fn resume_read_error(run: &Path, error: &ReplayError) -> String {
         ReplayError::RebuiltRunMissing {
             rebuild, rebuilt, ..
         } => format!(
-            "{} rebuilt {}, but that directory is missing.\nRestore {} to check whether this history can resume.",
-            rebuild.display(), rebuilt.display(), rebuilt.display()
+            "{} is missing. {} is a rebuild run that read {}.\nRestore {} to check if you can resume this history.",
+            rebuilt.display(), rebuild.display(), rebuilt.display(), rebuilt.display()
         ),
         ReplayError::MissingSystemLog { path }
         | ReplayError::AncestorMissingSystemLog { system_log: path, .. } => format!(
@@ -789,9 +799,9 @@ mod tests {
                     archive: path("/runs/r1"),
                     ancestor: path("/runs/r0"),
                 },
-                "ObzenFlow cannot resume /runs/r1. Its reconstruction did not complete, and the \
-                 archive that it resumed from, /runs/r0, is missing.\nRestore /runs/r0. Then \
-                 resume /runs/r1 again.",
+                "ObzenFlow cannot resume /runs/r1, because its ancestor /runs/r0 is missing. \
+                 /runs/r1 did not complete its reconstruction, so ObzenFlow must also read \
+                 /runs/r0.\nRestore /runs/r0. Then resume /runs/r1 again.",
             ),
             (
                 ReplayError::AncestorUnreadable {
@@ -800,11 +810,11 @@ mod tests {
                     ancestor: path("/runs/r0"),
                     source: Box::new(schema()),
                 },
-                "ObzenFlow cannot resume /runs/r1. Its reconstruction did not complete, and \
-                 ObzenFlow cannot read the archive that it resumed from, /runs/r0. This build of \
-                 ObzenFlow does not support journal schema version 1. It supports version 2.\n\
-                 Record the run again with this build.\nRestore /runs/r0. Then resume /runs/r1 \
-                 again.",
+                "ObzenFlow cannot resume /runs/r1, because ObzenFlow cannot read its ancestor \
+                 /runs/r0. /runs/r1 did not complete its reconstruction, so ObzenFlow must also \
+                 read /runs/r0. This build of ObzenFlow does not support journal schema version \
+                 1. It supports version 2.\nRecord the run again with this build.\nRestore \
+                 /runs/r0. Then resume /runs/r1 again.",
             ),
             (
                 ReplayError::AncestorMissingSystemLog {
@@ -813,11 +823,11 @@ mod tests {
                     ancestor: path("/runs/r0"),
                     system_log: path("/runs/r0/system.log"),
                 },
-                "ObzenFlow cannot resume /runs/r1. Its reconstruction did not complete, and the \
-                 archive that it resumed from, /runs/r0, has no system.log.\nRestore \
-                 /runs/r0/system.log from a copy. Then resume /runs/r1 again. To open /runs/r0 \
-                 as interrupted from its stage journals instead, resume /runs/r1 with \
-                 --allow-incomplete-archive.",
+                "ObzenFlow cannot resume /runs/r1, because its ancestor /runs/r0 has no \
+                 system.log. /runs/r1 did not complete its reconstruction, so ObzenFlow must also \
+                 read /runs/r0.\nRestore /runs/r0/system.log from a copy. Then resume /runs/r1 \
+                 again. To read /runs/r0 from its stage journals without system.log, resume \
+                 /runs/r1 with --allow-incomplete-archive.",
             ),
             (
                 ReplayError::AncestorDisagrees {
@@ -826,9 +836,9 @@ mod tests {
                     ancestor: path("/runs/r0"),
                     stage_key: "orders".to_string(),
                 },
-                "ObzenFlow cannot resume /runs/r1. Its reconstruction did not complete, and the \
-                 archive that it resumed from, /runs/r0, disagrees with it at source 'orders'.\n\
-                 Restore the original /runs/r0. Then resume /runs/r1 again.",
+                "ObzenFlow cannot resume /runs/r1, because source 'orders' has different records \
+                 in /runs/r1 and in its ancestor /runs/r0.\nRestore the original /runs/r0. Then \
+                 resume /runs/r1 again.",
             ),
             (
                 ReplayError::NamespaceDisagrees {
@@ -836,9 +846,9 @@ mod tests {
                     archive: path("/runs/r1"),
                     ancestor: path("/runs/r0"),
                 },
-                "ObzenFlow cannot resume /runs/r1. Its reconstruction did not complete, and the \
-                 archive that it resumed from, /runs/r0, records a different identity \
-                 namespace.\nRestore the original /runs/r0. Then resume /runs/r1 again.",
+                "ObzenFlow cannot resume /runs/r1, because its ancestor /runs/r0 records a \
+                 different identity namespace.\nRestore the original /runs/r0. Then resume \
+                 /runs/r1 again.",
             ),
             (
                 ReplayError::AlreadyContinued {
@@ -863,7 +873,7 @@ mod tests {
                     archive: path("/runs/r1"),
                     parent: path("/runs/r0"),
                 },
-                "ObzenFlow cannot resume /runs/r1, because it stopped before it took over \
+                "ObzenFlow cannot resume /runs/r1, because /runs/r1 stopped before it continued \
                  /runs/r0.\nResume /runs/r0 instead.",
             ),
             (
@@ -873,8 +883,8 @@ mod tests {
                     parent: path("/runs/r0"),
                     head: path("/runs/r2"),
                 },
-                "ObzenFlow cannot resume /runs/r1, because /runs/r2 continued /runs/r0 and this \
-                 run did not.\nResume /runs/r2 instead.",
+                "ObzenFlow cannot resume /runs/r1, because /runs/r2 continued /runs/r0, and \
+                 /runs/r1 did not.\nResume /runs/r2 instead.",
             ),
             (
                 ReplayError::LocationNotWritable {
@@ -891,8 +901,8 @@ mod tests {
                     replay: path("/runs/r1"),
                     replayed: path("/runs/r0"),
                 },
-                "ObzenFlow cannot resume /runs/r1, because the run that it replays, /runs/r0, is \
-                 missing.\nRestore /runs/r0. Then resume /runs/r1 again.",
+                "ObzenFlow cannot resume /runs/r1, because /runs/r0 is missing. /runs/r1 is a \
+                 replay of /runs/r0.\nRestore /runs/r0. Then resume /runs/r1 again.",
             ),
             (
                 ReplayError::AlreadyContinued {
@@ -909,8 +919,8 @@ mod tests {
                     archive: path("/runs/r1"),
                     parent: path("/runs/r0"),
                 },
-                "ObzenFlow cannot rebuild from /runs/r1, because it stopped before it took over \
-                 /runs/r0.\nRebuild from /runs/r0 instead.",
+                "ObzenFlow cannot rebuild from /runs/r1, because /runs/r1 stopped before it \
+                 continued /runs/r0.\nRebuild from /runs/r0 instead.",
             ),
             (
                 ReplayError::ContinuedByAnother {
@@ -919,8 +929,8 @@ mod tests {
                     parent: path("/runs/r0"),
                     head: path("/runs/r2"),
                 },
-                "ObzenFlow cannot rebuild from /runs/r1, because /runs/r2 continued /runs/r0 and \
-                 this run did not.\nRebuild from /runs/r2 instead.",
+                "ObzenFlow cannot rebuild from /runs/r1, because /runs/r2 continued /runs/r0, and \
+                 /runs/r1 did not.\nRebuild from /runs/r2 instead.",
             ),
             (
                 ReplayError::AncestorMissing {
@@ -928,9 +938,9 @@ mod tests {
                     archive: path("/runs/r1"),
                     ancestor: path("/runs/r0"),
                 },
-                "ObzenFlow cannot rebuild from /runs/r1. Its reconstruction did not complete, and \
-                 the archive that it resumed from, /runs/r0, is missing.\nRestore /runs/r0. Then \
-                 rebuild from /runs/r1 again.",
+                "ObzenFlow cannot rebuild from /runs/r1, because its ancestor /runs/r0 is missing. \
+                 /runs/r1 did not complete its reconstruction, so ObzenFlow must also read \
+                 /runs/r0.\nRestore /runs/r0. Then rebuild from /runs/r1 again.",
             ),
             (
                 ReplayError::ReplayedRunMissing {
@@ -938,8 +948,8 @@ mod tests {
                     replay: path("/runs/p"),
                     replayed: path("/runs/b"),
                 },
-                "ObzenFlow cannot rebuild from /runs/p, because the run that it replays, /runs/b, \
-                 is missing.\nRestore /runs/b. Then rebuild from /runs/p again.",
+                "ObzenFlow cannot rebuild from /runs/p, because /runs/b is missing. /runs/p is a \
+                 replay of /runs/b.\nRestore /runs/b. Then rebuild from /runs/p again.",
             ),
             (
                 ReplayError::RebuiltRunMissing {
@@ -947,8 +957,8 @@ mod tests {
                     rebuild: path("/runs/b"),
                     rebuilt: path("/runs/r1"),
                 },
-                "ObzenFlow cannot resume /runs/b, because the run that it rebuilt, /runs/r1, is \
-                 missing.\nRestore /runs/r1. Then resume /runs/b again.",
+                "ObzenFlow cannot resume /runs/b, because /runs/r1 is missing. /runs/b is a \
+                 rebuild run that read /runs/r1.\nRestore /runs/r1. Then resume /runs/b again.",
             ),
             (
                 ReplayError::RebuiltRunMissing {
@@ -956,8 +966,9 @@ mod tests {
                     rebuild: path("/runs/b"),
                     rebuilt: path("/runs/r1"),
                 },
-                "ObzenFlow cannot rebuild from /runs/b, because the run that it rebuilt, /runs/r1, \
-                 is missing.\nRestore /runs/r1. Then rebuild from /runs/b again.",
+                "ObzenFlow cannot rebuild from /runs/b, because /runs/r1 is missing. /runs/b is a \
+                 rebuild run that read /runs/r1.\nRestore /runs/r1. Then rebuild from /runs/b \
+                 again.",
             ),
         ] {
             let fact = error.to_string();
@@ -984,8 +995,8 @@ mod tests {
             ),
             (
                 ReplayVerb::Rebuild,
-                "--rebuild-from does not support cyclic topologies; cycle members: review, triage\n\
-             To read this run without rebuilding from it, run: obzenflow show /runs/r1",
+                "ObzenFlow cannot rebuild from /runs/r1, because the flow has a cycle through \
+                 'review' and 'triage'.\nTo read this run, use obzenflow show /runs/r1.",
             ),
         ] {
             let refusal = ArchiveRefusal::Cycle {
@@ -1043,8 +1054,8 @@ mod tests {
             ApplicationError::archive_refusal(&refusal, Some(&Err(error))).to_string(),
             "ObzenFlow cannot replay runs/replay, because the run is interrupted and has no \
              terminal record.\nTo replay its recorded prefix, add --allow-incomplete-archive.\n\
-             runs/rebuild rebuilt runs/original, but that directory is missing.\n\
-             Restore runs/original to check whether this history can resume."
+             runs/original is missing. runs/rebuild is a rebuild run that read runs/original.\n\
+             Restore runs/original to check if you can resume this history."
         );
     }
 

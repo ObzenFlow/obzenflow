@@ -154,7 +154,8 @@ fn remedy_line(
         Ok(None) if evidence.failure == FailureEvidence::DepartedFromArchive => {
             resumed_from.map(|parent| {
                 format!(
-                    "To continue this run, restore what {} recorded{}. Then add --resume-from \
+                    "To continue this run, make the build, the configuration and the \
+                     destinations agree with the records of {}.{} Then add --resume-from \
                      {command}.",
                     parent.display(),
                     rebuild_clause(evidence, flow, run, stops)
@@ -196,7 +197,12 @@ fn rebuild_clause(
         .map(|stage| format!("--stage {stage}"))
         .collect();
     format!(
-        ", or rebuild {} with --rebuild-from {} {}",
+        " To restore the {} of {}, you can also start the flow with --rebuild-from {} {}.",
+        if stages.len() == 1 {
+            "destination"
+        } else {
+            "destinations"
+        },
         and_list(&stages),
         shell_path(run),
         flags.join(" ")
@@ -219,14 +225,16 @@ pub(super) fn rebuild_stop_lines(
     for (stage, reason) in stops.iter().filter(|(stage, _)| named.contains(stage)) {
         if reason.departs_from_archive() {
             lines.push(
-                "The destination holds only what this rebuild wrote before it stopped.".to_string(),
+                "The destination contains only the data that this rebuild wrote before it stopped."
+                    .to_string(),
             );
             lines.push(format!(
-                "Rebuild {stage} with the build and configuration that recorded this call."
+                "Rebuild {stage} with the build and the configuration of the run that recorded \
+                 this call."
             ));
         } else if *reason == StageFatalReason::DestinationUnwritable {
             lines.push(format!(
-                "Fix what made it fail. Then rebuild {stage} again."
+                "Remove the cause of the failure. Then rebuild {stage} again."
             ));
         }
     }
@@ -388,8 +396,8 @@ mod tests {
             )
             .as_deref(),
             Some(
-                "To continue this run, restore what /runs/killed recorded. Then add \
-                 --resume-from runs/refused."
+                "To continue this run, make the build, the configuration and the destinations \
+                 agree with the records of /runs/killed. Then add --resume-from runs/refused."
             )
         );
         for parent in [Some("/runs/killed"), None] {
@@ -474,9 +482,11 @@ mod tests {
             ])
             .as_deref(),
             Some(
-                "To continue this run, restore what /runs/killed recorded, or rebuild \
-                 case_register and unopened_alerts with --rebuild-from runs/refused --stage \
-                 case_register --stage unopened_alerts. Then add --resume-from runs/refused."
+                "To continue this run, make the build, the configuration and the destinations \
+                 agree with the records of /runs/killed. To restore the destinations of \
+                 case_register and unopened_alerts, you can also start the flow with \
+                 --rebuild-from runs/refused --stage case_register --stage unopened_alerts. Then \
+                 add --resume-from runs/refused."
             )
         );
     }
@@ -486,10 +496,10 @@ mod tests {
         assert_eq!(
             departed_line(&[("totals_report", StageFatalReason::DestinationChanged)]).as_deref(),
             Some(
-                "To continue this run, restore what /runs/killed recorded. Then add \
-                 --resume-from runs/refused."
+                "To continue this run, make the build, the configuration and the destinations \
+                 agree with the records of /runs/killed. Then add --resume-from runs/refused."
             ),
-            "a rebuild that decide refuses is never offered"
+            "the footer contains no rebuild that decide refuses"
         );
     }
 
@@ -525,8 +535,9 @@ mod tests {
                 &named
             ),
             [
-                "The destination holds only what this rebuild wrote before it stopped.",
-                "Rebuild case_register with the build and configuration that recorded this call.",
+                "The destination contains only the data that this rebuild wrote before it stopped.",
+                "Rebuild case_register with the build and the configuration of the run that \
+                 recorded this call.",
             ]
         );
         assert!(
@@ -535,7 +546,7 @@ mod tests {
                 &named
             )
             .is_empty(),
-            "a stage outside the named sinks prints no rebuild line"
+            "the footer prints no rebuild line for a stage outside the selected sink stages"
         );
     }
 
@@ -549,7 +560,7 @@ mod tests {
                 )],
                 &["case_register".to_string()]
             ),
-            ["Fix what made it fail. Then rebuild case_register again."]
+            ["Remove the cause of the failure. Then rebuild case_register again."]
         );
     }
 }

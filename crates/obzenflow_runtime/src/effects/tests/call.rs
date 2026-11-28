@@ -607,7 +607,7 @@ async fn unavailable_is_a_retryable_dependency_failure_live_and_recorded() {
     let records = effect_records(&journal);
     let history = Arc::new(
         EffectHistory::from_records(records[0].cursor.recorded_flow_id.clone(), records)
-            .expect("the live history indexes"),
+            .expect("index the live history"),
     );
     let replay_journal = Arc::new(MemoryJournal::new(JournalOwner::stage(StageId::new())));
     let mut replay = Effects::<LedgerWritten, Allowed<(LedgerWrite, ())>>::new(ledger_context(
@@ -1070,7 +1070,7 @@ async fn recorded_register(stage: StageId, rows: u64) -> Arc<EffectHistory> {
     let records = effect_records(&journal);
     Arc::new(
         EffectHistory::from_records(records[0].cursor.recorded_flow_id.clone(), records)
-            .expect("the live history indexes"),
+            .expect("index the live history"),
     )
 }
 
@@ -1229,7 +1229,7 @@ async fn rebuild_changed_reply_fails() {
     assert!(
         fatal
             .detail
-            .ends_with("#1/0: the destination's reply differs from the recording"),
+            .ends_with("#1/0 is different from the recorded reply."),
         "{}",
         fatal.detail
     );
@@ -1254,7 +1254,7 @@ async fn rebuild_unsettled_call_reaches_no_port() {
     let rebuilt = rebuild_rows(stage, history, true, (0, false), 3, same_row).await;
     let Err((index, error)) = &rebuilt.outcome else {
         panic!(
-            "the third input is beyond the recording: {:?}",
+            "the recording contains no outcome for the third input: {:?}",
             rebuilt.outcome
         );
     };
@@ -1299,7 +1299,7 @@ async fn rebuild_recorded_failure_reaches_no_port() {
     let records = effect_records(&journal);
     let history = Arc::new(
         EffectHistory::from_records(records[0].cursor.recorded_flow_id.clone(), records)
-            .expect("the live history indexes"),
+            .expect("index the live history"),
     );
     let mut rebuild = ledger_context(
         Arc::new(MemoryJournal::new(JournalOwner::stage(stage))),
@@ -1323,7 +1323,10 @@ async fn rebuild_recorded_failure_reaches_no_port() {
     admit_ledger_rows(group.as_mut(), &rebuild, stage, 1).await;
     let results = group.finish().await.unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1, "the rebuild makes no call");
-    assert!(results[0].is_err(), "the recorded failure reproduces");
+    assert!(
+        results[0].is_err(),
+        "the rebuild reproduces the recorded failure"
+    );
 }
 
 #[tokio::test]
@@ -1351,7 +1354,7 @@ async fn rebuild_upstream_effect_reads_recording() {
     let records = effect_records(&journal);
     let history = Arc::new(
         EffectHistory::from_records(records[0].cursor.recorded_flow_id.clone(), records)
-            .expect("the live history indexes"),
+            .expect("index the live history"),
     );
     let mut ctx = ledger_context(
         Arc::new(MemoryJournal::new(JournalOwner::stage(stage))),
@@ -1370,7 +1373,7 @@ async fn rebuild_upstream_effect_reads_recording() {
     let answered = rebuild
         .call(LedgerWrite { value: 4 })
         .await
-        .expect("the recording answers the call");
+        .expect("the recording contains the outcome of the call");
     assert_eq!(answered, recorded);
     assert_eq!(calls.load(Ordering::SeqCst), 1, "the rebuild makes no call");
 }

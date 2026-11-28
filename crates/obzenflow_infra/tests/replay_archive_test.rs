@@ -1135,8 +1135,8 @@ async fn resume_with_missing_ancestor_log_refused() {
     assert_eq!(
         error.to_string(),
         format!(
-            "ObzenFlow cannot resume {resumed}. Its reconstruction did not complete, and the \
-             archive that it resumed from, {parent}, has no system.log.",
+            "ObzenFlow cannot resume {resumed}, because its ancestor {parent} has no system.log. \
+             {resumed} did not complete its reconstruction, so ObzenFlow must also read {parent}.",
             resumed = resumed.display(),
             parent = parent.display()
         )
@@ -1388,7 +1388,10 @@ async fn replay_aliased_cycle_refused() {
         .unwrap_err();
     let replay = std::fs::canonicalize(replay).unwrap();
     assert!(matches!(error, ReplayError::Parse { message }
-        if message == format!("the replays from {0} return to {0}", replay.display())));
+    if message == format!(
+        "the replay links that start at {0} reach {0} two times",
+        replay.display()
+    )));
 }
 
 #[tokio::test]
@@ -1556,7 +1559,7 @@ async fn rebuild_link_missing_target_refused() {
     let error = DiskReplayArchive::open_for_resume(rebuild.clone(), false)
         .await
         .err()
-        .expect("a missing rebuilt run refuses the resume");
+        .expect("the opener refuses a resume when the rebuilt run is missing");
     let rebuild = std::fs::canonicalize(&rebuild).unwrap();
     assert!(
         matches!(&error, ReplayError::RebuiltRunMissing {
@@ -1581,7 +1584,7 @@ async fn rebuild_aliased_cycle_refused() {
     let rebuild = std::fs::canonicalize(rebuild).unwrap();
     assert!(matches!(error, ReplayError::Parse { message }
     if message == format!(
-        "the replay and rebuild links from {0} return to {0}",
+        "the replay and rebuild links that start at {0} reach {0} two times",
         rebuild.display()
     )));
 }

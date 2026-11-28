@@ -170,13 +170,13 @@ fn followed_link_line(
     rebuilt_by: Option<&std::path::Path>,
 ) -> String {
     let start = match verb {
-        obzenflow_runtime::bootstrap::ReplayVerb::Rebuild => "Rebuilding from",
+        obzenflow_runtime::bootstrap::ReplayVerb::Rebuild => "This rebuild reads",
         obzenflow_runtime::bootstrap::ReplayVerb::Replay
-        | obzenflow_runtime::bootstrap::ReplayVerb::Resume => "Resuming",
+        | obzenflow_runtime::bootstrap::ReplayVerb::Resume => "This resume continues",
     };
     match rebuilt_by {
         Some(rebuild) => format!(
-            "{start} {}, the run that {} rebuilt.",
+            "{start} {}, the run that {} read.",
             opened.display(),
             rebuild.display()
         ),

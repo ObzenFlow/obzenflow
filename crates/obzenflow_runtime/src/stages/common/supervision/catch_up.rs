@@ -1097,7 +1097,9 @@ mod tests {
                         .departure
                         .is_some_and(|departure| departure.offered.is_none()));
                 }
-                other => panic!("{kind:?}: a short input must refuse: {other:?}"),
+                other => {
+                    panic!("{kind:?}: the catch-up machine must refuse a short input: {other:?}")
+                }
             }
         }
     }
@@ -1142,7 +1144,7 @@ mod tests {
         ));
         assert!(
             ended.try_recv().is_ok(),
-            "the named sink reached its share end"
+            "the selected sink stage reached its share end"
         );
     }
 

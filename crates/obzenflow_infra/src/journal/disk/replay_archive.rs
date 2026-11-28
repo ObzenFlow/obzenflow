@@ -551,10 +551,8 @@ impl DiskReplayArchive {
         Ok(head)
     }
 
-    /// `open_for_rebuild` opens the head of a history for a rebuild of
-    /// destinations, and refuses a run that is not the head. The rebuild reads
-    /// the history that a resume of the run reads. The rebuild takes no
-    /// continuation claim, so it needs no writable run location.
+    /// `open_for_rebuild` opens the head of a history as [`Self::open_for_resume`]
+    /// does, but does not check that the run location is writable.
     pub async fn open_for_rebuild(
         archive_path: PathBuf,
         allow_incomplete_archive: bool,
@@ -702,11 +700,11 @@ impl DiskReplayArchive {
             if visited.contains(&path) {
                 let links = match rebuilt_by {
                     Some(_) => "replay and rebuild links",
-                    None => "replays",
+                    None => "replay links",
                 };
                 return Err(ReplayError::Parse {
                     message: format!(
-                        "the {links} from {} return to {}",
+                        "the {links} that start at {} reach {} two times",
                         visited[0].display(),
                         path.display()
                     ),

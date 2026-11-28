@@ -679,7 +679,8 @@ impl EffectsCore {
                 StageFatalCode::Replay,
                 StageFatalReason::DestinationChanged,
                 format!(
-                    "effect {}#{}/{}: the destination's reply differs from the recording",
+                    "The reply of the destination for effect {}#{}/{} is different from the \
+                     recorded reply.",
                     cursor.stage_key.as_str(),
                     cursor.input_seq,
                     cursor.effect_ordinal
@@ -1685,10 +1686,6 @@ impl EffectsCore {
                         && selected.abandonment.is_none()
                         && selected.terminal_group_events.is_empty()
                     {
-                        // Records supplied through the legacy record-only history
-                        // API carry no physical-group envelope. Reconstruct them
-                        // through the existing per-record path rather than
-                        // inventing an atomic cut the archive never proved.
                         if let Some(key) = &selected.idempotency_key {
                             self.call_keys.insert(cursor.clone(), key.clone());
                         }

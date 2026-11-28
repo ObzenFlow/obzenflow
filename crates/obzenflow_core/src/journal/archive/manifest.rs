@@ -99,8 +99,8 @@ pub struct RunManifestReplayConfig {
     pub allow_incomplete_archive: bool,
 }
 
-/// `RunManifestRebuildConfig` names the run that a rebuild rebuilt, by its
-/// canonical path, and the sink stages whose destinations the rebuild wrote.
+/// `RunManifestRebuildConfig` records the canonical path of the run that a rebuild
+/// read and the sink stages that the operator selected.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunManifestRebuildConfig {
     pub rebuilt_from: String,
@@ -197,8 +197,8 @@ pub struct RunManifestStage {
     pub guarantees: Vec<EffectGuarantee>,
 }
 
-/// `EffectGuarantee` is the guarantee that a port method declares for the
-/// calls that it makes.
+/// `EffectGuarantee` tells how many times one call through a port method can
+/// change external data, such as a file or a database table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EffectGuarantee {
@@ -208,8 +208,8 @@ pub enum EffectGuarantee {
 }
 
 impl EffectGuarantee {
-    /// `word` returns the guarantee as a port method declares it, for example
-    /// `exactly_once`.
+    /// `word` returns the guarantee as a port author writes it in `#[effect]`,
+    /// for example `exactly_once`.
     pub const fn word(self) -> &'static str {
         match self {
             Self::ExactlyOnce => "exactly_once",

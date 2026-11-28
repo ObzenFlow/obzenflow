@@ -672,10 +672,10 @@ mod tests {
         };
         assert_eq!(
             refusal.to_string(),
-            "ObzenFlow cannot rebuild from /runs/r1, because the flow has no sink \
-             'case_registr'.\nName a sink with --stage. The sinks of this flow are \
-             case_register, cleared, totals_report, unopened_alerts and unscored. Did you mean \
-             'case_register'?"
+            "ObzenFlow cannot rebuild from /runs/r1, because the flow has no sink stage \
+             'case_registr'.\nSelect a sink stage of this flow with --stage. The sink stages of \
+             this flow are case_register, cleared, totals_report, unopened_alerts and unscored. \
+             The sink stage with the closest name is 'case_register'."
         );
     }
 

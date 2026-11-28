@@ -54,7 +54,7 @@ pub enum Standing {
     Orphan { resume: PathBuf },
     /// A replay reproduces `replayed` and is never a head.
     Replay { replayed: PathBuf },
-    /// A rebuild run rebuilt destinations from `rebuilt` and is never a head.
+    /// The run is a rebuild run that read `rebuilt`. A rebuild run is never a head.
     Rebuild { rebuilt: PathBuf },
 }
 

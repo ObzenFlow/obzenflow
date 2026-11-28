@@ -45,9 +45,8 @@ impl StartupMode {
 
 pub use obzenflow_core::journal::archive_actions::ReplayVerb;
 
-/// `ReplayBootstrap` holds the settings that bootstrap a flow from an existing
-/// run archive. In `stages`, a rebuild names the sink stages whose destinations
-/// it writes. A replay or a resume names none.
+/// `ReplayBootstrap` tells the flow build which archive to open and which verb to
+/// apply to it. For a rebuild, `stages` contains the selected sink stages.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplayBootstrap {
     /// Path to a run archive directory containing `run_manifest.json`.

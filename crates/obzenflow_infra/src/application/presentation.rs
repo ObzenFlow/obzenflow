@@ -256,7 +256,7 @@ impl Presentation {
                 ctx.source_label()
             )),
             RunMode::Rebuild(ctx) => rendered.text.push_str(&format!(
-                "This run rebuilds the {} of {} from {}. It calls only the {} of {}, and it answers every other effect from the recording.\n",
+                "This run rebuilds the {} of {} from {}. It calls only the {} of {}. It gives every other effect its recorded outcome.\n",
                 destinations(&ctx.stages),
                 and_list(&ctx.stages),
                 ctx.source.source_label(),
@@ -340,21 +340,22 @@ impl RunPresentationOutcome {
                             destinations(&ctx.stages)
                         ));
                         lines.push(format!(
-                            "The rebuild called only the {} of {stages}. It answered every other effect from the recording.",
+                            "The rebuild called only the {} of {stages}. It gave every other effect its recorded outcome.",
                             systems(&ctx.stages)
                         ));
                         for sink in &tally.sinks {
                             lines.push(format!(
-                                "The recording has a result for {} of {}. The rebuild made {} again.",
+                                "The recording contains an outcome for {} of {}. The rebuild made {} again.",
                                 count(sink.made, "call", "calls"),
                                 sink.stage,
                                 if sink.made == 1 { "this call" } else { "these calls" }
                             ));
                             if sink.unsettled > 0 {
                                 lines.push(format!(
-                                    "The recording has no result for {} of {}. A rebuild does not make these calls.",
+                                    "The recording contains no outcome for {} of {}. A rebuild does not make the calls of {}.",
                                     count(sink.unsettled, "more input", "more inputs"),
-                                    sink.stage
+                                    sink.stage,
+                                    if sink.unsettled == 1 { "this input" } else { "these inputs" }
                                 ));
                             }
                         }
@@ -871,7 +872,7 @@ mod tests {
                         unsettled: 2,
                     }],
                 }),
-                advice: Some("Resume runs/r1 to finish this run's work.".to_string()),
+                advice: Some("Resume runs/r1 to complete the work of this run.".to_string()),
             })
         };
         let stopped = RunPresentationOutcome::Stopped {
@@ -893,13 +894,13 @@ mod tests {
         assert_eq!(
             ended.footer(),
             "aml_overnight_monitoring rebuilt the destination of case_register from runs/r1.\n\
-             The rebuild called only the system of case_register. It answered every other effect \
-             from the recording.\n\
-             The recording has a result for 3 calls of case_register. The rebuild made these \
-             calls again.\n\
-             The recording has no result for 2 more inputs of case_register. A rebuild does not \
-             make these calls.\n\
-             Resume runs/r1 to finish this run's work.\n\
+             The rebuild called only the system of case_register. It gave every other effect its \
+             recorded outcome.\n\
+             The recording contains an outcome for 3 calls of case_register. The rebuild made \
+             these calls again.\n\
+             The recording contains no outcome for 2 more inputs of case_register. A rebuild does \
+             not make the calls of these inputs.\n\
+             Resume runs/r1 to complete the work of this run.\n\
              Journal: runs/b"
         );
     }

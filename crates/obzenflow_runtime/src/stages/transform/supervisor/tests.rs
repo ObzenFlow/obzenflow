@@ -1091,7 +1091,7 @@ async fn transform_rebuild_hold_writes_truncated_eof() {
         .read_causally_ordered()
         .await
         .unwrap();
-    assert!(errors.is_empty(), "a hold records no failure");
+    assert!(errors.is_empty(), "a held stage records no failure");
 
     let resources = ctx.resources_mut().unwrap();
     TransformAction::<BindingFatalHandler>::ForwardEOF
@@ -1100,7 +1100,7 @@ async fn transform_rebuild_hold_writes_truncated_eof() {
         .unwrap();
     assert!(
         ended.try_recv().is_err(),
-        "the hold is reported after the end"
+        "the stage reports that it holds an input after it writes its end"
     );
     TransformAction::<BindingFatalHandler>::ReportHold
         .execute_resources(resources)

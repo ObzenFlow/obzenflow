@@ -356,7 +356,8 @@ pub enum FlowBuildError {
     )]
     OrderObserverFanInRequiresDeterministicOrder { stage_name: String },
 
-    /// A rebuild named one or more keys that name no sink stage of the flow.
+    /// One or more `--stage` keys do not identify a sink stage of the flow. `keys`
+    /// contains these keys, and `sinks` contains the sink stages of the flow.
     #[error("{}", unknown_sinks_text(run, keys, sinks))]
     UnknownSinks {
         run: std::path::PathBuf,
@@ -398,13 +399,13 @@ fn and_list(names: &[String]) -> String {
 fn unknown_sinks_text(run: &std::path::Path, keys: &[String], sinks: &[String]) -> String {
     let quoted: Vec<String> = keys.iter().map(|key| format!("'{key}'")).collect();
     let cause = match keys {
-        [_] => format!("the flow has no sink {}", and_list(&quoted)),
-        _ => format!("the flow has no sinks {}", and_list(&quoted)),
+        [_] => format!("the flow has no sink stage {}", and_list(&quoted)),
+        _ => format!("the flow has no sink stages {}", and_list(&quoted)),
     };
     let known = match sinks {
-        [] => "This flow has no sink.".to_string(),
-        [_] => format!("The sink of this flow is {}.", and_list(sinks)),
-        _ => format!("The sinks of this flow are {}.", and_list(sinks)),
+        [] => "This flow has no sink stage.".to_string(),
+        [_] => format!("The sink stage of this flow is {}.", and_list(sinks)),
+        _ => format!("The sink stages of this flow are {}.", and_list(sinks)),
     };
     let near: Vec<(String, &str)> = keys
         .iter()
@@ -415,17 +416,23 @@ fn unknown_sinks_text(run: &std::path::Path, keys: &[String], sinks: &[String]) 
         .collect();
     let hint = match near.as_slice() {
         [] => String::new(),
-        [(_, sink)] if keys.len() == 1 => format!(" Did you mean '{sink}'?"),
+        [(_, sink)] if keys.len() == 1 => {
+            format!(" The sink stage with the closest name is '{sink}'.")
+        }
         _ => {
             let pairs: Vec<String> = near
                 .iter()
                 .map(|(key, sink)| format!("'{sink}' for '{key}'"))
                 .collect();
-            format!(" Did you mean {}?", and_list(&pairs))
+            format!(
+                " The sink stages with the closest names are {}.",
+                and_list(&pairs)
+            )
         }
     };
     format!(
-        "ObzenFlow cannot rebuild from {}, because {cause}.\nName a sink with --stage. {known}{hint}",
+        "ObzenFlow cannot rebuild from {}, because {cause}.\nSelect a sink stage of this flow \
+         with --stage. {known}{hint}",
         run.display()
     )
 }
