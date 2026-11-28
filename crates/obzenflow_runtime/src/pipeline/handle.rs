@@ -46,6 +46,7 @@ pub(crate) struct FlowHandleExtras {
     /// build so the host can serve the per-flow/per-stage read surface.
     pub flow_effective_config: Option<Arc<crate::runtime_config::FlowEffectiveConfig>>,
     pub archive_flow_evidence: obzenflow_core::journal::archive_actions::FlowEvidence,
+    pub feed_plan: crate::feed_plan::FeedPlan,
 }
 
 /// Flow handle for external control - the public API returned by the DSL
@@ -102,6 +103,7 @@ pub struct FlowHandle {
     flow_effective_config: Option<Arc<crate::runtime_config::FlowEffectiveConfig>>,
 
     archive_flow_evidence: obzenflow_core::journal::archive_actions::FlowEvidence,
+    feed_plan: crate::feed_plan::FeedPlan,
 }
 
 impl FlowHandle {
@@ -150,6 +152,7 @@ impl FlowHandle {
             run_substrate,
             flow_effective_config,
             archive_flow_evidence,
+            feed_plan,
         } = extras;
 
         Self {
@@ -174,6 +177,7 @@ impl FlowHandle {
             run_substrate,
             flow_effective_config,
             archive_flow_evidence,
+            feed_plan,
         }
     }
 
@@ -253,6 +257,16 @@ impl FlowHandle {
     /// The facts the flow builder derived from this flow.
     pub fn archive_flow_evidence(&self) -> &obzenflow_core::journal::archive_actions::FlowEvidence {
         &self.archive_flow_evidence
+    }
+
+    /// `selected_event_types` returns the event descriptors that the subscription of
+    /// `stage` reads from each upstream stage. The map has no entry for an upstream
+    /// stage when `stage` reads every data event of that upstream stage.
+    pub fn selected_event_types(
+        &self,
+        stage: StageId,
+    ) -> HashMap<StageId, std::collections::HashSet<obzenflow_core::EventDescriptor>> {
+        crate::stages::resources_builder::selected_event_types(&self.feed_plan, stage)
     }
 
     /// The build-resolved effective config (FLOWIP-010), when the flow was

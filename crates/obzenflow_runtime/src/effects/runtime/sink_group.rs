@@ -154,6 +154,13 @@ impl EffectsCore {
         reason: EffectAbortReason,
         controls: Vec<ChainEvent>,
     ) -> Result<(), EffectError> {
+        if let Some(expected) = &effect.expected_reply {
+            self.check_rebuilt_reply(
+                &effect.cursor,
+                expected,
+                Err(&EffectError::Execution(reason.message.clone())),
+            );
+        }
         if is_affine(effect.identity.safety) && (started > 0 || !prior.is_empty()) {
             self.record_recovery_abandonment(RecoveryAbandonment {
                 cursor: effect.cursor.clone(),
@@ -317,6 +324,7 @@ impl<C: SinkRole<In>, In: TypedPayload + Send + Sync + 'static> SinkGroup<C, In>
             admitted,
             ..
         } = self;
+        let mut stopped_at = None;
         if let Some((head, _)) = admitted.first() {
             let core = &cores[head.index];
             let group = head.live.effect.binding_context.ports.group::<C::Request>();
@@ -346,7 +354,7 @@ impl<C: SinkRole<In>, In: TypedPayload + Send + Sync + 'static> SinkGroup<C, In>
                 }
                 let physical_size = if group.is_some() { admitted.len() } else { 1 };
                 let mut remaining = admitted.into_iter();
-                while remaining.len() > 0 {
+                while remaining.len() > 0 && stopped_at.is_none() {
                     let (mut calls, requests): (Vec<_>, Vec<_>) = remaining
                         .by_ref()
                         .take(physical_size)
@@ -376,25 +384,17 @@ impl<C: SinkRole<In>, In: TypedPayload + Send + Sync + 'static> SinkGroup<C, In>
                             guard,
                         } = p.live;
                         guards.push((guard, effect.cursor.clone()));
+                        let rebuilt = effect.expected_reply.is_some();
                         let result = match &physical.outcome {
                             EffectBoundaryOutcome::Aborted(reason) => {
-                                let refused = core
-                                    .sink_refused(
-                                        &effect,
-                                        &prior_attempts,
-                                        physical.start,
-                                        reason.clone(),
-                                        controls,
-                                    )
-                                    .await;
-                                if let Some(expected) = &effect.expected_reply {
-                                    core.check_rebuilt_reply(
-                                        &effect.cursor,
-                                        expected,
-                                        Err(&EffectError::Execution(reason.message.clone())),
-                                    );
-                                }
-                                refused
+                                core.sink_refused(
+                                    &effect,
+                                    &prior_attempts,
+                                    physical.start,
+                                    reason.clone(),
+                                    controls,
+                                )
+                                .await
                             }
                             EffectBoundaryOutcome::Executed(outcome) => {
                                 let reply = match outcome {
@@ -416,42 +416,30 @@ impl<C: SinkRole<In>, In: TypedPayload + Send + Sync + 'static> SinkGroup<C, In>
                         results[p.index] = core
                             .check_binding_result::<Call<C::Request>, _>(&p.declaration, result)
                             .map_err(Into::into);
+                        if rebuilt && stopped_at.is_none() && core.halted() {
+                            stopped_at = Some(p.index);
+                        }
                     }
                 }
+                for (pending, _) in remaining {
+                    cores[pending.index].sink_outcomes = None;
+                }
             } else {
-                for (p, call) in admitted {
+                let mut remaining = admitted.into_iter();
+                for (p, call) in remaining.by_ref() {
                     *input = p.index;
                     let core = &mut cores[p.index];
                     let LiveCall {
-                        effect: mut live,
+                        effect: live,
                         prior_attempts,
                         guard,
                     } = p.live;
                     guards.push((guard, live.cursor.clone()));
-                    let expected = live.expected_reply.take();
-                    let cursor = live.cursor.clone();
-                    let result = core.execute_live(call, live, prior_attempts).await;
-                    if let Some(expected) = &expected {
-                        let prepared = result.as_ref().map(prepare_reply::<C::Request>);
-                        let failure = match &prepared {
-                            Ok(Ok(success)) => {
-                                core.check_rebuilt_reply(&cursor, expected, Ok(success));
-                                None
-                            }
-                            Ok(Err(error)) => Some(error),
-                            Err(error) => Some(*error),
-                        };
-                        if let Some(error) = failure.filter(|error| {
-                            !matches!(
-                                error,
-                                EffectError::DestinationChanged { .. }
-                                    | EffectError::DestinationUnwritable { .. }
-                            )
-                        }) {
-                            core.check_rebuilt_reply(&cursor, expected, Err(error));
-                        }
-                    }
-                    let result = result.map(drop);
+                    let rebuilt = live.expected_reply.is_some();
+                    let result = core
+                        .execute_live(call, live, prior_attempts)
+                        .await
+                        .map(drop);
                     if let Err(
                         error @ (EffectError::DestinationChanged { .. }
                         | EffectError::DestinationUnwritable { .. }),
@@ -462,6 +450,13 @@ impl<C: SinkRole<In>, In: TypedPayload + Send + Sync + 'static> SinkGroup<C, In>
                     results[p.index] = core
                         .check_binding_result::<Call<C::Request>, _>(&p.declaration, result)
                         .map_err(Into::into);
+                    if rebuilt && core.halted() {
+                        stopped_at = Some(p.index);
+                        break;
+                    }
+                }
+                for (pending, _) in remaining {
+                    cores[pending.index].sink_outcomes = None;
                 }
             }
         }
@@ -506,7 +501,8 @@ impl<C: SinkRole<In>, In: TypedPayload + Send + Sync + 'static> SinkGroup<C, In>
             );
         }
         drop(guards);
-        for (core, result) in cores.iter_mut().zip(results.iter_mut()) {
+        let settled = stopped_at.map_or(cores.len(), |index| index + 1);
+        for (core, result) in cores.iter_mut().zip(results.iter_mut()).take(settled) {
             if let Some(fatal) = core.authoring_halt_fatal() {
                 *result = Err(HandlerError::Fatal(fatal));
                 continue;

@@ -642,15 +642,88 @@ mod tests {
         assert_eq!(console, Some(vec![EffectGuarantee::AtLeastOnce]));
     }
 
+    #[derive(Clone, Debug, Serialize)]
+    struct Posting {
+        invoice_id: u64,
+    }
+
+    impl obzenflow_runtime::effects::Keyed for Posting {
+        fn idempotency_key(&self) -> obzenflow_runtime::effects::IdempotencyKey {
+            obzenflow_runtime::effects::IdempotencyKey(format!("posting:{}", self.invoice_id))
+        }
+    }
+
+    #[obzenflow_runtime::effects::port]
+    trait PostingPort {
+        #[effect(type = "test.posting_record", exactly_once, records = reply)]
+        fn record(
+            &self,
+            posting: &Posting,
+            key: &obzenflow_runtime::effects::IdempotencyKey,
+        ) -> Result<(), obzenflow_runtime::effects::EffectError>;
+    }
+
+    struct Postings;
+
+    impl PostingPort for Postings {
+        fn record(
+            &self,
+            _: &Posting,
+            _: &obzenflow_runtime::effects::IdempotencyKey,
+        ) -> Result<(), obzenflow_runtime::effects::EffectError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn flow_evidence_keyed_sink_lists_keyed() {
+        use obzenflow_core::journal::archive::EffectGuarantee;
+        let postings =
+            obzenflow_runtime::commands::perform(|_: &OutputEvent| Posting { invoice_id: 42 })
+                .through(Port::to(Postings));
+        let discard = DiscardSink::<OutputEvent>::new();
+        let descriptors = std::collections::HashMap::from([
+            (
+                "postings".to_string(),
+                crate::sink!(name: "postings", OutputEvent => postings),
+            ),
+            (
+                "discard".to_string(),
+                crate::sink!(name: "discard", OutputEvent => discard),
+            ),
+        ]);
+        let evidence = crate::dsl::typing::flow_evidence_with_cycle(Vec::new(), &descriptors);
+        assert_eq!(
+            evidence.guarantees,
+            vec![
+                (
+                    "discard".to_string(),
+                    vec![EffectGuarantee::ExactlyOnceIdempotent]
+                ),
+                (
+                    "postings".to_string(),
+                    vec![EffectGuarantee::ExactlyOnceKeyed]
+                ),
+            ]
+        );
+    }
+
     #[test]
     fn resume_manifest_changed_guarantee_keeps_recorded() {
         use obzenflow_core::journal::archive::EffectGuarantee;
         assert_eq!(
             crate::dsl::typing::manifest_guarantees(
-                vec![EffectGuarantee::ExactlyOnce],
-                vec![EffectGuarantee::AtMostOnce],
+                vec![EffectGuarantee::ExactlyOnceIdempotent],
+                vec![
+                    EffectGuarantee::ExactlyOnceKeyed,
+                    EffectGuarantee::AtMostOnce
+                ],
             ),
-            vec![EffectGuarantee::ExactlyOnce, EffectGuarantee::AtMostOnce]
+            vec![
+                EffectGuarantee::ExactlyOnceIdempotent,
+                EffectGuarantee::ExactlyOnceKeyed,
+                EffectGuarantee::AtMostOnce
+            ]
         );
     }
 

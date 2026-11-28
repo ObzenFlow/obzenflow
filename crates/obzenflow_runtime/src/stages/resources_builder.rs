@@ -320,6 +320,21 @@ fn selected_feeds_by_upstream(
     selected
 }
 
+pub(crate) fn selected_event_types(
+    feed_plan: &FeedPlan,
+    stage: StageId,
+) -> HashMap<StageId, HashSet<obzenflow_core::EventDescriptor>> {
+    selected_feeds_by_upstream(&feed_plan.input_feeds(stage))
+        .into_iter()
+        .map(|(upstream, feeds)| {
+            (
+                upstream,
+                feeds.iter().map(|feed| feed.descriptor().clone()).collect(),
+            )
+        })
+        .collect()
+}
+
 /// Resources provided to stage creation
 pub struct StageResources {
     /// Flow execution ID (from pipeline)

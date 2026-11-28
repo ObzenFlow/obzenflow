@@ -34,9 +34,7 @@ pub use lineage::{
     read_run_lineage, EvidenceHolder, InterruptedTail, Rebuild, ResumedFrom, RunLineage, Standing,
 };
 pub use obzenflow_runtime::runtime_config::ConfigDifference;
-#[cfg(test)]
-pub(crate) use rebuild::SinkTally;
-pub(crate) use rebuild::{read_rebuild_tally, RebuildTally};
+pub(crate) use rebuild::{read_rebuild_tally, RebuildTally, SinkTally};
 pub use rejections::RecordedAt;
 
 #[derive(Debug, thiserror::Error)]

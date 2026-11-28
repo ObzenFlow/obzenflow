@@ -31,8 +31,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub use calls::{
-    render_call_log_check, verify_call_logs, CallLogCheck, CallLogJudgment, CallLogVerdict,
-    CallLogViolation,
+    render_call_log_check, verify_call_logs, CallLogCheck, CallLogJudgment, CallLogLimit,
+    CallLogVerdict, CallLogViolation,
 };
 pub use error::{RefusalReason, VerifyError};
 pub use lineage::IdentityMode;

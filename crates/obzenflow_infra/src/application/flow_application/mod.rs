@@ -1288,7 +1288,23 @@ impl FlowApplication {
                     let stops = crate::journal::read::read_stage_stops(locator.path())
                         .await
                         .unwrap_or_default();
-                    for line in super::config_report::rebuild_stop_lines(&stops, &rebuild.stages) {
+                    let tally = crate::journal::read::read_rebuild_tally(
+                        locator.path(),
+                        &rebuild.stages,
+                        &|stage| {
+                            built_flow
+                                .as_ref()
+                                .map(|flow| flow.selected_event_types(stage))
+                                .unwrap_or_default()
+                        },
+                    )
+                    .await
+                    .ok();
+                    for line in super::config_report::rebuild_stop_lines(
+                        &stops,
+                        &rebuild.stages,
+                        tally.as_ref(),
+                    ) {
                         println!("{line}");
                     }
                 }
@@ -1315,7 +1331,10 @@ impl FlowApplication {
         let super::run_mode::RunMode::Rebuild(rebuild) = run_mode else {
             return;
         };
-        rebuild.tally = crate::journal::read::read_rebuild_tally(locator.path(), &rebuild.stages)
+        rebuild.tally =
+            crate::journal::read::read_rebuild_tally(locator.path(), &rebuild.stages, &|stage| {
+                flow.selected_event_types(stage)
+            })
             .await
             .ok();
         let requested = rebuild.source.archive_path.clone();

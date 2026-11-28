@@ -172,6 +172,11 @@ pub enum ReplayError {
         head: PathBuf,
     },
 
+    /// Another run holds the lock on the head of the history. A rebuild holds the
+    /// lock alone, and resumes share it.
+    #[error("{}", history_in_use(.verb, .archive))]
+    HistoryInUse { verb: ReplayVerb, archive: PathBuf },
+
     #[error(
         "The continuation claim in {parent} names {successor}, but the directory {successor} is missing.",
         parent = .parent.display(),
@@ -246,6 +251,21 @@ pub enum ReplayError {
         rebuild: PathBuf,
         rebuilt: PathBuf,
     },
+}
+
+fn history_in_use(verb: &ReplayVerb, archive: &Path) -> String {
+    match verb {
+        ReplayVerb::Rebuild => format!(
+            "ObzenFlow cannot rebuild from {0}, because another resume or rebuild of {0} still \
+             runs.",
+            archive.display()
+        ),
+        ReplayVerb::Resume | ReplayVerb::Replay => format!(
+            "ObzenFlow cannot {} {1}, because a rebuild of {1} still runs.",
+            verb.phrase(),
+            archive.display()
+        ),
+    }
 }
 
 #[async_trait]

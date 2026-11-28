@@ -1367,6 +1367,72 @@ async fn resume_locked_head_reports_writer() {
 }
 
 #[tokio::test]
+async fn resume_open_during_rebuild_refused() {
+    let base = tempdir().unwrap();
+    let head = base.path().join("r0");
+    std::fs::create_dir(&head).unwrap();
+    write_stopped_run(&head, FLOW_ID, None, &[]).await;
+    let head = std::fs::canonicalize(head).unwrap();
+    let rebuild = DiskReplayArchive::open_for_rebuild(head.clone(), false)
+        .await
+        .unwrap();
+    let refused = DiskReplayArchive::open_for_resume(head.clone(), false).await;
+    assert!(
+        matches!(
+            &refused,
+            Err(ReplayError::HistoryInUse {
+                verb: obzenflow_core::journal::archive_actions::ReplayVerb::Resume,
+                archive,
+            }) if archive == &head
+        ),
+        "{:?}",
+        refused.err()
+    );
+    drop(rebuild);
+    DiskReplayArchive::open_for_resume(head, false)
+        .await
+        .expect("the resume opens after the rebuild stops");
+}
+
+#[tokio::test]
+async fn rebuild_open_during_resume_refused() {
+    use obzenflow_core::journal::archive::ReplayArchive;
+    let base = tempdir().unwrap();
+    let head = base.path().join("r0");
+    let successor = base.path().join("r1");
+    std::fs::create_dir(&head).unwrap();
+    std::fs::create_dir(&successor).unwrap();
+    write_stopped_run(&head, FLOW_ID, None, &[]).await;
+    let (head, successor) = (
+        std::fs::canonicalize(head).unwrap(),
+        std::fs::canonicalize(successor).unwrap(),
+    );
+    let resume = DiskReplayArchive::open_for_resume(head.clone(), false)
+        .await
+        .unwrap();
+    assert!(matches!(
+        DiskReplayArchive::open_for_rebuild(head.clone(), false).await,
+        Err(ReplayError::HistoryInUse {
+            verb: obzenflow_core::journal::archive_actions::ReplayVerb::Rebuild,
+            ..
+        })
+    ));
+    resume
+        .claim_continuation(
+            obzenflow_core::FlowId::new(),
+            &obzenflow_core::journal::factory::CurrentRunLocator::new(successor.clone()),
+        )
+        .unwrap();
+    drop(resume);
+    let refused = DiskReplayArchive::open_for_rebuild(head, false).await;
+    assert!(
+        matches!(&refused, Err(ReplayError::AlreadyContinued { head, .. }) if head == &successor),
+        "{:?}",
+        refused.err()
+    );
+}
+
+#[tokio::test]
 async fn resume_unclaimed_child_selects_parent() {
     let base = tempdir().unwrap();
     let (parent, child) = write_claimed_resume(base.path(), &[], 0, None, None).await;

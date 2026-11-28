@@ -2013,11 +2013,11 @@ pub(crate) fn stage_guarantees(
         .effect_declarations()
         .iter()
         .map(|declaration| match declaration.safety() {
+            EffectSafety::Idempotent => EffectGuarantee::ExactlyOnceIdempotent,
+            EffectSafety::NonIdempotentRequiresKey => EffectGuarantee::ExactlyOnceKeyed,
+            EffectSafety::Transactional => EffectGuarantee::ExactlyOnceTransactional,
             EffectSafety::NonIdempotentAtLeastOnce => EffectGuarantee::AtLeastOnce,
             EffectSafety::NonIdempotentAtMostOnce => EffectGuarantee::AtMostOnce,
-            EffectSafety::Idempotent
-            | EffectSafety::NonIdempotentRequiresKey
-            | EffectSafety::Transactional => EffectGuarantee::ExactlyOnce,
         })
         .collect();
     guarantees.sort();

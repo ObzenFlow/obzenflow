@@ -220,14 +220,19 @@ fn and_list(names: &[String]) -> String {
 pub(super) fn rebuild_stop_lines(
     stops: &[(String, StageFatalReason)],
     named: &[String],
+    tally: Option<&crate::journal::read::RebuildTally>,
 ) -> Vec<String> {
-    let mut lines = Vec::new();
+    let mut lines: Vec<String> = tally
+        .map(|tally| {
+            tally
+                .sinks
+                .iter()
+                .map(|sink| super::presentation::made_calls_line(sink, false))
+                .collect()
+        })
+        .unwrap_or_default();
     for (stage, reason) in stops.iter().filter(|(stage, _)| named.contains(stage)) {
         if reason.departs_from_archive() {
-            lines.push(
-                "The destination contains only the data that this rebuild wrote before it stopped."
-                    .to_string(),
-            );
             lines.push(format!(
                 "Rebuild {stage} with the build and the configuration of the run that recorded \
                  this call."
@@ -428,7 +433,7 @@ mod tests {
         let guarantees = vec![
             (
                 "case_register".to_string(),
-                vec![EffectGuarantee::ExactlyOnce],
+                vec![EffectGuarantee::ExactlyOnceIdempotent],
             ),
             (
                 "totals_report".to_string(),
@@ -436,7 +441,7 @@ mod tests {
             ),
             (
                 "unopened_alerts".to_string(),
-                vec![EffectGuarantee::ExactlyOnce],
+                vec![EffectGuarantee::ExactlyOnceIdempotent],
             ),
         ];
         let evidence = ArchiveEvidence {
@@ -460,17 +465,68 @@ mod tests {
 
     fn departed_line(stops: &[(&str, StageFatalReason)]) -> Option<String> {
         let (evidence, flow) = departed_register_run();
+        departed_line_over(&evidence, &flow, stops)
+    }
+
+    fn departed_line_over(
+        evidence: &ArchiveEvidence,
+        flow: &FlowEvidence,
+        stops: &[(&str, StageFatalReason)],
+    ) -> Option<String> {
         let stops: Vec<(String, StageFatalReason)> = stops
             .iter()
             .map(|(stage, reason)| (stage.to_string(), *reason))
             .collect();
         remedy_line(
-            &evidence,
-            &flow,
+            evidence,
+            flow,
             Some(Path::new("/runs/killed")),
             Path::new("runs/refused"),
             &stops,
         )
+    }
+
+    const REMEDY_WITHOUT_REBUILD: &str = "To continue this run, make the build, the configuration \
+                                          and the destinations agree with the records of \
+                                          /runs/killed. Then add --resume-from runs/refused.";
+
+    #[test]
+    fn remedy_keyed_stage_omits_rebuild() {
+        use obzenflow_core::journal::archive::EffectGuarantee;
+        let (mut evidence, mut flow) = departed_register_run();
+        for guarantees in [&mut evidence.guarantees, &mut flow.guarantees] {
+            for (stage, listed) in guarantees.iter_mut() {
+                if stage == "case_register" {
+                    *listed = vec![EffectGuarantee::ExactlyOnceKeyed];
+                }
+            }
+        }
+        assert_eq!(
+            departed_line_over(
+                &evidence,
+                &flow,
+                &[("case_register", StageFatalReason::DestinationChanged)]
+            )
+            .as_deref(),
+            Some(REMEDY_WITHOUT_REBUILD)
+        );
+    }
+
+    #[test]
+    fn remedy_unrecorded_guarantee_omits_rebuild() {
+        let (mut evidence, flow) = departed_register_run();
+        evidence
+            .guarantees
+            .retain(|(stage, _)| stage != "case_register");
+        assert_eq!(
+            departed_line_over(
+                &evidence,
+                &flow,
+                &[("case_register", StageFatalReason::DestinationChanged)]
+            )
+            .as_deref(),
+            Some(REMEDY_WITHOUT_REBUILD)
+        );
     }
 
     #[test]
@@ -523,30 +579,49 @@ mod tests {
         }
     }
 
+    fn tally(sinks: &[(&str, u64)]) -> crate::journal::read::RebuildTally {
+        crate::journal::read::RebuildTally {
+            reached_last_settled_action: false,
+            sinks: sinks
+                .iter()
+                .map(|(stage, made)| crate::journal::read::SinkTally {
+                    stage: stage.to_string(),
+                    made: *made,
+                    unsettled: 0,
+                })
+                .collect(),
+        }
+    }
+
     #[test]
     fn rebuild_unused_history_prints_stop_lines() {
         let named = ["case_register".to_string()];
+        let made = tally(&[("case_register", 1)]);
         assert_eq!(
             rebuild_stop_lines(
                 &[(
                     "case_register".to_string(),
                     StageFatalReason::UnusedEffectHistory
                 )],
-                &named
+                &named,
+                Some(&made)
             ),
             [
-                "The destination contains only the data that this rebuild wrote before it stopped.",
+                "The rebuild made 1 successful call to the system of case_register again before \
+                 it stopped.",
                 "Rebuild case_register with the build and the configuration of the run that \
                  recorded this call.",
             ]
         );
-        assert!(
+        assert_eq!(
             rebuild_stop_lines(
                 &[("score".to_string(), StageFatalReason::UnusedEffectHistory)],
-                &named
-            )
-            .is_empty(),
-            "the footer prints no rebuild line for a stage outside the selected sink stages"
+                &named,
+                Some(&made)
+            ),
+            ["The rebuild made 1 successful call to the system of case_register again before it \
+              stopped."],
+            "the footer prints no remedy for a stage outside the selected sink stages"
         );
     }
 
@@ -558,9 +633,38 @@ mod tests {
                     "case_register".to_string(),
                     StageFatalReason::DestinationUnwritable
                 )],
-                &["case_register".to_string()]
+                &["case_register".to_string()],
+                Some(&tally(&[("case_register", 0)]))
             ),
-            ["Remove the cause of the failure. Then rebuild case_register again."]
+            [
+                "The rebuild made no successful call to the system of case_register before it \
+                 stopped.",
+                "Remove the cause of the failure. Then rebuild case_register again.",
+            ]
         );
+    }
+
+    #[test]
+    fn rebuild_stop_lines_list_each_sink() {
+        let lines = rebuild_stop_lines(
+            &[(
+                "case_register".to_string(),
+                StageFatalReason::DescriptorMismatch,
+            )],
+            &["case_register".to_string(), "unopened_alerts".to_string()],
+            Some(&tally(&[("case_register", 0), ("unopened_alerts", 2)])),
+        );
+        assert_eq!(
+            lines,
+            [
+                "The rebuild made no successful call to the system of case_register before it \
+                 stopped.",
+                "The rebuild made 2 successful calls to the system of unopened_alerts again \
+                 before it stopped.",
+                "Rebuild case_register with the build and the configuration of the run that \
+                 recorded this call.",
+            ]
+        );
+        assert!(lines.iter().all(|line| !line.contains("contains only")));
     }
 }

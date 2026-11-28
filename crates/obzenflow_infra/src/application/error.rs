@@ -204,6 +204,7 @@ fn refused_verb(error: &ReplayError) -> Option<ReplayVerb> {
         | ReplayError::AncestorDisagrees { verb, .. }
         | ReplayError::NamespaceDisagrees { verb, .. }
         | ReplayError::AlreadyContinued { verb, .. }
+        | ReplayError::HistoryInUse { verb, .. }
         | ReplayError::StoppedBeforeTakeover { verb, .. }
         | ReplayError::ContinuedByAnother { verb, .. }
         | ReplayError::ReplayedRunMissing { verb, .. }
@@ -317,9 +318,14 @@ fn refusal_text(refusal: &ArchiveRefusal) -> String {
                     sinks: sinks.clone(),
                 };
                 let remedy = match destination {
-                    DestinationRefusal::Unrecorded => {
+                    DestinationRefusal::Unrecorded | DestinationRefusal::UnrecordedGuarantee => {
                         "Start a new run to write to that destination. A new run makes every \
                          effect call again."
+                            .to_string()
+                    }
+                    DestinationRefusal::UndeclaredGuarantee => {
+                        "Select a sink stage whose port method declares exactly_once and takes no \
+                         idempotency key."
                             .to_string()
                     }
                     DestinationRefusal::Declares { .. } | DestinationRefusal::Recorded { .. } => {
@@ -463,6 +469,18 @@ pub(crate) fn replay_error_text(error: &ReplayError) -> String {
                 head.display()
             )
         }
+        ReplayError::HistoryInUse {
+            verb: ReplayVerb::Rebuild,
+            archive,
+        } => format!(
+            "{error}\nWait until that run stops. Then rebuild from {} again.",
+            archive.display()
+        ),
+        ReplayError::HistoryInUse { verb, archive } => format!(
+            "{error}\nWait until the rebuild stops. Then {} {} again.",
+            verb_phrase(*verb),
+            archive.display()
+        ),
         ReplayError::ContinuationMissing { successor, .. } => format!(
             "{error}\nRestore {} to check whether this history can resume.",
             successor.display()
@@ -914,6 +932,23 @@ mod tests {
                  is the head of this history.\nRebuild from /runs/r1 instead.",
             ),
             (
+                ReplayError::HistoryInUse {
+                    verb: ReplayVerb::Resume,
+                    archive: path("/runs/r0"),
+                },
+                "ObzenFlow cannot resume /runs/r0, because a rebuild of /runs/r0 still runs.\nWait \
+                 until the rebuild stops. Then resume /runs/r0 again.",
+            ),
+            (
+                ReplayError::HistoryInUse {
+                    verb: ReplayVerb::Rebuild,
+                    archive: path("/runs/r0"),
+                },
+                "ObzenFlow cannot rebuild from /runs/r0, because another resume or rebuild of \
+                 /runs/r0 still runs.\nWait until that run stops. Then rebuild from /runs/r0 \
+                 again.",
+            ),
+            (
                 ReplayError::StoppedBeforeTakeover {
                     verb: ReplayVerb::Rebuild,
                     archive: path("/runs/r1"),
@@ -1005,6 +1040,45 @@ mod tests {
                 members: vec!["review".into(), "triage".into()],
             };
             assert_eq!(ApplicationError::from(&refusal).to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn destination_remedies_match_refusals() {
+        use obzenflow_core::journal::archive::EffectGuarantee;
+        let new_run = "Start a new run to write to that destination. A new run makes every effect \
+                       call again.";
+        let restore = "Restore the destination of 'case_register' from a copy.";
+        for (destination, expected) in [
+            (DestinationRefusal::Unrecorded, new_run),
+            (DestinationRefusal::UnrecordedGuarantee, new_run),
+            (
+                DestinationRefusal::UndeclaredGuarantee,
+                "Select a sink stage whose port method declares exactly_once and takes no \
+                 idempotency key.",
+            ),
+            (
+                DestinationRefusal::Declares {
+                    guarantee: EffectGuarantee::ExactlyOnceKeyed,
+                },
+                restore,
+            ),
+            (
+                DestinationRefusal::Recorded {
+                    guarantee: EffectGuarantee::AtMostOnce,
+                },
+                restore,
+            ),
+        ] {
+            let refusal = ArchiveRefusal::Destinations {
+                run: PathBuf::from("/runs/r1"),
+                refusals: vec![("case_register".to_string(), destination)],
+                sinks: vec!["case_register".to_string()],
+            };
+            let text = ApplicationError::from(&refusal).to_string();
+            let lines: Vec<&str> = text.lines().collect();
+            assert_eq!(lines.len(), 2, "{text}");
+            assert_eq!(lines[1], expected, "{text}");
         }
     }
 

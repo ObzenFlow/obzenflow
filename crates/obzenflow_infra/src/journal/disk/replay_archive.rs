@@ -69,6 +69,7 @@ pub struct DiskReplayArchive {
     failure: FailureEvidence,
     interrupted_appends: Vec<RunManifestInterruptedAppend>,
     rebuilt_by: Option<PathBuf>,
+    history: Option<super::continuation::HistoryLock>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -451,6 +452,7 @@ impl DiskReplayArchive {
                 failure: Default::default(),
                 interrupted_appends: Vec::new(),
                 rebuilt_by: None,
+                history: None,
             });
         }
 
@@ -529,6 +531,7 @@ impl DiskReplayArchive {
             failure,
             interrupted_appends: Vec::new(),
             rebuilt_by: None,
+            history: None,
         })
     }
 
@@ -581,13 +584,17 @@ impl DiskReplayArchive {
             manifest,
             rebuilt_by,
         } = Self::resolve_linked_run(archive_path, verb)?;
-        let live_writer = match liveness {
-            Liveness::Probe => super::continuation::admit(&archive_path, &manifest, verb)?,
+        use super::continuation::Admitted;
+        let (live_writer, history) = match liveness {
+            Liveness::Probe => match super::continuation::admit(&archive_path, &manifest, verb)? {
+                Admitted::LiveWriter => (true, None),
+                Admitted::Stopped(lock) => (false, Some(lock)),
+            },
             Liveness::Probed => {
                 super::continuation::admit_stopped(&archive_path, &manifest, verb)?;
-                false
+                (false, None)
             }
-            Liveness::Stopped => false,
+            Liveness::Stopped => (false, None),
         };
         let mut head = Self::open_manifest(
             archive_path,
@@ -598,6 +605,7 @@ impl DiskReplayArchive {
         )
         .await?;
         head.rebuilt_by = rebuilt_by;
+        head.history = history;
         head.with_ancestors(verb, purpose).await
     }
 
@@ -1129,6 +1137,7 @@ impl DiskReplayArchive {
             failure: Default::default(),
             interrupted_appends: Vec::new(),
             rebuilt_by: None,
+            history: None,
         }
     }
 }

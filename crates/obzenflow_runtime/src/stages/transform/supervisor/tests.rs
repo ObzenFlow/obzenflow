@@ -269,6 +269,41 @@ impl<T: JournalEvent + 'static> obzenflow_core::journal::JournalStorage<T> for T
         Ok(env)
     }
 
+    async fn storage_append_group(
+        &self,
+        group_id: &str,
+        events: Vec<T>,
+        mut options: AppendOptions<T>,
+    ) -> Result<Vec<JournalRecord<T::Payload>>, JournalError> {
+        let size = events.len() as u32;
+        let events: Vec<T> = events
+            .into_iter()
+            .enumerate()
+            .map(|(index, event)| options.capture.prepare(index, event))
+            .collect();
+        let mut guard = self.events.lock().unwrap();
+        let mut prepared = guard.clone();
+        let mut members = Vec::new();
+        for (index, event) in events.into_iter().enumerate() {
+            let mut member = crate::testing::causal_fixture::commit_member(
+                self.id,
+                event,
+                options.frontier.member(index)?,
+                &prepared,
+            )?;
+            member.envelope.provenance.journal.journal_group_id = Some(group_id.to_string());
+            member.envelope.provenance.journal.journal_group_member =
+                Some(obzenflow_core::event::provenance::JournalGroupMember {
+                    index: index as u32,
+                    size,
+                });
+            prepared.push(member.clone());
+            members.push(member);
+        }
+        *guard = prepared;
+        Ok(members)
+    }
+
     async fn storage_read_all_unordered(
         &self,
     ) -> Result<Vec<JournalRecord<T::Payload>>, JournalError> {
@@ -471,6 +506,24 @@ async fn build_transform_harness<
     upstream_window: u64,
     transform_window: u64,
 ) -> TransformHarness<H> {
+    build_transform_harness_with(handler_factory, upstream_window, transform_window, |_| {}).await
+}
+
+async fn build_transform_harness_with<
+    H: crate::stages::common::handlers::UnifiedTransformHandler
+        + Clone
+        + std::fmt::Debug
+        + Send
+        + Sync
+        + 'static,
+    F: FnOnce(StageId) -> H,
+    C: FnOnce(&mut TransformResources<H>),
+>(
+    handler_factory: F,
+    upstream_window: u64,
+    transform_window: u64,
+    configure: C,
+) -> TransformHarness<H> {
     let mut builder = TopologyBuilder::new();
     let s_top = builder.add_stage(Some("s".to_string()));
     let t_top = builder.add_stage(Some("t".to_string()));
@@ -581,6 +634,8 @@ async fn build_transform_harness<
         flow_context,
         stage_constants: None,
     };
+    let mut resources = resources;
+    configure(&mut resources);
 
     let mut ctx = TransformContext::new(resources);
 
@@ -1025,6 +1080,246 @@ async fn binding_fatal_records_once_and_redacted_in_running_and_draining() {
 
 #[tokio::test]
 async fn transform_rebuild_hold_writes_truncated_eof() {
+    for named in [false, true] {
+        rebuild_hold_writes_truncated_eof(named).await;
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct HoldInput {
+    value: u64,
+}
+
+impl TypedPayload for HoldInput {
+    const EVENT_TYPE: &'static str = "test.hold_input";
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct HoldRow {
+    value: u64,
+}
+
+#[derive(Clone)]
+struct HoldRegister(Arc<std::sync::atomic::AtomicUsize>);
+
+#[crate::effects::port]
+impl HoldRegister {
+    #[effect(type = "test.hold_append", exactly_once, records = reply)]
+    fn append(&self, row: &HoldRow) -> Result<u64, crate::effects::EffectError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(row.value)
+    }
+}
+
+fn hold_row(input: &HoldInput) -> HoldRow {
+    HoldRow { value: input.value }
+}
+
+#[derive(Debug)]
+struct AdmitAllSinkBoundary;
+
+#[async_trait]
+impl crate::effects::EffectBoundary for AdmitAllSinkBoundary {
+    fn supports_sink_groups(&self) -> bool {
+        true
+    }
+
+    async fn around_repeatable_effect(
+        &self,
+        _: &crate::effects::EffectIdentity,
+        _: &ChainEvent,
+        mut operation: crate::effects::RepeatableEffectOperation,
+    ) -> crate::effects::EffectBoundaryReport {
+        crate::effects::EffectBoundaryReport {
+            outcome: crate::effects::EffectBoundaryOutcome::Executed(operation.execute().await),
+            control_events: Vec::new(),
+        }
+    }
+
+    async fn around_single_use_effect(
+        &self,
+        _: &crate::effects::EffectIdentity,
+        _: &ChainEvent,
+        operation: crate::effects::SingleUseEffectOperation,
+    ) -> crate::effects::SingleUseEffectBoundaryReport {
+        operation.execute().await.into_report(Vec::new())
+    }
+}
+
+async fn hold_sink_harness(
+    calls: &Arc<std::sync::atomic::AtomicUsize>,
+    history: Option<Arc<crate::effects::EffectHistory>>,
+) -> TransformHarness<
+    impl crate::stages::common::handlers::UnifiedTransformHandler + Clone + std::fmt::Debug + 'static,
+> {
+    use crate::commands::{perform, AnswersEffect};
+    let port = crate::systems::Port::to(HoldRegister(calls.clone()));
+    let declaration =
+        AnswersEffect::<crate::effects::Call<HoldRow>>::declaration(&port).expect("declaration");
+    let registry = EffectPortRegistry::collect_from_declarations([&declaration])
+        .expect("registry")
+        .into_run_registry();
+    let role = perform(hold_row as fn(&HoldInput) -> HoldRow).through(port);
+    let adapter = crate::stages::common::handlers::EffectfulTransformHandlerAdapter::new(
+        crate::effects::SinkHandler::<_, HoldInput>::new(role),
+        Arc::new(AdmitAllSinkBoundary),
+    );
+    build_transform_harness_with(
+        |_| adapter,
+        8,
+        8,
+        |resources| {
+            resources.sink_batch = Some(super::sink_batch::SinkBatch::new(
+                8,
+                std::time::Duration::ZERO,
+            ));
+            resources.effect_ports = registry;
+            resources.effect_declarations = vec![declaration.runtime_projection()];
+            if history.is_some() {
+                resources.runtime_execution = crate::execution::RuntimeExecution::new(
+                    crate::execution::RuntimeMode::Rebuild {
+                        stages: vec![resources.stage_id],
+                    },
+                    None,
+                );
+            }
+            resources.effect_history = history;
+        },
+    )
+    .await
+}
+
+async fn append_hold_inputs(
+    registry: &BackpressureRegistry,
+    upstream: StageId,
+    journal: &Arc<dyn Journal<ChainEvent>>,
+    values: std::ops::RangeInclusive<u64>,
+) {
+    for value in values {
+        registry
+            .writer(upstream)
+            .reserve(1)
+            .expect("seed reserve")
+            .commit(1);
+        journal
+            .append(
+                ChainEventFactory::data_event(
+                    WriterId::from(upstream),
+                    HoldInput::EVENT_TYPE,
+                    std::num::NonZeroU32::MIN,
+                    json!({ "value": value }),
+                ),
+                Default::default(),
+            )
+            .await
+            .expect("append an input");
+    }
+}
+
+async fn effect_records_in(
+    journal: &Arc<dyn Journal<ChainEvent>>,
+) -> Vec<obzenflow_core::event::payloads::effect_payload::EffectRecord> {
+    journal
+        .read_causally_ordered()
+        .await
+        .expect("read the data journal")
+        .iter()
+        .filter_map(|envelope| match &envelope.payload {
+            ChainPayload::Execution(ExecutionPayload::EffectRecord(record)) => {
+                Some(record.as_ref().clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn rebuild_open_group_commits_before_cancel() {
+    use obzenflow_core::event::payloads::flow_control_payload::{EofKind, FlowControlPayload};
+    let recorded_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (mut supervisor, mut ctx, registry, s, _t, _k, upstream_journal, data_journal) =
+        hold_sink_harness(&recorded_calls, None).await;
+    append_hold_inputs(&registry, s, &upstream_journal, 1..=2).await;
+    for _ in 0..8 {
+        if recorded_calls.load(Ordering::SeqCst) == 2 {
+            break;
+        }
+        supervisor
+            .dispatch_state(&TransformState::Running, &mut ctx)
+            .await
+            .expect("dispatch a recorded input");
+    }
+    let records = effect_records_in(&data_journal).await;
+    assert_eq!(records.len(), 2, "the recorded run settles two calls");
+    let history = Arc::new(
+        crate::effects::EffectHistory::from_records(
+            records[0].cursor.recorded_flow_id.clone(),
+            records,
+        )
+        .expect("index the recorded calls"),
+    );
+
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (mut supervisor, mut ctx, registry, s, _t, _k, upstream_journal, data_journal) =
+        hold_sink_harness(&calls, Some(history)).await;
+    let (observer, mut ended) = tokio::sync::mpsc::unbounded_channel();
+    {
+        let resources = ctx.resources_mut().unwrap();
+        let control = resources.runtime_execution.rebuild_control().unwrap();
+        control.observe_recording_end(observer);
+        control.record_hold();
+    }
+    append_hold_inputs(&registry, s, &upstream_journal, 1..=3).await;
+    let mut directive = None;
+    for _ in 0..8 {
+        let next = supervisor
+            .dispatch_state(&TransformState::Running, &mut ctx)
+            .await
+            .expect("dispatch a rebuild input");
+        if matches!(
+            next,
+            EventLoopDirective::Transition(TransformEvent::RecordingEnded)
+        ) {
+            directive = Some(next);
+            break;
+        }
+    }
+    assert!(
+        directive.is_some(),
+        "the third input has no recorded outcome"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(effect_records_in(&data_journal).await.len(), 2);
+    assert!(
+        ended.try_recv().is_err(),
+        "the pipeline gets no notice while the open group can still change the destination"
+    );
+
+    let resources = ctx.resources_mut().unwrap();
+    TransformAction::ForwardEOF
+        .execute_resources(resources)
+        .await
+        .unwrap();
+    let ends: Vec<EofKind> = data_journal
+        .read_causally_ordered()
+        .await
+        .unwrap()
+        .iter()
+        .filter_map(|envelope| match &envelope.payload {
+            ChainPayload::FlowControl(FlowControlPayload::Eof { kind, .. }) => Some(*kind),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ends, vec![EofKind::Truncated]);
+    assert!(ended.try_recv().is_err());
+    TransformAction::ReportHold
+        .execute_resources(resources)
+        .await
+        .unwrap();
+    assert!(ended.try_recv().is_ok());
+}
+
+async fn rebuild_hold_writes_truncated_eof(named: bool) {
     use obzenflow_core::event::payloads::flow_control_payload::{EofKind, FlowControlPayload};
     let fatal = StageFatal::new(
         StageFatalCode::Replay,
@@ -1045,14 +1340,17 @@ async fn transform_rebuild_hold_writes_truncated_eof() {
         WriterId::from(t),
     );
     let execution = crate::execution::RuntimeExecution::new(
-        crate::execution::RuntimeMode::Rebuild { stages: Vec::new() },
+        crate::execution::RuntimeMode::Rebuild {
+            stages: if named { vec![t] } else { Vec::new() },
+        },
         None,
     );
     let (observer, mut ended) = tokio::sync::mpsc::unbounded_channel();
-    execution
-        .rebuild_control()
-        .unwrap()
-        .observe_recording_end(observer);
+    let control = execution.rebuild_control().unwrap();
+    control.observe_recording_end(observer);
+    if named {
+        control.record_hold();
+    }
     ctx.resources_mut().unwrap().runtime_execution = execution;
 
     registry

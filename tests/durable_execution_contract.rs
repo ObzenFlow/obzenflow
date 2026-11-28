@@ -43,7 +43,7 @@ use gateway_demo::domain::{
 use gateway_demo::gateway::ProcessorResponse;
 use obzenflow::application::ingress::{IngestionConfig, IngressRefusalReason, IngressTiming};
 use obzenflow::application::{
-    verify_call_logs, CallLogCheck, CallLogVerdict, FlowApplication, HostedIngress,
+    verify_call_logs, CallLogCheck, CallLogLimit, CallLogVerdict, FlowApplication, HostedIngress,
 };
 use obzenflow::commands::perform;
 use obzenflow::effects::simulated::CallLog;
@@ -2430,7 +2430,7 @@ async fn durable_execution_contract() {
     for (name, killed) in [("S8", false), ("S8b", true)] {
         let scenario = Scenario::fresh(&name.to_lowercase());
         let mut never_read = History::new(name, &scenario);
-        never_read.call_log = CallLogVerdict::Uncertified;
+        never_read.call_log = CallLogVerdict::Uncertified(CallLogLimit::NoFirstRunCall);
         std::fs::remove_file(scenario.store_input()).expect("replace the store input");
         assert!(std::process::Command::new("mkfifo")
             .arg(scenario.store_input())
@@ -7792,18 +7792,31 @@ mod csv_register {
         let output = read_log(&log);
         assert!(
             output.contains(
-                "The recording contains an outcome for 2 calls of register. The rebuild made \
-                 these calls again."
+                "The rebuild made 2 successful calls to the system of register again. Each call \
+                 had the recorded request hash and got the recorded reply."
             ),
             "{output}"
         );
 
-        Child::spawn(&scenario, resume(&refused), None)
+        let resumed = Child::spawn(&scenario, resume(&refused), None)
             .completed()
             .await;
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
             payment_rows(&ORDERS)
+        );
+        let check = verify_call_logs(
+            &[killed.clone(), refused.clone(), rebuilt.clone(), resumed],
+            &[scenario.ledger()],
+        )
+        .expect("the lineage check runs");
+        let CallLogCheck::Judged { logs, .. } = &check else {
+            panic!("the four runs name one lineage: {check:?}");
+        };
+        assert_eq!(
+            logs[0].verdict,
+            CallLogVerdict::Passed,
+            "the rebuild makes no call to the gateway: {logs:?}"
         );
         assert!(
             damage_files(&scenario).is_empty(),
@@ -7925,14 +7938,16 @@ mod csv_register {
             "{}",
             log_tail(&log)
         );
+        let output = read_log(&log);
         assert!(
-            read_log(&log).contains(
-                "The destination contains only the data that this rebuild wrote before it \
-                     stopped."
+            output.contains(
+                "The rebuild made 1 successful call to the system of register again before it \
+                 stopped."
             ),
             "{}",
             log_tail(&log)
         );
+        assert!(!output.contains("contains only"), "{}", log_tail(&log));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -8005,6 +8020,65 @@ mod csv_register {
             serde_json::json!(refused.display().to_string())
         );
         assert_eq!(std::fs::read_to_string(&file).unwrap(), rows(&ENTRIES));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resume_during_rebuild_refused() {
+        let scenario = fresh("resume_during_rebuild");
+        let file = register_file(&scenario);
+        let (_, refused) = refuse_removed_register(&scenario).await;
+        let rebuild_child = Child::spawn(
+            &scenario,
+            [
+                rebuild(&refused, &["register"]),
+                sink_group_config(&scenario, 1),
+            ]
+            .concat(),
+            Some(Hold::RegisterWrite(1)),
+        );
+        let rebuilt = rebuild_child.run().await;
+        until(&rebuilt, "first rebuilt row", |_| {
+            std::fs::read_to_string(&file).unwrap_or_default() == rows(&ENTRIES[..1])
+        })
+        .await;
+
+        let runs = scenario.runs();
+        let child = Child::spawn(&scenario, resume(&refused), None);
+        let log = child.log.clone();
+        assert!(!child.exit().await.success());
+        assert_eq!(
+            scenario.runs(),
+            runs,
+            "the refusal creates no run directory"
+        );
+        let head = std::fs::canonicalize(&refused).unwrap();
+        let output = read_log(&log);
+        assert!(
+            output.contains(&format!(
+                "ObzenFlow cannot resume {0}, because a rebuild of {0} still runs.\nWait until the \
+                 rebuild stops. Then resume {0} again.",
+                head.display()
+            )),
+            "{output}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            rows(&ENTRIES[..1]),
+            "the refused resume leaves the register file as the rebuild wrote it"
+        );
+
+        std::fs::write(scenario.release(), b"").unwrap();
+        let rebuild_log = rebuild_child.log.clone();
+        assert!(
+            rebuild_child.exit().await.success(),
+            "{}",
+            log_tail(&rebuild_log)
+        );
+        Child::spawn(&scenario, resume(&refused), None)
+            .completed()
+            .await;
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), rows(&ENTRIES));
+        assert!(damage_files(&scenario).is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]

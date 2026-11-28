@@ -94,6 +94,60 @@ fn expected_contract_keys_fallback_to_legacy_stage_pair_without_feed_plan() {
     assert!(keys.contains(&FeedKey::legacy_stage_pair(upstream, downstream)));
 }
 
+#[cfg(test)]
+fn routed_feed(upstream: StageId, downstream: StageId, event_type: &str) -> LogicalFeed {
+    LogicalFeed {
+        key: FeedKey::new(upstream, downstream, event_type, FeedRole::Input),
+        selected_payload: PayloadTypeDescriptor {
+            type_hint: TypeHintInfo::exact(event_type),
+            event_type: Some(event_type.to_string()),
+            event_kind: Some(obzenflow_core::event::EventKind::Fact),
+            schema_version: Some(1),
+            visibility: FactVisibility::Routable,
+        },
+    }
+}
+
+#[test]
+fn selection_routed_output_returns_descriptor() {
+    let [open_case, unopened_alerts, case_register] = [(); 3].map(|_| StageId::new());
+    let feed_plan = FeedPlan::new(
+        HashMap::new(),
+        vec![
+            routed_feed(open_case, unopened_alerts, "aml.case_unavailable"),
+            routed_feed(open_case, case_register, "aml.case_opened"),
+        ],
+    );
+    for (sink, event_type) in [
+        (unopened_alerts, "aml.case_unavailable"),
+        (case_register, "aml.case_opened"),
+    ] {
+        let selected = crate::stages::resources_builder::selected_event_types(&feed_plan, sink);
+        let descriptors: Vec<String> = selected[&open_case]
+            .iter()
+            .map(|descriptor| descriptor.event_type.to_string())
+            .collect();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(descriptors, [event_type]);
+    }
+}
+
+#[test]
+fn selection_untyped_feed_returns_no_entry() {
+    let [upstream, sink] = [(); 2].map(|_| StageId::new());
+    let feed_plan = FeedPlan::new(
+        HashMap::new(),
+        vec![LogicalFeed {
+            key: FeedKey::new(upstream, sink, "unspecified", FeedRole::Input),
+            selected_payload: PayloadTypeDescriptor::from_type_hint(
+                TypeHintInfo::Unspecified,
+                FactVisibility::Routable,
+            ),
+        }],
+    );
+    assert!(crate::stages::resources_builder::selected_event_types(&feed_plan, sink).is_empty());
+}
+
 #[test]
 fn edges_from_sources_carry_the_contracts_the_runtime_evaluates() {
     let [source, transform, sink, audit] = [(); 4].map(|_| StageId::new());

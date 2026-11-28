@@ -81,7 +81,7 @@ ObzenFlow refuses all three verbs for a run that still has a live writer.
 ObzenFlow refuses all three verbs for a flow with a cycle.
 ObzenFlow refuses a resume when the connector of a source cannot continue its recorded input.
 ObzenFlow refuses a rebuild of a sink stage that the run did not record.
-ObzenFlow refuses a rebuild of a sink stage if this build or the history of the run gives its port method a guarantee other than exactly_once.";
+ObzenFlow refuses a rebuild of a sink stage if its port method is not exactly_once or takes an idempotency key. ObzenFlow checks the method in this build and in the history of the run.";
 
 #[derive(Parser, Debug, Clone)]
 #[command(about = "ObzenFlow Application", after_long_help = ADMISSION_TABLE)]
@@ -2773,13 +2773,21 @@ resume_from = "/tmp/recorded"
     fn help_archive_claims_match_decisions() {
         use clap::CommandFactory;
         use obzenflow_core::event::payloads::flow_control_payload::EofKind;
+        use obzenflow_core::journal::archive::EffectGuarantee;
         use obzenflow_core::journal::archive_actions::{
             decide, ArchiveEvidence, ArchiveOverrides, FailureEvidence, FlowEvidence,
             SourceEvidence,
         };
         use obzenflow_core::journal::ArchiveStatus;
 
-        let flow = FlowEvidence::default();
+        let guarantees = vec![(
+            "register".to_string(),
+            vec![EffectGuarantee::ExactlyOnceIdempotent],
+        )];
+        let flow = FlowEvidence {
+            guarantees: guarantees.clone(),
+            ..FlowEvidence::default()
+        };
         let admission_groups = |verb: ReplayVerb| {
             let mut plain = Vec::new();
             let mut flag_only = Vec::new();
@@ -2799,7 +2807,7 @@ resume_from = "/tmp/recorded"
                     }],
                     failure: FailureEvidence::Other,
                     sinks: vec!["register".into()],
-                    guarantees: Vec::new(),
+                    guarantees: guarantees.clone(),
                 };
                 let stages = match verb {
                     ReplayVerb::Rebuild => vec!["register".to_string()],
@@ -3334,11 +3342,11 @@ port = "abc"
                 guarantees: vec![
                     (
                         "case_register".to_string(),
-                        vec![EffectGuarantee::ExactlyOnce],
+                        vec![EffectGuarantee::ExactlyOnceIdempotent],
                     ),
                     (
                         "totals_report".to_string(),
-                        vec![EffectGuarantee::ExactlyOnce],
+                        vec![EffectGuarantee::ExactlyOnceIdempotent],
                     ),
                 ],
             }
@@ -3368,7 +3376,7 @@ port = "abc"
                 guarantees: vec![
                     (
                         "case_register".to_string(),
-                        vec![EffectGuarantee::ExactlyOnce],
+                        vec![EffectGuarantee::ExactlyOnceIdempotent],
                     ),
                     (
                         "totals_report".to_string(),
@@ -3613,26 +3621,58 @@ port = "abc"
                     )
                 },
             ));
-            lines.push(check_line(
-                "a sink stage if this build or the history of the run gives its port method a \
-                 guarantee other than exactly_once",
-                &archive(ArchiveStatus::Cancelled, finished()),
-                &continuing,
-                "totals_report",
-                |refusal| {
-                    matches!(
-                        refusal,
-                        ArchiveRefusal::Destinations { refusals, .. }
-                            if refusals.iter().all(|(_, refusal)| {
-                                matches!(
-                                    refusal,
-                                    DestinationRefusal::Declares { .. }
-                                        | DestinationRefusal::Recorded { .. }
-                                )
-                            })
-                    )
-                },
-            ));
+            let cancelled = archive(ArchiveStatus::Cancelled, finished());
+            let without = |guarantees: &[(String, Vec<EffectGuarantee>)]| {
+                guarantees
+                    .iter()
+                    .filter(|(stage, _)| stage != "case_register")
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            let unrecorded = ArchiveEvidence {
+                guarantees: without(&cancelled.guarantees),
+                ..cancelled.clone()
+            };
+            let undeclared = FlowEvidence {
+                guarantees: without(&continuing.guarantees),
+                ..continuing.clone()
+            };
+            let keyed = ArchiveEvidence {
+                guarantees: vec![(
+                    "case_register".to_string(),
+                    vec![EffectGuarantee::ExactlyOnceKeyed],
+                )],
+                ..cancelled.clone()
+            };
+            let mut guarantee_lines: Vec<String> = [
+                (&cancelled, &continuing, "totals_report"),
+                (&cancelled, &undeclared, "case_register"),
+                (&unrecorded, &continuing, "case_register"),
+                (&keyed, &continuing, "case_register"),
+            ]
+            .into_iter()
+            .map(|(evidence, flow, stage)| {
+                check_line(
+                    "a sink stage if its port method is not exactly_once or takes an idempotency \
+                     key. ObzenFlow checks the method in this build and in the history of the run",
+                    evidence,
+                    flow,
+                    stage,
+                    |refusal| {
+                        matches!(
+                            refusal,
+                            ArchiveRefusal::Destinations { refusals, .. }
+                                if refusals.iter().all(|(_, refusal)| {
+                                    *refusal != DestinationRefusal::Unrecorded
+                                })
+                        )
+                    },
+                )
+            })
+            .collect();
+            guarantee_lines.dedup();
+            assert_eq!(guarantee_lines.len(), 1, "{guarantee_lines:?}");
+            lines.append(&mut guarantee_lines);
 
             assert_eq!(lines.join("\n"), ADMISSION_TABLE);
         }

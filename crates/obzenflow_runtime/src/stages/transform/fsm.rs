@@ -1224,6 +1224,7 @@ impl<H: UnifiedTransformHandler + Send + Sync + 'static> TransformAction<H> {
 
             TransformAction::ReportHold => {
                 if let Some(control) = ctx.runtime_execution.rebuild_control() {
+                    control.record_share_end(ctx.stage_id);
                     control.record_hold();
                 }
                 tracing::info!(

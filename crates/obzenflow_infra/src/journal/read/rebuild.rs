@@ -6,11 +6,15 @@ use super::{open_disk_run, JournalReadError};
 use obzenflow_core::event::payloads::chain_payload::EventKind;
 use obzenflow_core::event::payloads::effect_payload::EffectOutcomePayload;
 use obzenflow_core::event::payloads::execution_payload::ExecutionPayload;
+use obzenflow_core::event::provenance::ChainEventProvenance;
 use obzenflow_core::event::ChainPayload;
-use obzenflow_core::journal::read::{RunOutcome, RunRecordData};
-use obzenflow_core::EventId;
+use obzenflow_core::journal::read::{RunJournalKind, RunOutcome, RunRecordData};
+use obzenflow_core::{EventDescriptor, EventId, StageId};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::str::FromStr;
+
+pub(crate) type SelectedEventTypes = HashMap<StageId, HashSet<EventDescriptor>>;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct RebuildTally {
@@ -29,24 +33,50 @@ pub(crate) struct SinkTally {
 struct Observed {
     made: HashSet<String>,
     settled: HashSet<EventId>,
-    delivered: Vec<(EventId, String)>,
+    delivered: Vec<EventId>,
+}
+
+struct Inputs {
+    inbound: Vec<String>,
+    selected: SelectedEventTypes,
+}
+
+impl Inputs {
+    fn reads(&self, upstream: &str, upstream_id: StageId, event: &ChainEventProvenance) -> bool {
+        if !self.inbound.iter().any(|key| key == upstream) {
+            return false;
+        }
+        match self.selected.get(&upstream_id) {
+            Some(selected) if !selected.is_empty() => selected.contains(&EventDescriptor {
+                event_kind: event.event_kind,
+                event_type: event.event_type.clone().into(),
+                payload_schema_version: event.payload_schema_version,
+            }),
+            _ => true,
+        }
+    }
 }
 
 pub(crate) async fn read_rebuild_tally(
     run_dir: &Path,
     stages: &[String],
+    selected_event_types: &(dyn Fn(StageId) -> SelectedEventTypes + Sync),
 ) -> Result<RebuildTally, JournalReadError> {
     let mut snapshot = open_disk_run(run_dir).await?;
-    let upstream: HashMap<String, Vec<String>> = stages
+    let upstream: HashMap<String, Inputs> = stages
         .iter()
         .map(|stage| {
-            let inbound = snapshot
-                .manifest()
-                .stages
-                .get(stage)
-                .map(|recorded| recorded.inbound.clone())
-                .unwrap_or_default();
-            (stage.clone(), inbound)
+            let recorded = snapshot.manifest().stages.get(stage);
+            let inputs = Inputs {
+                inbound: recorded
+                    .map(|recorded| recorded.inbound.clone())
+                    .unwrap_or_default(),
+                selected: recorded
+                    .and_then(|recorded| StageId::from_str(&recorded.stage_id).ok())
+                    .map(selected_event_types)
+                    .unwrap_or_default(),
+            };
+            (stage.clone(), inputs)
         })
         .collect();
     let mut observed: HashMap<String, Observed> = stages
@@ -57,11 +87,11 @@ pub(crate) async fn read_rebuild_tally(
         let RunRecordData::Chain(row) = &record.record else {
             continue;
         };
-        let Some(stage) = record
+        let Some((stage, stage_id)) = record
             .journal
             .stage
             .as_ref()
-            .map(|stage| stage.key.as_str())
+            .map(|stage| (stage.key.as_str(), stage.id))
         else {
             continue;
         };
@@ -83,15 +113,15 @@ pub(crate) async fn read_rebuild_tally(
                 }
             }
         }
-        if !matches!(event.event_kind, EventKind::Fact | EventKind::CompositeData) {
+        if record.journal.kind != RunJournalKind::Data
+            || !matches!(event.event_kind, EventKind::Fact | EventKind::CompositeData)
+        {
             continue;
         }
-        for (sink, inbound) in &upstream {
-            if inbound.iter().any(|key| key == stage) {
+        for (sink, inputs) in &upstream {
+            if inputs.reads(stage, stage_id, event) {
                 if let Some(observed) = observed.get_mut(sink) {
-                    observed
-                        .delivered
-                        .push((event.id, event.event_type.clone()));
+                    observed.delivered.push(event.id);
                 }
             }
         }
@@ -110,19 +140,10 @@ pub(crate) async fn read_rebuild_tally(
         .iter()
         .map(|stage| {
             let observed = observed.remove(stage).unwrap_or_default();
-            let accepted: HashSet<&str> = observed
-                .delivered
-                .iter()
-                .filter(|(id, _)| observed.settled.contains(id))
-                .map(|(_, event_type)| event_type.as_str())
-                .collect();
             let unsettled = observed
                 .delivered
                 .iter()
-                .filter(|(id, event_type)| {
-                    !observed.settled.contains(id)
-                        && (accepted.is_empty() || accepted.contains(event_type.as_str()))
-                })
+                .filter(|id| !observed.settled.contains(id))
                 .count();
             SinkTally {
                 stage: stage.clone(),

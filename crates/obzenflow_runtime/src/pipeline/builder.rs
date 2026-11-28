@@ -498,6 +498,7 @@ impl PipelineBuilder {
                     .unwrap_or(RunSubstrateState::Ephemeral),
                 flow_effective_config: self.flow_effective_config.clone(),
                 archive_flow_evidence: self.archive_flow_evidence.clone(),
+                feed_plan: self.feed_plan.clone(),
             },
         ))
     }

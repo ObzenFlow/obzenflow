@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use obzenflow_core::event::{ChainEvent, JournalEvent, SystemEvent};
 use obzenflow_core::journal::archive::manifest::{
-    EffectGuarantee, RunManifest, JOURNAL_SCHEMA_VERSION, RUN_MANIFEST_FILENAME,
+    RunManifest, JOURNAL_SCHEMA_VERSION, RUN_MANIFEST_FILENAME,
 };
 use obzenflow_core::journal::archive::ReplayError;
 use obzenflow_core::journal::archive_actions::{
@@ -243,25 +243,18 @@ async fn verdict(
         }
     };
     let command = format!("--{}-from {}", verb.word(), shell_path(run_dir));
+    let run = admission_run(run_dir, &opened);
+    if verb == ReplayVerb::Rebuild {
+        return rebuild_verdict(&run, &command, &evidence, flow);
+    }
     match decide(
         verb,
-        &admission_run(run_dir, &opened),
+        &run,
         &evidence,
         flow,
         ArchiveOverrides::default(),
         &[],
     ) {
-        Ok(None) if verb == ReplayVerb::Rebuild => {
-            let sinks = rebuildable_sinks(&evidence);
-            format!(
-                "admitted: {command} --stage <stage>\nsink stages: {}",
-                if sinks.is_empty() {
-                    "none".to_string()
-                } else {
-                    sinks.join(", ")
-                }
-            )
-        }
         Ok(None) => format!("admitted: {command}"),
         Ok(Some(_)) => format!("admitted, with a warning: {command}"),
         Err(refusal) => {
@@ -287,20 +280,47 @@ fn opener_text(error: ApplicationError) -> String {
     }
 }
 
-fn rebuildable_sinks(evidence: &ArchiveEvidence) -> Vec<String> {
-    evidence
-        .sinks
-        .iter()
-        .filter(|sink| {
-            evidence
-                .guarantees
-                .iter()
-                .filter(|(stage_key, _)| stage_key == *sink)
-                .flat_map(|(_, guarantees)| guarantees)
-                .all(|guarantee| *guarantee == EffectGuarantee::ExactlyOnce)
-        })
-        .cloned()
-        .collect()
+fn rebuild_verdict(
+    run: &Path,
+    command: &str,
+    evidence: &ArchiveEvidence,
+    flow: &FlowEvidence,
+) -> String {
+    let admitted = |sinks: &[String]| {
+        format!(
+            "admitted: {command} --stage <stage>\nsink stages: {}",
+            sinks.join(", ")
+        )
+    };
+    let refusal = match decide(
+        ReplayVerb::Rebuild,
+        run,
+        evidence,
+        flow,
+        ArchiveOverrides::default(),
+        &evidence.sinks,
+    ) {
+        Ok(_) if evidence.sinks.is_empty() => {
+            return format!(
+                "ObzenFlow cannot rebuild from {}, because the run recorded no sink stage.",
+                run.display()
+            )
+        }
+        Ok(_) => return admitted(&evidence.sinks),
+        Err(refusal) => refusal,
+    };
+    if let ArchiveRefusal::Destinations { refusals, .. } = &refusal {
+        let rebuildable: Vec<String> = evidence
+            .sinks
+            .iter()
+            .filter(|sink| !refusals.iter().any(|(stage, _)| stage == *sink))
+            .cloned()
+            .collect();
+        if !rebuildable.is_empty() {
+            return admitted(&rebuildable);
+        }
+    }
+    ApplicationError::archive_refusal(&refusal, None).to_string()
 }
 
 fn recorded_flow_evidence(
@@ -597,6 +617,7 @@ pub(crate) fn load_manifest(run_dir: &Path) -> Result<RunManifest, JournalInspec
 #[cfg(test)]
 mod tests {
     use super::*;
+    use obzenflow_core::journal::archive::EffectGuarantee;
     use obzenflow_core::journal::JournalReader;
     use obzenflow_runtime::runtime_config::JournalSync;
 
@@ -1215,6 +1236,107 @@ mod tests {
                 !output.exists(),
                 "version refusal must precede output creation"
             );
+        }
+    }
+
+    fn sink_evidence(
+        sinks: &[&str],
+        guarantees: Vec<(&str, Vec<EffectGuarantee>)>,
+    ) -> (ArchiveEvidence, FlowEvidence) {
+        let guarantees: Vec<(String, Vec<EffectGuarantee>)> = guarantees
+            .into_iter()
+            .map(|(stage, listed)| (stage.to_string(), listed))
+            .collect();
+        (
+            ArchiveEvidence {
+                status: ArchiveStatus::Completed,
+                live_writer: false,
+                sources: Vec::new(),
+                failure: FailureEvidence::Other,
+                sinks: sinks.iter().map(|sink| sink.to_string()).collect(),
+                guarantees: guarantees.clone(),
+            },
+            FlowEvidence {
+                guarantees,
+                ..FlowEvidence::default()
+            },
+        )
+    }
+
+    fn rebuild_line(evidence: &(ArchiveEvidence, FlowEvidence)) -> String {
+        rebuild_verdict(
+            Path::new("/runs/r1"),
+            "--rebuild-from /runs/r1",
+            &evidence.0,
+            &evidence.1,
+        )
+    }
+
+    #[test]
+    fn rebuild_verdict_returns_admitted_sinks() {
+        let evidence = sink_evidence(
+            &["case_register", "output", "totals_report"],
+            vec![
+                (
+                    "case_register",
+                    vec![EffectGuarantee::ExactlyOnceIdempotent],
+                ),
+                ("totals_report", vec![EffectGuarantee::AtLeastOnce]),
+            ],
+        );
+        assert_eq!(
+            rebuild_line(&evidence),
+            "admitted: --rebuild-from /runs/r1 --stage <stage>\nsink stages: case_register"
+        );
+    }
+
+    #[test]
+    fn rebuild_sink_list_omits_keyed_stage() {
+        let evidence = sink_evidence(
+            &["case_register", "postings"],
+            vec![
+                (
+                    "case_register",
+                    vec![EffectGuarantee::ExactlyOnceIdempotent],
+                ),
+                ("postings", vec![EffectGuarantee::ExactlyOnceKeyed]),
+            ],
+        );
+        assert_eq!(
+            rebuild_line(&evidence),
+            "admitted: --rebuild-from /runs/r1 --stage <stage>\nsink stages: case_register"
+        );
+    }
+
+    #[test]
+    fn rebuild_verdict_without_admitted_sink_refused() {
+        let declared = sink_evidence(
+            &["digest_summary"],
+            vec![("digest_summary", vec![EffectGuarantee::AtLeastOnce])],
+        );
+        assert_eq!(
+            rebuild_line(&declared),
+            "ObzenFlow cannot rebuild 'digest_summary' from /runs/r1, because its port method \
+             declares at_least_once. A rebuild calls again only an exactly_once port method that \
+             takes no idempotency key. ObzenFlow checks the method in this build and in the \
+             history of the run.\nRestore the destination of 'digest_summary' from a copy."
+        );
+        let undeclared = sink_evidence(&["output"], Vec::new());
+        assert_eq!(
+            rebuild_line(&undeclared),
+            "ObzenFlow cannot rebuild 'output' from /runs/r1, because no port method of the \
+             stage declares a guarantee in this build. A rebuild calls again only an exactly_once \
+             port method that takes no idempotency key. ObzenFlow checks the method in this \
+             build and in the history of the run.\nSelect a sink stage whose port method \
+             declares exactly_once and takes no idempotency key."
+        );
+        let sinkless = sink_evidence(&[], Vec::new());
+        assert_eq!(
+            rebuild_line(&sinkless),
+            "ObzenFlow cannot rebuild from /runs/r1, because the run recorded no sink stage."
+        );
+        for evidence in [declared, undeclared, sinkless] {
+            assert!(!rebuild_line(&evidence).contains("admitted"));
         }
     }
 }

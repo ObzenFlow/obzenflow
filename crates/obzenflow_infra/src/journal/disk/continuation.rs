@@ -6,7 +6,9 @@
 //! run's write-once claim inside that run's location; a run is the head only
 //! when it carries no claim and has no live journal writer.
 
-use obzenflow_core::journal::archive::manifest::{RunManifest, JOURNAL_SCHEMA_VERSION};
+use obzenflow_core::journal::archive::manifest::{
+    RunManifest, JOURNAL_SCHEMA_VERSION, RUN_MANIFEST_FILENAME,
+};
 use obzenflow_core::journal::archive::ReplayError;
 use obzenflow_core::journal::archive_actions::ReplayVerb;
 use obzenflow_core::FlowId;
@@ -209,19 +211,50 @@ pub(crate) fn publish_claim(
     }
 }
 
+pub(crate) struct HistoryLock {
+    _manifest: File,
+}
+
+pub(crate) enum Admitted {
+    LiveWriter,
+    Stopped(HistoryLock),
+}
+
 pub(crate) fn admit(
     run: &Path,
     manifest: &RunManifest,
     verb: ReplayVerb,
-) -> Result<bool, ReplayError> {
+) -> Result<Admitted, ReplayError> {
     if has_live_writer(run, manifest)? {
-        return Ok(true);
+        return Ok(Admitted::LiveWriter);
     }
+    admit_stopped(run, manifest, verb)?;
+    let lock = hold_history(run, verb)?;
     admit_stopped(run, manifest, verb)?;
     if verb == ReplayVerb::Resume {
         refuse_unwritable(run)?;
     }
-    Ok(false)
+    Ok(Admitted::Stopped(lock))
+}
+
+fn hold_history(run: &Path, verb: ReplayVerb) -> Result<HistoryLock, ReplayError> {
+    let path = run.join(RUN_MANIFEST_FILENAME);
+    let failed = || format!("ObzenFlow cannot lock {}", path.display());
+    let manifest = File::open(&path).map_err(|error| io_error(failed(), error))?;
+    let held = match verb {
+        ReplayVerb::Rebuild => manifest.try_lock(),
+        ReplayVerb::Resume | ReplayVerb::Replay => manifest.try_lock_shared(),
+    };
+    match held {
+        Ok(()) => Ok(HistoryLock {
+            _manifest: manifest,
+        }),
+        Err(TryLockError::WouldBlock) => Err(ReplayError::HistoryInUse {
+            verb,
+            archive: run.to_path_buf(),
+        }),
+        Err(TryLockError::Error(error)) => Err(io_error(failed(), error)),
+    }
 }
 
 pub(crate) fn admit_stopped(
@@ -503,5 +536,73 @@ mod tests {
             files(&runs[0]).is_empty(),
             "the probe leaves nothing behind"
         );
+    }
+
+    fn recorded_run(root: &Path) -> PathBuf {
+        let run = run_dirs(root, &["head"]).remove(0);
+        std::fs::write(run.join(RUN_MANIFEST_FILENAME), b"{}").unwrap();
+        run
+    }
+
+    fn in_use(outcome: Result<HistoryLock, ReplayError>) -> Option<ReplayVerb> {
+        match outcome {
+            Err(ReplayError::HistoryInUse { verb, .. }) => Some(verb),
+            Err(other) => panic!("an unexpected refusal: {other:?}"),
+            Ok(_) => None,
+        }
+    }
+
+    #[test]
+    fn resume_held_rebuild_lock_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let run = recorded_run(temp.path());
+        let _rebuild = hold_history(&run, ReplayVerb::Rebuild).unwrap();
+        assert_eq!(
+            in_use(hold_history(&run, ReplayVerb::Resume)),
+            Some(ReplayVerb::Resume)
+        );
+    }
+
+    #[test]
+    fn rebuild_held_history_lock_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let run = recorded_run(temp.path());
+        for holder in [ReplayVerb::Resume, ReplayVerb::Rebuild] {
+            let _held = hold_history(&run, holder).unwrap();
+            assert_eq!(
+                in_use(hold_history(&run, ReplayVerb::Rebuild)),
+                Some(ReplayVerb::Rebuild),
+                "{holder:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resume_held_resume_lock_returns_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let run = recorded_run(temp.path());
+        let _first = hold_history(&run, ReplayVerb::Resume).unwrap();
+        assert_eq!(in_use(hold_history(&run, ReplayVerb::Resume)), None);
+    }
+
+    #[test]
+    fn resume_dropped_rebuild_lock_returns_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let run = recorded_run(temp.path());
+        drop(hold_history(&run, ReplayVerb::Rebuild).unwrap());
+        assert_eq!(in_use(hold_history(&run, ReplayVerb::Resume)), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rebuild_unwritable_location_returns_lock() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let run = recorded_run(temp.path());
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let held = hold_history(&run, ReplayVerb::Rebuild);
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(in_use(held), None);
+        assert_eq!(files(&run), [RUN_MANIFEST_FILENAME]);
     }
 }

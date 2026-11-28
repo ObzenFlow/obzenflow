@@ -67,13 +67,11 @@ pub(super) fn rebuild_holds<H: UnifiedTransformHandler>(
     ctx: &mut TransformResources<H>,
     fatal: &StageFatal,
 ) -> bool {
-    let Some(control) = ctx.runtime_execution.rebuild_control() else {
-        return false;
-    };
-    if fatal.reason != obzenflow_core::event::StageFatalReason::RecordingEnded {
+    if ctx.runtime_execution.rebuild_control().is_none()
+        || fatal.reason != obzenflow_core::event::StageFatalReason::RecordingEnded
+    {
         return false;
     }
-    control.record_share_end(ctx.stage_id);
     ctx.terminal_eof_kind = Some(
         ctx.terminal_eof_kind
             .unwrap_or(obzenflow_core::event::payloads::flow_control_payload::EofKind::Natural)

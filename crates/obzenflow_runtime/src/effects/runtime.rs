@@ -815,6 +815,10 @@ impl EffectsCore {
         self.halt.as_ref().map(AuthoringHalt::stage_fatal)
     }
 
+    fn halted(&self) -> bool {
+        self.halt.is_some()
+    }
+
     #[cfg(test)]
     pub(crate) fn next_effect_ordinal_for_test(&self) -> EffectOrdinal {
         self.next_effect_ordinal
@@ -1911,6 +1915,34 @@ impl EffectsCore {
     }
 
     async fn execute_live<E: Effect>(
+        &mut self,
+        effect: E,
+        mut prepared: PreparedLiveEffect,
+        prior_attempts: Vec<EffectAttemptStarted>,
+    ) -> Result<E::Outcome, EffectError> {
+        let Some(expected) = prepared.expected_reply.take() else {
+            return self
+                .execute_prepared(effect, prepared, prior_attempts)
+                .await;
+        };
+        let cursor = prepared.cursor.clone();
+        let result = self
+            .execute_prepared(effect, prepared, prior_attempts)
+            .await;
+        match &result {
+            Ok(output) => match E::OutcomeSemantics::prepare_success(output) {
+                Ok(success) => self.check_rebuilt_reply(&cursor, &expected, Ok(&success)),
+                Err(error) => self.check_rebuilt_reply(&cursor, &expected, Err(&error)),
+            },
+            Err(
+                EffectError::DestinationChanged { .. } | EffectError::DestinationUnwritable { .. },
+            ) => {}
+            Err(error) => self.check_rebuilt_reply(&cursor, &expected, Err(error)),
+        }
+        result
+    }
+
+    async fn execute_prepared<E: Effect>(
         &mut self,
         effect: E,
         prepared: PreparedLiveEffect,

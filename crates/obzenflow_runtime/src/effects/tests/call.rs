@@ -1080,6 +1080,74 @@ struct Rebuilt {
     outcome: Result<Vec<Result<(), HandlerError>>, (usize, HandlerError)>,
 }
 
+#[derive(Clone)]
+enum Dispatch {
+    PerInput,
+    Group(Arc<dyn EffectBoundary>),
+}
+
+fn grouped() -> Dispatch {
+    Dispatch::Group(test_allow_all_effect_boundary())
+}
+
+fn dispatch_paths() -> [Dispatch; 3] {
+    [
+        Dispatch::PerInput,
+        grouped(),
+        Dispatch::Group(recording_entry_point_boundary().0),
+    ]
+}
+
+fn ledger_row(stage: StageId, n: u64) -> JournalRecord<ChainPayload> {
+    crate::testing::causal_fixture::committed_input(
+        JournalWriterId::new(),
+        ChainEventFactory::data_event(
+            WriterId::from(stage),
+            LedgerWritten::EVENT_TYPE,
+            std::num::NonZeroU32::MIN,
+            json!({"value":n}),
+        ),
+    )
+}
+
+async fn rebuild_per_input(
+    role: impl SinkRole<LedgerWritten> + Clone + std::fmt::Debug,
+    ctx: &EffectInvocationContext,
+    stage: StageId,
+    rows: u64,
+) -> Result<Vec<Result<(), HandlerError>>, (usize, HandlerError)> {
+    use crate::stages::common::handlers::{
+        EffectfulTransformHandlerAdapter, UnifiedTransformHandler,
+    };
+    let adapter = EffectfulTransformHandlerAdapter::new(
+        crate::effects::SinkHandler::<_, LedgerWritten>::new(role),
+        test_allow_all_effect_boundary(),
+    );
+    let mut results = Vec::new();
+    for n in 1..=rows {
+        let parent = ledger_row(stage, n);
+        let result = UnifiedTransformHandler::process(
+            &adapter,
+            parent.authored(),
+            Some(EffectInvocationContext {
+                stage: ctx.stage.clone(),
+                input_seq: StageInputPosition(n),
+                parent: parent.into(),
+                backpressure_writer: ctx.backpressure_writer.clone(),
+                emit_enabled: false,
+                effect_boundary: None,
+            }),
+            obzenflow_core::MiddlewareExecutionScope::LiveHandler,
+        )
+        .await;
+        match result {
+            Err(error) if error.is_fatal() => return Err((n as usize - 1, error)),
+            result => results.push(result.map(drop)),
+        }
+    }
+    Ok(results)
+}
+
 async fn rebuild_rows(
     stage: StageId,
     history: Arc<EffectHistory>,
@@ -1087,6 +1155,7 @@ async fn rebuild_rows(
     register: (u64, bool),
     rows: u64,
     request: fn(&LedgerWritten) -> RebuildRow,
+    dispatch: Dispatch,
 ) -> Rebuilt {
     let journal = Arc::new(MemoryJournal::new(JournalOwner::stage(stage)));
     let calls = Arc::new(AtomicUsize::new(0));
@@ -1112,26 +1181,27 @@ async fn rebuild_rows(
         None,
     );
     let role = perform(request).through(port);
+    let boundary = match dispatch {
+        Dispatch::PerInput => {
+            return Rebuilt {
+                outcome: rebuild_per_input(role, &ctx, stage, rows).await,
+                journal,
+                calls,
+            }
+        }
+        Dispatch::Group(boundary) => boundary,
+    };
     let mut group = Box::new(super::super::runtime::SinkGroup::new(
         Arc::new(role),
-        test_allow_all_effect_boundary(),
+        boundary,
     ));
     let mut halted = None;
     for n in 1..=rows {
-        let parent = crate::testing::causal_fixture::committed_input(
-            JournalWriterId::new(),
-            ChainEventFactory::data_event(
-                WriterId::from(stage),
-                LedgerWritten::EVENT_TYPE,
-                std::num::NonZeroU32::MIN,
-                json!({"value":n}),
-            ),
-        );
         if let Err(error) = group
             .admit(EffectInvocationContext {
                 stage: ctx.stage.clone(),
                 input_seq: StageInputPosition(n),
-                parent: parent.into(),
+                parent: ledger_row(stage, n).into(),
                 backpressure_writer: ctx.backpressure_writer.clone(),
                 emit_enabled: false,
                 effect_boundary: None,
@@ -1153,6 +1223,13 @@ async fn rebuild_rows(
     }
 }
 
+fn changed_reply_fatal(rebuilt: &Rebuilt) -> crate::stages::common::handler_error::StageFatal {
+    match &rebuilt.outcome {
+        Ok(results) => results[0].as_ref().unwrap_err().as_fatal().unwrap().clone(),
+        Err((_, error)) => error.as_fatal().unwrap().clone(),
+    }
+}
+
 fn same_row(row: &LedgerWritten) -> RebuildRow {
     RebuildRow { value: row.value }
 }
@@ -1171,87 +1248,267 @@ fn fatal_reason(rebuilt: &Rebuilt) -> Option<obzenflow_core::event::StageFatalRe
 async fn rebuild_unnamed_sink_reaches_no_port() {
     let stage = StageId::new();
     let history = recorded_register(stage, 3).await;
-    let rebuilt = rebuild_rows(stage, history, false, (0, false), 3, same_row).await;
+    let rebuilt = rebuild_rows(stage, history, false, (0, false), 3, same_row, grouped()).await;
     assert_eq!(rebuilt.calls.load(Ordering::SeqCst), 0);
     assert!(rebuilt.outcome.unwrap().iter().all(Result::is_ok));
 }
 
 #[tokio::test]
 async fn rebuild_named_sink_repeats_recorded_successes() {
-    let stage = StageId::new();
-    let history = recorded_register(stage, 3).await;
-    let rebuilt = rebuild_rows(stage, history, true, (0, false), 3, same_row).await;
-    assert_eq!(rebuilt.calls.load(Ordering::SeqCst), 3);
-    assert!(rebuilt.outcome.unwrap().iter().all(Result::is_ok));
-    let records = effect_records(&rebuilt.journal);
-    assert_eq!(records.len(), 3);
-    assert!(rebuilt
-        .journal
-        .events()
-        .iter()
-        .all(|event| event.authored().replay_context.is_none()));
+    for dispatch in dispatch_paths() {
+        let stage = StageId::new();
+        let history = recorded_register(stage, 3).await;
+        let rebuilt = rebuild_rows(stage, history, true, (0, false), 3, same_row, dispatch).await;
+        assert_eq!(rebuilt.calls.load(Ordering::SeqCst), 3);
+        assert!(rebuilt.outcome.unwrap().iter().all(Result::is_ok));
+        let records = effect_records(&rebuilt.journal);
+        assert_eq!(records.len(), 3);
+        assert!(rebuilt
+            .journal
+            .events()
+            .iter()
+            .all(|event| event.authored().replay_context.is_none()));
+    }
 }
 
 #[tokio::test]
 async fn rebuild_changed_request_refused() {
-    let stage = StageId::new();
-    let history = recorded_register(stage, 3).await;
-    let rebuilt = rebuild_rows(stage, history, true, (0, false), 3, |row| RebuildRow {
-        value: row.value + 100,
-    })
-    .await;
-    assert_eq!(rebuilt.calls.load(Ordering::SeqCst), 0);
-    assert_eq!(
-        fatal_reason(&rebuilt),
-        Some(obzenflow_core::event::StageFatalReason::DescriptorMismatch)
-    );
+    for dispatch in dispatch_paths() {
+        let stage = StageId::new();
+        let history = recorded_register(stage, 3).await;
+        let rebuilt = rebuild_rows(
+            stage,
+            history,
+            true,
+            (0, false),
+            3,
+            |row| RebuildRow {
+                value: row.value + 100,
+            },
+            dispatch,
+        )
+        .await;
+        assert_eq!(rebuilt.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            fatal_reason(&rebuilt),
+            Some(obzenflow_core::event::StageFatalReason::DescriptorMismatch)
+        );
+    }
 }
 
 #[tokio::test]
 async fn rebuild_changed_reply_fails() {
-    let stage = StageId::new();
-    let history = recorded_register(stage, 2).await;
-    let rebuilt = rebuild_rows(stage, history, true, (1, false), 2, same_row).await;
-    assert_eq!(rebuilt.calls.load(Ordering::SeqCst), 2);
-    assert_eq!(
-        effect_records(&rebuilt.journal).len(),
-        2,
-        "the group records its outcomes"
-    );
-    let fatal = match &rebuilt.outcome {
-        Ok(results) => results[0].as_ref().unwrap_err().as_fatal().unwrap().clone(),
-        Err((_, error)) => error.as_fatal().unwrap().clone(),
-    };
-    assert_eq!(
-        fatal.reason,
-        obzenflow_core::event::StageFatalReason::DestinationChanged
-    );
-    assert!(
-        fatal
-            .detail
-            .ends_with("#1/0 is different from the recorded reply."),
-        "{}",
-        fatal.detail
-    );
+    for dispatch in dispatch_paths() {
+        let stage = StageId::new();
+        let history = recorded_register(stage, 2).await;
+        let rebuilt = rebuild_rows(stage, history, true, (1, false), 2, same_row, dispatch).await;
+        assert_eq!(
+            rebuilt.calls.load(Ordering::SeqCst),
+            1,
+            "the runtime makes no call after the reply that differs"
+        );
+        assert_eq!(
+            effect_records(&rebuilt.journal).len(),
+            1,
+            "the runtime records the outcome of the call that the system received"
+        );
+        let fatal = changed_reply_fatal(&rebuilt);
+        assert_eq!(
+            fatal.reason,
+            obzenflow_core::event::StageFatalReason::DestinationChanged
+        );
+        assert!(
+            fatal
+                .detail
+                .ends_with("#1/0 is different from the recorded reply."),
+            "{}",
+            fatal.detail
+        );
+    }
 }
 
 #[tokio::test]
 async fn rebuild_failed_call_fails() {
+    for dispatch in dispatch_paths() {
+        let stage = StageId::new();
+        let history = recorded_register(stage, 2).await;
+        let rebuilt = rebuild_rows(stage, history, true, (0, true), 2, same_row, dispatch).await;
+        assert_eq!(rebuilt.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            fatal_reason(&rebuilt),
+            Some(obzenflow_core::event::StageFatalReason::DestinationUnwritable)
+        );
+    }
+}
+
+#[derive(Debug)]
+struct RefuseAdmissionBoundary;
+
+fn circuit_open() -> EffectAbortReason {
+    EffectAbortReason {
+        cause: EffectFailureCause {
+            source: "circuit_breaker".into(),
+            code: "circuit_open".into(),
+        },
+        message: "circuit breaker rejected effect execution: circuit_open".to_string(),
+        retry: RetryDisposition::Retryable,
+    }
+}
+
+#[async_trait]
+impl EffectBoundary for RefuseAdmissionBoundary {
+    fn supports_sink_groups(&self) -> bool {
+        true
+    }
+
+    async fn admit_sink_request(&self, _: &EffectIdentity, _: &ChainEvent) -> SinkAdmission {
+        SinkAdmission::Refused(circuit_open(), Vec::new())
+    }
+
+    async fn around_repeatable_effect(
+        &self,
+        _: &EffectIdentity,
+        _: &ChainEvent,
+        mut operation: RepeatableEffectOperation,
+    ) -> EffectBoundaryReport {
+        EffectBoundaryReport {
+            outcome: EffectBoundaryOutcome::Executed(operation.execute().await),
+            control_events: Vec::new(),
+        }
+    }
+
+    async fn around_single_use_effect(
+        &self,
+        _: &EffectIdentity,
+        _: &ChainEvent,
+        operation: SingleUseEffectOperation,
+    ) -> SingleUseEffectBoundaryReport {
+        operation.execute().await.into_report(Vec::new())
+    }
+}
+
+#[derive(Debug)]
+struct AbortGroupBoundary;
+
+#[async_trait]
+impl EffectBoundary for AbortGroupBoundary {
+    fn supports_sink_groups(&self) -> bool {
+        true
+    }
+
+    async fn around_repeatable_effect(
+        &self,
+        _: &EffectIdentity,
+        _: &ChainEvent,
+        _: RepeatableEffectOperation,
+    ) -> EffectBoundaryReport {
+        EffectBoundaryReport {
+            outcome: EffectBoundaryOutcome::Aborted(circuit_open()),
+            control_events: Vec::new(),
+        }
+    }
+
+    async fn around_single_use_effect(
+        &self,
+        _: &EffectIdentity,
+        _: &ChainEvent,
+        operation: SingleUseEffectOperation,
+    ) -> SingleUseEffectBoundaryReport {
+        operation.execute().await.into_report(Vec::new())
+    }
+}
+
+#[tokio::test]
+async fn rebuild_refused_call_fails() {
     let stage = StageId::new();
     let history = recorded_register(stage, 1).await;
-    let rebuilt = rebuild_rows(stage, history, true, (0, true), 1, same_row).await;
-    assert_eq!(rebuilt.calls.load(Ordering::SeqCst), 1);
+    let rebuilt = rebuild_rows(
+        stage,
+        history,
+        true,
+        (0, false),
+        1,
+        same_row,
+        Dispatch::Group(Arc::new(RefuseAdmissionBoundary)),
+    )
+    .await;
+    assert_eq!(rebuilt.calls.load(Ordering::SeqCst), 0);
+    let Err((0, error)) = &rebuilt.outcome else {
+        panic!(
+            "the refusal stops the stage at its admission: {:?}",
+            rebuilt.outcome
+        );
+    };
+    let fatal = error.as_fatal().unwrap();
+    assert_eq!(
+        fatal.reason,
+        obzenflow_core::event::StageFatalReason::DestinationUnwritable
+    );
+    assert_eq!(fatal.detail, circuit_open().message);
+    assert!(rebuilt.journal.events().is_empty());
+}
+
+#[tokio::test]
+async fn rebuild_aborted_call_fails() {
+    let stage = StageId::new();
+    let history = recorded_register(stage, 1).await;
+    let rebuilt = rebuild_rows(
+        stage,
+        history,
+        true,
+        (0, false),
+        1,
+        same_row,
+        Dispatch::Group(Arc::new(AbortGroupBoundary)),
+    )
+    .await;
+    assert_eq!(rebuilt.calls.load(Ordering::SeqCst), 0);
     assert_eq!(
         fatal_reason(&rebuilt),
         Some(obzenflow_core::event::StageFatalReason::DestinationUnwritable)
     );
+    let events = rebuilt.journal.events();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].event_type(), "effect.execution_rejected");
+}
+
+#[tokio::test]
+async fn live_refused_call_returns_rejection() {
+    let stage = StageId::new();
+    let journal = Arc::new(MemoryJournal::new(JournalOwner::stage(stage)));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let port = rebuild_register(&calls, 0, false);
+    let declaration = declaration_for::<Call<RebuildRow>, _>(&port);
+    let registry = EffectPortRegistry::collect_from_declarations([&declaration])
+        .unwrap()
+        .into_run_registry();
+    let ctx = ledger_context(
+        journal.clone(),
+        stage,
+        registry,
+        vec![declaration.runtime_projection()],
+        None,
+    );
+    let role = perform(same_row).through(port);
+    let mut group = Box::new(super::super::runtime::SinkGroup::new(
+        Arc::new(role),
+        Arc::new(RefuseAdmissionBoundary),
+    ));
+    admit_ledger_rows(group.as_mut(), &ctx, stage, 1).await;
+    let results = group.finish().await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let error = results[0].as_ref().unwrap_err();
+    assert!(!error.is_fatal(), "{error:?}");
+    let events = journal.events();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].event_type(), "effect.execution_rejected");
 }
 
 #[tokio::test]
 async fn rebuild_unsettled_call_reaches_no_port() {
     let stage = StageId::new();
     let history = recorded_register(stage, 2).await;
-    let rebuilt = rebuild_rows(stage, history, true, (0, false), 3, same_row).await;
+    let rebuilt = rebuild_rows(stage, history, true, (0, false), 3, same_row, grouped()).await;
     let Err((index, error)) = &rebuilt.outcome else {
         panic!(
             "the recording contains no outcome for the third input: {:?}",
