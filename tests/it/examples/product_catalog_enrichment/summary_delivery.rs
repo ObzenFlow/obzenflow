@@ -15,7 +15,7 @@ use obzenflow_adapters::middleware::{
 };
 use obzenflow_core::event::context::StageType;
 use obzenflow_core::{MiddlewareExecutionScope, StageId};
-use obzenflow_runtime::effects::EffectSafety;
+use obzenflow_runtime::effects::EffectGuarantee;
 use obzenflow_runtime::pipeline::config::StageConfig;
 use obzenflow_runtime::runtime_config::FlowEffectiveConfig;
 use std::sync::Arc;
@@ -39,7 +39,7 @@ fn summary_control_attaches_effect_surface() {
     let surface = MiddlewareSurface::Effect(EffectSurface {
         stage_id,
         effect_type: effect_type.clone(),
-        safety: EffectSafety::NonIdempotentAtLeastOnce,
+        guarantee: EffectGuarantee::AtLeastOnce,
     });
     let protected_unit = ProtectedUnitId {
         stage_id,

@@ -618,7 +618,7 @@ mod tests {
 
     #[test]
     fn flow_evidence_console_sink_lists_at_least_once() {
-        use obzenflow_core::journal::archive::EffectGuarantee;
+        use obzenflow_core::event::EffectGuarantee;
         let console = obzenflow_adapters::sinks::ConsoleSink::<OutputEvent, _>::new(
             obzenflow_adapters::sinks::JsonFormatter,
         );
@@ -677,7 +677,7 @@ mod tests {
 
     #[test]
     fn flow_evidence_keyed_sink_lists_keyed() {
-        use obzenflow_core::journal::archive::EffectGuarantee;
+        use obzenflow_core::event::EffectGuarantee;
         let postings =
             obzenflow_runtime::commands::perform(|_: &OutputEvent| Posting { invoice_id: 42 })
                 .through(Port::to(Postings));
@@ -710,7 +710,7 @@ mod tests {
 
     #[test]
     fn resume_manifest_changed_guarantee_keeps_recorded() {
-        use obzenflow_core::journal::archive::EffectGuarantee;
+        use obzenflow_core::event::EffectGuarantee;
         assert_eq!(
             crate::dsl::typing::manifest_guarantees(
                 vec![EffectGuarantee::ExactlyOnceIdempotent],

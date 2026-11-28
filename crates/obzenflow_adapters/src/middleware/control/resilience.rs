@@ -461,20 +461,19 @@ impl EffectPlanFactory {
         };
         if self.retry.is_some()
             && !matches!(
-                effect.safety,
-                obzenflow_runtime::effects::EffectSafety::Idempotent
-                    | obzenflow_runtime::effects::EffectSafety::NonIdempotentRequiresKey
-                    | obzenflow_runtime::effects::EffectSafety::NonIdempotentAtLeastOnce
-                    | obzenflow_runtime::effects::EffectSafety::NonIdempotentAtMostOnce
+                effect.guarantee,
+                obzenflow_runtime::effects::EffectGuarantee::ExactlyOnceIdempotent
+                    | obzenflow_runtime::effects::EffectGuarantee::ExactlyOnceKeyed
+                    | obzenflow_runtime::effects::EffectGuarantee::AtLeastOnce
+                    | obzenflow_runtime::effects::EffectGuarantee::AtMostOnce
             )
         {
             return Err(MiddlewareFactoryError::invalid_configuration(
                 self.label(),
                 &context.config.name,
                 std::io::Error::other(format!(
-                    "retry is not eligible for effect '{}' with safety {:?}",
-                    effect.effect_type.as_str(),
-                    effect.safety
+                    "retry is not eligible for effect '{}', because its port method takes a commit handle",
+                    effect.effect_type.as_str()
                 )),
             ));
         }
@@ -1672,8 +1671,8 @@ impl EffectResilienceMiddleware {
         operation: SingleUseEffectOperation,
     ) -> SingleUseEffectBoundaryReport {
         debug_assert_eq!(
-            identity.safety,
-            obzenflow_runtime::effects::EffectSafety::Transactional
+            identity.guarantee,
+            obzenflow_runtime::effects::EffectGuarantee::ExactlyOnceTransactional
         );
         debug_assert!(self.retry.is_none());
         let mut recovery = EffectRecoveryController::new();
@@ -1802,9 +1801,9 @@ impl EffectResilienceMiddleware {
         operation: AffineEffectOperation,
     ) -> AffineEffectBoundaryReport {
         debug_assert!(matches!(
-            identity.safety,
-            obzenflow_runtime::effects::EffectSafety::NonIdempotentAtLeastOnce
-                | obzenflow_runtime::effects::EffectSafety::NonIdempotentAtMostOnce
+            identity.guarantee,
+            obzenflow_runtime::effects::EffectGuarantee::AtLeastOnce
+                | obzenflow_runtime::effects::EffectGuarantee::AtMostOnce
         ));
         let mut recovery = EffectRecoveryController::new();
 

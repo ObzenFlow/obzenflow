@@ -1994,9 +1994,9 @@ pub(crate) fn flow_evidence_with_cycle(
 }
 
 pub(crate) fn manifest_guarantees(
-    declared: Vec<obzenflow_core::journal::archive::EffectGuarantee>,
-    recorded: Vec<obzenflow_core::journal::archive::EffectGuarantee>,
-) -> Vec<obzenflow_core::journal::archive::EffectGuarantee> {
+    declared: Vec<obzenflow_core::event::EffectGuarantee>,
+    recorded: Vec<obzenflow_core::event::EffectGuarantee>,
+) -> Vec<obzenflow_core::event::EffectGuarantee> {
     let mut guarantees = declared;
     guarantees.extend(recorded);
     guarantees.sort();
@@ -2006,19 +2006,11 @@ pub(crate) fn manifest_guarantees(
 
 pub(crate) fn stage_guarantees(
     descriptor: &dyn StageDescriptor,
-) -> Vec<obzenflow_core::journal::archive::EffectGuarantee> {
-    use obzenflow_core::journal::archive::EffectGuarantee;
-    use obzenflow_runtime::effects::EffectSafety;
-    let mut guarantees: Vec<EffectGuarantee> = descriptor
+) -> Vec<obzenflow_core::event::EffectGuarantee> {
+    let mut guarantees: Vec<_> = descriptor
         .effect_declarations()
         .iter()
-        .map(|declaration| match declaration.safety() {
-            EffectSafety::Idempotent => EffectGuarantee::ExactlyOnceIdempotent,
-            EffectSafety::NonIdempotentRequiresKey => EffectGuarantee::ExactlyOnceKeyed,
-            EffectSafety::Transactional => EffectGuarantee::ExactlyOnceTransactional,
-            EffectSafety::NonIdempotentAtLeastOnce => EffectGuarantee::AtLeastOnce,
-            EffectSafety::NonIdempotentAtMostOnce => EffectGuarantee::AtMostOnce,
-        })
+        .map(|declaration| declaration.guarantee())
         .collect();
     guarantees.sort();
     guarantees.dedup();

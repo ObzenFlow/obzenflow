@@ -25,7 +25,7 @@ pub(super) use obzenflow_core::{ChainEvent, StageId, StageKey, WriterId};
 pub(super) use obzenflow_runtime::control_plane::ControlPlaneProvider;
 pub(super) use obzenflow_runtime::effects::{
     EffectBoundary, EffectBoundaryOutcome, EffectBoundaryReport, EffectCursor, EffectError,
-    EffectIdentity, EffectSafety, RepeatableEffectOperation,
+    EffectGuarantee, EffectIdentity, RepeatableEffectOperation,
 };
 pub(super) use obzenflow_runtime::runtime_config::{
     CandidateSet, ConfigValue, ResolvedRuntimeConfig, ScopedCandidate,
@@ -55,7 +55,7 @@ pub(super) fn identity_for(effect_type: &'static str) -> EffectIdentity {
     EffectIdentity {
         additional: None,
         effect_type,
-        safety: EffectSafety::Idempotent,
+        guarantee: EffectGuarantee::ExactlyOnceIdempotent,
         first: obzenflow_runtime::effects::CallIdentity {
             cursor: EffectCursor::new("test_flow", "test_stage", 1, 0),
             idempotency_key: None,
@@ -140,22 +140,28 @@ pub(super) fn materialize_effect_attachment(
     factory: &dyn MiddlewareFactory,
     config: &StageConfig,
     control: &Arc<ControlMiddlewareAggregator>,
-    safety: EffectSafety,
+    guarantee: EffectGuarantee,
 ) -> Result<EffectPolicyAttachment, String> {
-    materialize_owned_effect_attachment(factory, config, control, safety, ProtectedUnitOwner::Stage)
+    materialize_owned_effect_attachment(
+        factory,
+        config,
+        control,
+        guarantee,
+        ProtectedUnitOwner::Stage,
+    )
 }
 
 pub(super) fn materialize_owned_effect_attachment(
     factory: &dyn MiddlewareFactory,
     config: &StageConfig,
     control: &Arc<ControlMiddlewareAggregator>,
-    safety: EffectSafety,
+    guarantee: EffectGuarantee,
     owner: ProtectedUnitOwner,
 ) -> Result<EffectPolicyAttachment, String> {
     let surface = MiddlewareSurface::Effect(EffectSurface {
         stage_id: config.stage_id,
         effect_type: EffectTypeKey::from("effect.retry"),
-        safety,
+        guarantee,
     });
     let protected_unit = ProtectedUnitId {
         stage_id: config.stage_id,
@@ -219,7 +225,7 @@ pub(super) fn materialized_resilience_with_snapshot(
         factory.as_ref(),
         &config,
         &control,
-        EffectSafety::Idempotent,
+        EffectGuarantee::ExactlyOnceIdempotent,
     )
     .expect("resilience aggregate should materialize for an idempotent effect");
     (attachment, control, stage_id)
@@ -341,7 +347,7 @@ pub(super) fn composite_members(
             factory,
             &config,
             &control,
-            EffectSafety::Idempotent,
+            EffectGuarantee::ExactlyOnceIdempotent,
             owner.clone(),
         )
         .expect("a composite member materializes its share of the unit");

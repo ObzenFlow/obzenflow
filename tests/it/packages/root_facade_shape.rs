@@ -156,12 +156,12 @@ fn the_effects_facade_documents_no_request_machinery() {
         for machinery in [
             "AtLeastOnce",
             "Call",
+            "CallGuarantee",
             "CallRequest",
-            "CallSafety",
-            "Idempotent",
+            "ExactlyOnceIdempotent",
+            "ExactlyOnceKeyed",
+            "ExactlyOnceTransactional",
             "KeyRule",
-            "RequiresKey",
-            "Transactional",
         ] {
             assert!(
                 hidden || !names.iter().any(|name| name == machinery),

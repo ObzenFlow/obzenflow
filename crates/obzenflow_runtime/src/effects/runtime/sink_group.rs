@@ -161,7 +161,7 @@ impl EffectsCore {
                 Err(&EffectError::Execution(reason.message.clone())),
             );
         }
-        if is_affine(effect.identity.safety) && (started > 0 || !prior.is_empty()) {
+        if is_affine(effect.identity.guarantee) && (started > 0 || !prior.is_empty()) {
             self.record_recovery_abandonment(RecoveryAbandonment {
                 cursor: effect.cursor.clone(),
                 descriptor_hash: effect.descriptor_hash.clone(),
@@ -219,7 +219,7 @@ impl<C: SinkRole<In>, In> SinkGroup<C, In> {
 #[async_trait]
 impl<C: SinkRole<In>, In: TypedPayload + Send + Sync + 'static> OpenSinkBatch for SinkGroup<C, In> {
     fn admission_wait(&self) -> std::time::Duration {
-        if Call::<C::Request>::SAFETY == EffectSafety::Transactional {
+        if Call::<C::Request>::GUARANTEE == EffectGuarantee::ExactlyOnceTransactional {
             return std::time::Duration::ZERO;
         }
         self.boundary.sink_admission_wait(C::Request::EFFECT_TYPE)
@@ -260,7 +260,7 @@ impl<C: SinkRole<In>, In: TypedPayload + Send + Sync + 'static> OpenSinkBatch fo
                 started: None,
                 finished: None,
             };
-            if live.effect.identity.safety != EffectSafety::Transactional
+            if live.effect.identity.guarantee != EffectGuarantee::ExactlyOnceTransactional
                 && self.boundary.supports_sink_groups()
             {
                 match self
@@ -328,16 +328,15 @@ impl<C: SinkRole<In>, In: TypedPayload + Send + Sync + 'static> SinkGroup<C, In>
         if let Some((head, _)) = admitted.first() {
             let core = &cores[head.index];
             let group = head.live.effect.binding_context.ports.group::<C::Request>();
-            let safety = head.live.effect.identity.safety;
-            if safety != EffectSafety::Transactional
+            let guarantee = head.live.effect.identity.guarantee;
+            if guarantee != EffectGuarantee::ExactlyOnceTransactional
                 && core
                     .ctx
                     .effect_boundary
                     .as_ref()
                     .is_none_or(|b| b.supports_sink_groups())
             {
-                let prestarted =
-                    group.is_none() && safety == EffectSafety::NonIdempotentAtLeastOnce;
+                let prestarted = group.is_none() && guarantee == EffectGuarantee::AtLeastOnce;
                 if prestarted {
                     let starts = admitted
                         .iter()
@@ -403,7 +402,7 @@ impl<C: SinkRole<In>, In: TypedPayload + Send + Sync + 'static> SinkGroup<C, In>
                                         HandlerError::ContractViolation("sink reply missing".into())
                                     })?),
                                 };
-                                let attempt = is_affine(effect.identity.safety)
+                                let attempt = is_affine(effect.identity.guarantee)
                                     .then(|| {
                                         sink_attempt(prior_attempts.len(), physical.start)
                                             .map(EffectAttemptOrdinal::new)
@@ -620,7 +619,7 @@ async fn shared_call<R: SinkRequest>(
             .collect(),
     );
     let mut starts = Vec::new();
-    if is_affine(identity.safety) {
+    if is_affine(identity.guarantee) {
         for p in pending.iter() {
             starts.push((
                 sink_attempt(p.live.prior_attempts.len(), 0)?,
@@ -641,7 +640,7 @@ async fn shared_call<R: SinkRequest>(
         first.effect_recovery(&identity.first.cursor, head.live.effect.committed_waits);
     let boundary = first.ctx.effect_boundary.as_ref();
     let parent = first.ctx.parent.view();
-    let (outcome, controls) = if is_affine(identity.safety) {
+    let (outcome, controls) = if is_affine(identity.guarantee) {
         let physical = write.clone();
         let previous = write
             .starts
@@ -651,7 +650,7 @@ async fn shared_call<R: SinkRequest>(
             .unwrap_or(0);
         let operation = AffineEffectOperation::new_with_lifecycle(
             previous,
-            identity.safety,
+            identity.guarantee,
             move |prior, lifecycle| {
                 let physical = physical.clone();
                 async move {

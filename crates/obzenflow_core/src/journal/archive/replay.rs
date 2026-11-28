@@ -358,7 +358,7 @@ pub trait ReplayArchive: Send + Sync {
 
     /// `recorded_guarantees` returns the guarantees that the run manifest records for
     /// the calls of a stage.
-    fn recorded_guarantees(&self, _: &str) -> Vec<super::manifest::EffectGuarantee> {
+    fn recorded_guarantees(&self, _: &str) -> Vec<crate::event::EffectGuarantee> {
         Vec::new()
     }
 

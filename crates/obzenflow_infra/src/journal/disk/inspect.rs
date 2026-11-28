@@ -617,7 +617,7 @@ pub(crate) fn load_manifest(run_dir: &Path) -> Result<RunManifest, JournalInspec
 #[cfg(test)]
 mod tests {
     use super::*;
-    use obzenflow_core::journal::archive::EffectGuarantee;
+    use obzenflow_core::event::EffectGuarantee;
     use obzenflow_core::journal::JournalReader;
     use obzenflow_runtime::runtime_config::JournalSync;
 

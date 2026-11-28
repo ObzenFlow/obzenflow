@@ -947,7 +947,7 @@ mod tests {
     use super::*;
     use crate::effects::{
         Effect, EffectBindingEvidence, EffectBindingUse, EffectContext, EffectError,
-        EffectPortMetadataContext, EffectPortSlotSet, EffectSafety, Named, RecordedReply,
+        EffectGuarantee, EffectPortMetadataContext, EffectPortSlotSet, Named, RecordedReply,
     };
     use async_trait::async_trait;
     use obzenflow_core::{BoundedBindingEvidence, EffectBindingIdentity, TypedPayload};
@@ -1024,7 +1024,7 @@ mod tests {
     impl Effect for BoundEffect {
         const EFFECT_TYPE: &'static str = "binding.fixture.effect";
         const SCHEMA_VERSION: u32 = 1;
-        const SAFETY: EffectSafety = EffectSafety::Idempotent;
+        const GUARANTEE: EffectGuarantee = EffectGuarantee::ExactlyOnceIdempotent;
         type BindingMode = Named<Evidence>;
         type Outcome = Outcome;
         type OutcomeSemantics = RecordedReply;
@@ -1063,7 +1063,7 @@ mod tests {
     impl Effect for CanaryBoundEffect {
         const EFFECT_TYPE: &'static str = "binding.fixture.canary_effect";
         const SCHEMA_VERSION: u32 = 1;
-        const SAFETY: EffectSafety = EffectSafety::Idempotent;
+        const GUARANTEE: EffectGuarantee = EffectGuarantee::ExactlyOnceIdempotent;
         type BindingMode = Named<CanaryEvidence>;
         type Outcome = Outcome;
         type OutcomeSemantics = RecordedReply;
@@ -1102,7 +1102,7 @@ mod tests {
     impl Effect for InvalidIdentifierEffect {
         const EFFECT_TYPE: &'static str = "https://credential-canary.example";
         const SCHEMA_VERSION: u32 = 1;
-        const SAFETY: EffectSafety = EffectSafety::Idempotent;
+        const GUARANTEE: EffectGuarantee = EffectGuarantee::ExactlyOnceIdempotent;
         type BindingMode = Named<Evidence>;
         type Outcome = Outcome;
         type OutcomeSemantics = RecordedReply;
@@ -1141,7 +1141,7 @@ mod tests {
     impl Effect for TwoSlotEffect {
         const EFFECT_TYPE: &'static str = "binding.fixture.two_slot_effect";
         const SCHEMA_VERSION: u32 = 1;
-        const SAFETY: EffectSafety = EffectSafety::Idempotent;
+        const GUARANTEE: EffectGuarantee = EffectGuarantee::ExactlyOnceIdempotent;
         type BindingMode = Named<Evidence>;
         type Outcome = Outcome;
         type OutcomeSemantics = RecordedReply;
@@ -1180,7 +1180,7 @@ mod tests {
     impl Effect for DuplicateLabelEffect {
         const EFFECT_TYPE: &'static str = "binding.fixture.duplicate_label_effect";
         const SCHEMA_VERSION: u32 = 1;
-        const SAFETY: EffectSafety = EffectSafety::Idempotent;
+        const GUARANTEE: EffectGuarantee = EffectGuarantee::ExactlyOnceIdempotent;
         type BindingMode = Named<Evidence>;
         type Outcome = Outcome;
         type OutcomeSemantics = RecordedReply;

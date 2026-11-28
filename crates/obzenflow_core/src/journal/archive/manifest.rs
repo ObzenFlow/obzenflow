@@ -8,6 +8,7 @@
 //! writing `run_manifest.json` in the run directory.
 
 use crate::event::context::StageType;
+use crate::event::EffectGuarantee;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -197,46 +198,6 @@ pub struct RunManifestStage {
     pub guarantees: Vec<EffectGuarantee>,
 }
 
-/// `EffectGuarantee` tells how many times one call through a port method can
-/// change external data, such as a file or a database table. For an
-/// `exactly_once` method, it also tells if the method takes an idempotency key or
-/// a commit handle.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EffectGuarantee {
-    /// The port method declares `exactly_once` and takes no idempotency key and no
-    /// commit handle.
-    ExactlyOnceIdempotent,
-    /// The port method declares `exactly_once` and takes an idempotency key.
-    ExactlyOnceKeyed,
-    /// The port method declares `exactly_once` and takes a commit handle.
-    ExactlyOnceTransactional,
-    /// The port method declares `at_least_once`.
-    AtLeastOnce,
-    /// The port method declares `at_most_once`.
-    AtMostOnce,
-}
-
-impl EffectGuarantee {
-    /// `word` returns the guarantee as a port author writes it in `#[effect]`,
-    /// for example `exactly_once`.
-    pub const fn word(self) -> &'static str {
-        match self {
-            Self::ExactlyOnceIdempotent
-            | Self::ExactlyOnceKeyed
-            | Self::ExactlyOnceTransactional => "exactly_once",
-            Self::AtLeastOnce => "at_least_once",
-            Self::AtMostOnce => "at_most_once",
-        }
-    }
-}
-
-impl std::fmt::Display for EffectGuarantee {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.word())
-    }
-}
-
 /// How a stage's input delivery order is fixed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -288,39 +249,6 @@ mod tests {
             bounded_direct_fact_admission: Vec::new(),
             cycle_members: Vec::new(),
         }
-    }
-
-    #[test]
-    fn keyed_guarantee_serializes_exactly_once_keyed() {
-        let json = serde_json::to_value(EffectGuarantee::ExactlyOnceKeyed).unwrap();
-        assert_eq!(json, "exactly_once_keyed");
-        let read: EffectGuarantee = serde_json::from_value(json).unwrap();
-        assert_eq!(read, EffectGuarantee::ExactlyOnceKeyed);
-        assert_eq!(
-            serde_json::to_value(EffectGuarantee::ExactlyOnceIdempotent).unwrap(),
-            "exactly_once_idempotent"
-        );
-        assert_eq!(
-            serde_json::to_value(EffectGuarantee::ExactlyOnceTransactional).unwrap(),
-            "exactly_once_transactional"
-        );
-    }
-
-    #[test]
-    fn keyed_guarantee_word_returns_exactly_once() {
-        assert_eq!(EffectGuarantee::ExactlyOnceKeyed.word(), "exactly_once");
-        assert_eq!(
-            EffectGuarantee::ExactlyOnceIdempotent.word(),
-            "exactly_once"
-        );
-        assert_eq!(
-            EffectGuarantee::ExactlyOnceTransactional.word(),
-            "exactly_once"
-        );
-        assert_eq!(
-            EffectGuarantee::ExactlyOnceKeyed.to_string(),
-            "exactly_once"
-        );
     }
 
     #[test]

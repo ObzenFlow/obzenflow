@@ -31,8 +31,8 @@ pub mod certification;
 pub mod manifest;
 pub mod replay;
 pub use manifest::{
-    DeliveryOrder, EffectGuarantee, RunManifest, RunManifestInterruptedAppend,
-    RunManifestRebuildConfig, RunManifestReplayConfig, RunManifestStage, TailKind,
-    JOURNAL_SCHEMA_VERSION, RUN_MANIFEST_FILENAME,
+    DeliveryOrder, RunManifest, RunManifestInterruptedAppend, RunManifestRebuildConfig,
+    RunManifestReplayConfig, RunManifestStage, TailKind, JOURNAL_SCHEMA_VERSION,
+    RUN_MANIFEST_FILENAME,
 };
 pub use replay::{ReplayArchive, ReplayError};

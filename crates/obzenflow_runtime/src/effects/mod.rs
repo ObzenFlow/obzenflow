@@ -105,7 +105,8 @@ pub(crate) use call::call_port_slot;
 #[doc(hidden)]
 pub use call::KeyRule;
 pub use call::{
-    AtLeastOnce, AtMostOnce, Call, CallSafety, Idempotent, Keyed, RequiresKey, Transactional,
+    AtLeastOnce, AtMostOnce, Call, CallGuarantee, ExactlyOnceIdempotent, ExactlyOnceKeyed,
+    ExactlyOnceTransactional, Keyed,
 };
 pub use commit::EffectCommitHandle;
 pub use completion::StageCompletion;
@@ -131,8 +132,7 @@ pub(crate) use context::EffectRuntimeMode;
 #[doc(hidden)]
 pub use declaration::{DomainFacts, Effect, EffectOutcomeSemantics, RecordedReply};
 pub use declaration::{
-    EffectDeclaration, EffectOutcomeKind, EffectSafety, IdempotencyKey, IdempotencyKeyPolicy,
-    PreparedEffectSuccess,
+    EffectDeclaration, EffectGuarantee, EffectOutcomeKind, IdempotencyKey, PreparedEffectSuccess,
 };
 pub use effect_set::{
     assert_distinct_effect_set, DeclaredEffectSet, EffectList, EffectName, EffectSet,

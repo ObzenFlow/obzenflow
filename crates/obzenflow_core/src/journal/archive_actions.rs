@@ -5,9 +5,9 @@
 //! `archive_actions` contains [`decide`], which admits or refuses a replay, a resume
 //! or a rebuild of a recorded run.
 
-use super::archive::EffectGuarantee;
 use super::ArchiveStatus;
 use crate::event::payloads::flow_control_payload::EofKind;
+use crate::event::EffectGuarantee;
 use crate::source::{ResumeRefusal, SourceContinuation};
 use std::fmt;
 use std::path::{Path, PathBuf};

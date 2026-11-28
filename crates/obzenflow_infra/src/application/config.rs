@@ -2773,7 +2773,7 @@ resume_from = "/tmp/recorded"
     fn help_archive_claims_match_decisions() {
         use clap::CommandFactory;
         use obzenflow_core::event::payloads::flow_control_payload::EofKind;
-        use obzenflow_core::journal::archive::EffectGuarantee;
+        use obzenflow_core::event::EffectGuarantee;
         use obzenflow_core::journal::archive_actions::{
             decide, ArchiveEvidence, ArchiveOverrides, FailureEvidence, FlowEvidence,
             SourceEvidence,
@@ -3305,7 +3305,7 @@ port = "abc"
     mod admission_table {
         use crate::application::config::ADMISSION_TABLE;
         use obzenflow_core::event::payloads::flow_control_payload::EofKind;
-        use obzenflow_core::journal::archive::EffectGuarantee;
+        use obzenflow_core::event::EffectGuarantee;
         use obzenflow_core::journal::archive_actions::{
             decide, ArchiveEvidence, ArchiveOverrides, ArchiveRefusal, ArchiveWarning,
             DestinationRefusal, FailureEvidence, FlowEvidence, ReplayVerb, SourceEvidence,

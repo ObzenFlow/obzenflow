@@ -5,8 +5,8 @@
 use super::QueryContext;
 use crate::effects::SystemPortEvidence;
 use crate::effects::{
-    BoundEffect, Effect, EffectBindingUse, EffectContext, EffectError, EffectPortSlot,
-    EffectPortSlotSet, EffectSafety, Named, RecordedReply,
+    BoundEffect, Effect, EffectBindingUse, EffectContext, EffectError, EffectGuarantee,
+    EffectPortSlot, EffectPortSlotSet, Named, RecordedReply,
 };
 use async_trait::async_trait;
 use obzenflow_core::event::payloads::execution_payload::SourcePollErrorKind;
@@ -114,7 +114,7 @@ impl<R: QueryRequest> std::fmt::Debug for QueryCall<R> {
 impl<R: QueryRequest> Effect for QueryCall<R> {
     const EFFECT_TYPE: &'static str = R::QUERY_TYPE;
     const SCHEMA_VERSION: u32 = 1;
-    const SAFETY: EffectSafety = EffectSafety::Idempotent;
+    const GUARANTEE: EffectGuarantee = EffectGuarantee::ExactlyOnceIdempotent;
     type BindingMode = Named<SystemPortEvidence>;
     type Outcome = R::Answer;
     type OutcomeSemantics = RecordedReply;

@@ -428,7 +428,7 @@ mod tests {
     }
 
     fn departed_register_run() -> (ArchiveEvidence, FlowEvidence) {
-        use obzenflow_core::journal::archive::EffectGuarantee;
+        use obzenflow_core::event::EffectGuarantee;
         use obzenflow_core::journal::ArchiveStatus;
         let guarantees = vec![
             (
@@ -492,7 +492,7 @@ mod tests {
 
     #[test]
     fn remedy_keyed_stage_omits_rebuild() {
-        use obzenflow_core::journal::archive::EffectGuarantee;
+        use obzenflow_core::event::EffectGuarantee;
         let (mut evidence, mut flow) = departed_register_run();
         for guarantees in [&mut evidence.guarantees, &mut flow.guarantees] {
             for (stage, listed) in guarantees.iter_mut() {

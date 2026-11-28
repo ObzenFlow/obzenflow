@@ -355,9 +355,9 @@ impl EffectError {
         )
     }
 
-    /// Whether the failure proves the dependency did not act: a rate limit, or
-    /// a dependency failure marked retryable. Repeating a definite no cannot
-    /// duplicate work, whatever the effect's safety.
+    /// `is_definite_no` returns true if the failure shows that the dependency did
+    /// not act. A rate limit and a retryable dependency failure show this. A repeat
+    /// of a definite no cannot duplicate work, whatever the guarantee of the effect.
     pub fn is_definite_no(&self) -> bool {
         match self {
             EffectError::SourceRead { error, .. } => error.is_definite_no(),

@@ -15,8 +15,8 @@ use obzenflow_core::BoundedBindingEvidence;
 use obzenflow_runtime::ai::{AiBinding, AiBindingError, AiEffect, AiModelSource, AiRequestError};
 use obzenflow_runtime::effects::{
     BoundEffect, Configured, Effect, EffectBindingEvidence, EffectBindingUse, EffectContext,
-    EffectError, EffectName, EffectPortMetadataContext, EffectPortResolverWithMetadata,
-    EffectPortSlot, EffectPortSlotSet, EffectRegistrationBuilder, EffectSafety,
+    EffectError, EffectGuarantee, EffectName, EffectPortMetadataContext,
+    EffectPortResolverWithMetadata, EffectPortSlot, EffectPortSlotSet, EffectRegistrationBuilder,
     LogicalEffectBindingName, RecordedReply, ResolvedEffectPort,
 };
 use std::collections::BTreeSet;
@@ -178,7 +178,7 @@ impl ChatCompletion {
 impl Effect for ChatCompletion {
     const EFFECT_TYPE: &'static str = "obzenflow.ai.chat_completion";
     const SCHEMA_VERSION: u32 = 3;
-    const SAFETY: EffectSafety = EffectSafety::NonIdempotentAtLeastOnce;
+    const GUARANTEE: EffectGuarantee = EffectGuarantee::AtLeastOnce;
     type BindingMode = Configured<ChatBindingEvidence>;
 
     type Outcome = ChatCompletionOutcome;

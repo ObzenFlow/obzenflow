@@ -5,7 +5,7 @@
 use super::*;
 use crate::commands::{perform, AnswersEffect};
 use crate::effects::SystemPortEvidence;
-use crate::effects::{AtLeastOnce, EffectName, Idempotent, Keyed, RequiresKey};
+use crate::effects::{AtLeastOnce, EffectName, ExactlyOnceIdempotent, ExactlyOnceKeyed, Keyed};
 use crate::systems::Port;
 
 #[derive(Debug, thiserror::Error)]
@@ -56,7 +56,7 @@ struct LedgerWrite {
 #[async_trait]
 impl CallRequest for LedgerWrite {
     const EFFECT_TYPE: &'static str = "test.ledger_write";
-    type Safety = RequiresKey;
+    type Guarantee = ExactlyOnceKeyed;
     type Port = dyn LedgerPort;
     type Outcome = LedgerWritten;
     type Records = DomainFacts;
@@ -76,7 +76,7 @@ impl Keyed for LedgerWrite {
     }
 }
 
-impl KeyRule<LedgerWrite> for RequiresKey {
+impl KeyRule<LedgerWrite> for ExactlyOnceKeyed {
     fn key(request: &LedgerWrite) -> Option<IdempotencyKey> {
         Some(request.idempotency_key())
     }
@@ -90,7 +90,7 @@ struct LedgerCheck {
 #[async_trait]
 impl CallRequest for LedgerCheck {
     const EFFECT_TYPE: &'static str = "test.ledger_check";
-    type Safety = Idempotent;
+    type Guarantee = ExactlyOnceIdempotent;
     type Port = dyn LedgerPort;
     type Outcome = LedgerWritten;
     type Records = DomainFacts;
@@ -112,7 +112,7 @@ struct LedgerCharge {
 #[async_trait]
 impl CallRequest for LedgerCharge {
     const EFFECT_TYPE: &'static str = "test.ledger_charge";
-    type Safety = AtLeastOnce;
+    type Guarantee = AtLeastOnce;
     type Port = dyn LedgerPort;
     type Outcome = LedgerWritten;
     type Records = DomainFacts;
@@ -138,7 +138,7 @@ struct HandWrittenLedgerWrite {
 impl Effect for HandWrittenLedgerWrite {
     const EFFECT_TYPE: &'static str = "test.ledger_write";
     const SCHEMA_VERSION: u32 = 1;
-    const SAFETY: EffectSafety = EffectSafety::NonIdempotentRequiresKey;
+    const GUARANTEE: EffectGuarantee = EffectGuarantee::ExactlyOnceKeyed;
     type BindingMode = Named<SystemPortEvidence>;
     type Outcome = LedgerWritten;
     type OutcomeSemantics = DomainFacts;
@@ -296,25 +296,29 @@ async fn a_request_records_what_an_equivalent_hand_written_effect_records() {
 }
 
 #[test]
-fn a_request_records_the_safety_and_key_its_class_names() {
+fn call_guarantee_follows_request_marker() {
     assert_eq!(
-        <Call<LedgerWrite> as Effect>::SAFETY,
-        EffectSafety::NonIdempotentRequiresKey
+        <Call<LedgerWrite> as Effect>::GUARANTEE,
+        EffectGuarantee::ExactlyOnceKeyed
     );
     assert_eq!(
-        <Call<LedgerCheck> as Effect>::SAFETY,
-        EffectSafety::Idempotent
+        <Call<LedgerCheck> as Effect>::GUARANTEE,
+        EffectGuarantee::ExactlyOnceIdempotent
     );
     assert_eq!(
-        <Call<LedgerCharge> as Effect>::SAFETY,
-        EffectSafety::NonIdempotentAtLeastOnce
+        <Call<LedgerCharge> as Effect>::GUARANTEE,
+        EffectGuarantee::AtLeastOnce
     );
+}
+
+#[test]
+fn only_keyed_marker_returns_key() {
     assert_eq!(
-        <RequiresKey as KeyRule<LedgerWrite>>::key(&LedgerWrite { value: 4 }),
+        <ExactlyOnceKeyed as KeyRule<LedgerWrite>>::key(&LedgerWrite { value: 4 }),
         Some(IdempotencyKey("ledger:4".to_string()))
     );
     assert_eq!(
-        <Idempotent as KeyRule<LedgerCheck>>::key(&LedgerCheck { value: 4 }),
+        <ExactlyOnceIdempotent as KeyRule<LedgerCheck>>::key(&LedgerCheck { value: 4 }),
         None
     );
     assert_eq!(
@@ -533,7 +537,7 @@ struct ScoreLike;
 #[async_trait]
 impl CallRequest for ScoreLike {
     const EFFECT_TYPE: &'static str = "aml.score_transaction";
-    type Safety = RequiresKey;
+    type Guarantee = ExactlyOnceKeyed;
     type Port = dyn LedgerPort;
     type Outcome = LedgerWritten;
     type Records = DomainFacts;
@@ -553,7 +557,7 @@ impl Keyed for ScoreLike {
     }
 }
 
-impl KeyRule<ScoreLike> for RequiresKey {
+impl KeyRule<ScoreLike> for ExactlyOnceKeyed {
     fn key(request: &ScoreLike) -> Option<IdempotencyKey> {
         Some(request.idempotency_key())
     }

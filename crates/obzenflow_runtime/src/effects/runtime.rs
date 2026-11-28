@@ -54,10 +54,10 @@ fn last_query_attempt(history: &EffectCursorHistory) -> Result<Option<EffectReco
     Ok(None)
 }
 
-fn is_affine(safety: EffectSafety) -> bool {
+fn is_affine(guarantee: EffectGuarantee) -> bool {
     matches!(
-        safety,
-        EffectSafety::NonIdempotentAtLeastOnce | EffectSafety::NonIdempotentAtMostOnce
+        guarantee,
+        EffectGuarantee::AtLeastOnce | EffectGuarantee::AtMostOnce
     )
 }
 
@@ -173,8 +173,6 @@ impl AffineStart {
     }
 }
 
-/// Authority and durable identity prepared after history selection and live
-/// admission, then consumed by exactly one safety-specific execution path.
 struct PreparedLiveEffect {
     identity: EffectIdentity,
     cursor: EffectCursor,
@@ -1502,13 +1500,13 @@ impl EffectsCore {
     where
         E: Effect,
     {
-        let safety = declaration.safety();
+        let guarantee = declaration.guarantee();
         // FLOWIP-120c G10: the missing-key check is a deterministic
         // validation error, so it sits above the effect-history lookup and
         // the boundary consult. Live and replay recompute the same error,
         // nothing is recorded under the cursor, and admission is never
         // charged for a call that can never execute.
-        if matches!(safety, EffectSafety::NonIdempotentRequiresKey)
+        if matches!(guarantee, EffectGuarantee::ExactlyOnceKeyed)
             && effect.idempotency_key().is_none()
         {
             return Err(EffectError::MissingIdempotencyKey {
@@ -1559,7 +1557,7 @@ impl EffectsCore {
         let selected = self.history_shape(merge_cursor_histories(&cursor, archived, current))?;
         let incorporated = self.incorporate_history(&selected.causal);
         self.history_shape(incorporated)?;
-        if is_affine(safety) {
+        if is_affine(guarantee) {
             self.history_shape(validate_affine_terminal_group(&cursor, &selected))?;
         }
 
@@ -1732,7 +1730,7 @@ impl EffectsCore {
                 }
             }
             EffectHistorySelection::InDoubt(attempts) => {
-                if !is_affine(safety) {
+                if !is_affine(guarantee) {
                     return Err(self.refuse(ReconstructionRefusal::HistoryShape(
                         EffectError::EffectProvenanceMismatch(format!(
                             "effect cursor {cursor:?} has attempt history but effect '{}' records no attempt starts",
@@ -1797,7 +1795,7 @@ impl EffectsCore {
                 self.append_replayed_prefix(&cursor, &selected, descriptor.clone())
                     .await?;
                 self.cross_before_live_action().await?;
-                if matches!(safety, EffectSafety::NonIdempotentAtMostOnce) {
+                if matches!(guarantee, EffectGuarantee::AtMostOnce) {
                     let causal_input_id = attempts
                         .first()
                         .map(|started| started.causal_input_id)
@@ -1872,7 +1870,7 @@ impl EffectsCore {
             identity: EffectIdentity {
                 additional: None,
                 effect_type: E::EFFECT_TYPE,
-                safety,
+                guarantee,
                 first: CallIdentity {
                     cursor: cursor.clone(),
                     idempotency_key: effect.idempotency_key(),
@@ -1948,19 +1946,12 @@ impl EffectsCore {
         prepared: PreparedLiveEffect,
         prior_attempts: Vec<EffectAttemptStarted>,
     ) -> Result<E::Outcome, EffectError> {
-        let safety = prepared.identity.safety;
-        if is_affine(safety) {
-            // Keep the generated affine state machine off the caller's async
-            // frame. `perform` is monomorphised for every effect safety class;
-            // storing this large future inline also bloats ordinary
-            // transactional/repeatable handler futures enough to exhaust the
-            // stage task stack before their own branch runs.
+        let guarantee = prepared.identity.guarantee;
+        if is_affine(guarantee) {
             return Box::pin(self.perform_affine(effect, prepared, prior_attempts)).await;
         }
 
-        if matches!(safety, EffectSafety::Transactional) {
-            // The transactional boundary owns another sizeable single-use
-            // future. Heap-pin it for the same frame-containment reason.
+        if matches!(guarantee, EffectGuarantee::ExactlyOnceTransactional) {
             return Box::pin(self.perform_transactional(effect, prepared)).await;
         }
 
@@ -2243,7 +2234,7 @@ impl EffectsCore {
             let effect = Arc::new(effect);
             AffineEffectOperation::new_with_lifecycle(
                 highest_prior_attempt,
-                E::SAFETY,
+                E::GUARANTEE,
                 move |prior, lifecycle| {
                     let start = start.clone();
                     let effect = Arc::clone(&effect);

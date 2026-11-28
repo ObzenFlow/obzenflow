@@ -132,8 +132,8 @@ pub mod prelude {
     // Event flow
     pub use crate::commands::Command;
     pub use crate::effects::{
-        EffectCommitHandle, EffectContext, EffectDeclaration, EffectError, EffectOutcomeKind,
-        EffectOutcomePayload, EffectSafety, Effects, IdempotencyKey, Keyed,
+        EffectCommitHandle, EffectContext, EffectDeclaration, EffectError, EffectGuarantee,
+        EffectOutcomeKind, EffectOutcomePayload, Effects, IdempotencyKey, Keyed,
     };
     pub use crate::messaging::UpstreamSubscription;
     pub use crate::systems::Port;

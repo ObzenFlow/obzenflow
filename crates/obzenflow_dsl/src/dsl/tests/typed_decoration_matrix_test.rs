@@ -13,7 +13,7 @@ mod tests {
     use obzenflow_adapters::sinks::DiscardSink;
     use obzenflow_core::{ChainEvent, TypedPayload};
     use obzenflow_runtime::effects::{
-        EffectCommitHandle, EffectError, EffectPortResolutionError, EffectSafety, Effects,
+        EffectCommitHandle, EffectError, EffectGuarantee, EffectPortResolutionError, Effects,
         StageCompletion,
     };
     use obzenflow_runtime::events::source_channel;
@@ -537,7 +537,10 @@ mod tests {
         let declarations = descriptor.effect_declarations();
         assert_eq!(declarations.len(), 1);
         assert_eq!(declarations[0].effect_type(), "test.tx_effect");
-        assert_eq!(declarations[0].safety(), EffectSafety::Transactional);
+        assert_eq!(
+            declarations[0].guarantee(),
+            EffectGuarantee::ExactlyOnceTransactional
+        );
     }
 
     // ── stateful! ───────────────────────────────────────────────────────────
@@ -587,10 +590,7 @@ mod tests {
         let declarations = descriptor.effect_declarations();
         assert_eq!(declarations.len(), 1);
         assert_eq!(declarations[0].effect_type(), "test.stateful_policy_effect");
-        assert_eq!(
-            declarations[0].safety(),
-            EffectSafety::NonIdempotentAtMostOnce
-        );
+        assert_eq!(declarations[0].guarantee(), EffectGuarantee::AtMostOnce);
         descriptor
             .prepare_middleware()
             .expect("the policy guards the stage's one effect");

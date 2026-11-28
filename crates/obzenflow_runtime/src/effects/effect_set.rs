@@ -167,7 +167,7 @@ pub const fn assert_distinct_effect_set<S: EffectSet>() {
 #[cfg(test)]
 mod tests {
     use super::super::error::EffectError;
-    use super::super::{EffectContext, Idempotent};
+    use super::super::{EffectContext, ExactlyOnceIdempotent};
     use super::*;
     use async_trait::async_trait;
     use obzenflow_core::event::schema::Member;
@@ -189,7 +189,7 @@ mod tests {
     #[async_trait]
     impl CallRequest for PingRequest {
         const EFFECT_TYPE: &'static str = "effect_set.ping";
-        type Safety = Idempotent;
+        type Guarantee = ExactlyOnceIdempotent;
         type Port = ();
         type Outcome = PingValue;
         type Records = super::super::DomainFacts;
@@ -205,7 +205,7 @@ mod tests {
     #[async_trait]
     impl CallRequest for PongRequest {
         const EFFECT_TYPE: &'static str = "effect_set.pong";
-        type Safety = Idempotent;
+        type Guarantee = ExactlyOnceIdempotent;
         type Port = ();
         type Outcome = PingValue;
         type Records = super::super::DomainFacts;

@@ -1046,10 +1046,7 @@ impl ReplayArchive for DiskReplayArchive {
             .unwrap_or_default()
     }
 
-    fn recorded_guarantees(
-        &self,
-        stage_key: &str,
-    ) -> Vec<obzenflow_core::journal::archive::EffectGuarantee> {
+    fn recorded_guarantees(&self, stage_key: &str) -> Vec<obzenflow_core::event::EffectGuarantee> {
         self.manifest
             .stages
             .get(stage_key)
@@ -1697,10 +1694,7 @@ fn recorded_sinks(manifest: &RunManifest) -> Vec<String> {
 
 fn recorded_guarantees(
     manifest: &RunManifest,
-) -> Vec<(
-    String,
-    Vec<obzenflow_core::journal::archive::EffectGuarantee>,
-)> {
+) -> Vec<(String, Vec<obzenflow_core::event::EffectGuarantee>)> {
     let mut guarantees: Vec<_> = manifest
         .stages
         .iter()

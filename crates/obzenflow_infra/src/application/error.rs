@@ -1045,7 +1045,7 @@ mod tests {
 
     #[test]
     fn destination_remedies_match_refusals() {
-        use obzenflow_core::journal::archive::EffectGuarantee;
+        use obzenflow_core::event::EffectGuarantee;
         let new_run = "Start a new run to write to that destination. A new run makes every effect \
                        call again.";
         let restore = "Restore the destination of 'case_register' from a copy.";

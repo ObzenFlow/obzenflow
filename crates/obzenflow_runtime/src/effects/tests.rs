@@ -709,7 +709,7 @@ impl TypedPayload for CountingOutput {
 impl Effect for CountingEffect {
     const EFFECT_TYPE: &'static str = "test.counting";
     const SCHEMA_VERSION: u32 = 1;
-    const SAFETY: EffectSafety = EffectSafety::Idempotent;
+    const GUARANTEE: EffectGuarantee = EffectGuarantee::ExactlyOnceIdempotent;
     type BindingMode = Named<FixtureEvidence>;
 
     type Outcome = CountingOutput;
@@ -755,7 +755,7 @@ where
 impl Effect for RecordedReplyEffect {
     const EFFECT_TYPE: &'static str = "test.recorded_reply";
     const SCHEMA_VERSION: u32 = 1;
-    const SAFETY: EffectSafety = EffectSafety::Idempotent;
+    const GUARANTEE: EffectGuarantee = EffectGuarantee::ExactlyOnceIdempotent;
     type BindingMode = Named<FixtureEvidence>;
 
     type Outcome = RecordedReplyValue;
@@ -971,7 +971,7 @@ struct AffineCountingEffect {
 impl Effect for AffineCountingEffect {
     const EFFECT_TYPE: &'static str = "test.affine_counting";
     const SCHEMA_VERSION: u32 = 1;
-    const SAFETY: EffectSafety = EffectSafety::NonIdempotentAtLeastOnce;
+    const GUARANTEE: EffectGuarantee = EffectGuarantee::AtLeastOnce;
     type BindingMode = Named<FixtureEvidence>;
 
     type Outcome = CountingOutput;
@@ -1001,7 +1001,7 @@ struct AtMostOnceCountingEffect {
 impl Effect for AtMostOnceCountingEffect {
     const EFFECT_TYPE: &'static str = "test.at_most_once_counting";
     const SCHEMA_VERSION: u32 = 1;
-    const SAFETY: EffectSafety = EffectSafety::NonIdempotentAtMostOnce;
+    const GUARANTEE: EffectGuarantee = EffectGuarantee::AtMostOnce;
     type BindingMode = Named<FixtureEvidence>;
 
     type Outcome = CountingOutput;
@@ -1117,7 +1117,7 @@ struct InvariantAffineEffect {
 impl Effect for InvariantAffineEffect {
     const EFFECT_TYPE: &'static str = "test.invariant_affine";
     const SCHEMA_VERSION: u32 = 1;
-    const SAFETY: EffectSafety = EffectSafety::NonIdempotentAtLeastOnce;
+    const GUARANTEE: EffectGuarantee = EffectGuarantee::AtLeastOnce;
     type BindingMode = Named<FixtureEvidence>;
 
     type Outcome = CountingOutput;
@@ -1150,7 +1150,7 @@ struct FailingEffect {
 impl Effect for FailingEffect {
     const EFFECT_TYPE: &'static str = "test.failing";
     const SCHEMA_VERSION: u32 = 1;
-    const SAFETY: EffectSafety = EffectSafety::Idempotent;
+    const GUARANTEE: EffectGuarantee = EffectGuarantee::ExactlyOnceIdempotent;
     type BindingMode = Named<FixtureEvidence>;
 
     type Outcome = CountingOutput;
@@ -1188,7 +1188,7 @@ struct TransactionalCounting {
 #[async_trait]
 impl CallRequest for TransactionalCounting {
     const EFFECT_TYPE: &'static str = "test.transactional_counting";
-    type Safety = Transactional;
+    type Guarantee = ExactlyOnceTransactional;
     type Port = dyn TransactionalLedger;
     type Outcome = CountingOutput;
     type Records = DomainFacts;
@@ -1290,7 +1290,7 @@ struct NamedAffineCountingEffect {
 impl Effect for NamedAffineCountingEffect {
     const EFFECT_TYPE: &'static str = "test.named_affine_counting";
     const SCHEMA_VERSION: u32 = 1;
-    const SAFETY: EffectSafety = EffectSafety::NonIdempotentAtLeastOnce;
+    const GUARANTEE: EffectGuarantee = EffectGuarantee::AtLeastOnce;
     type BindingMode = Named<VersionedBindingEvidence>;
     type Outcome = CountingOutput;
     type OutcomeSemantics = crate::effects::DomainFacts;
@@ -1336,7 +1336,7 @@ impl EffectName for ZeroSlotNamedEffect {
 impl Effect for ZeroSlotNamedEffect {
     const EFFECT_TYPE: &'static str = "test.zero_slot_named";
     const SCHEMA_VERSION: u32 = 1;
-    const SAFETY: EffectSafety = EffectSafety::Idempotent;
+    const GUARANTEE: EffectGuarantee = EffectGuarantee::ExactlyOnceIdempotent;
     type BindingMode = Named<VersionedBindingEvidence>;
     type Outcome = CountingOutput;
     type OutcomeSemantics = crate::effects::DomainFacts;
@@ -1585,7 +1585,7 @@ struct MultiFactEffect {
 impl Effect for MultiFactEffect {
     const EFFECT_TYPE: &'static str = "test.multi_fact";
     const SCHEMA_VERSION: u32 = 1;
-    const SAFETY: EffectSafety = EffectSafety::Idempotent;
+    const GUARANTEE: EffectGuarantee = EffectGuarantee::ExactlyOnceIdempotent;
     type BindingMode = Named<FixtureEvidence>;
 
     type Outcome = obzenflow_core::outcome![(FirstOutput, SecondOutput)];
@@ -3285,7 +3285,7 @@ fn settlement_input(event: &ChainEvent) -> Option<u64> {
 }
 
 #[tokio::test]
-async fn effectful_stateful_adapter_preserves_all_three_effect_safety_entry_points() {
+async fn stateful_effect_guarantee_selects_entry_point() {
     use crate::stages::common::handlers::{
         EffectfulStatefulHandlerAdapter, UnifiedStatefulHandler,
     };
@@ -7195,7 +7195,7 @@ impl EffectBoundary for InvariantEvidenceBoundary {
         use obzenflow_core::event::payloads::execution_payload::CircuitBreakerHealthClassification;
         use obzenflow_core::event::provenance::causality_context::CausalInput;
 
-        assert_eq!(identity.safety, EffectSafety::NonIdempotentAtLeastOnce);
+        assert_eq!(identity.guarantee, EffectGuarantee::AtLeastOnce);
         self.consults.fetch_add(1, Ordering::SeqCst);
         let execution = operation.execute().await;
         assert!(matches!(
@@ -7901,7 +7901,7 @@ struct KeylessEffect {
 impl Effect for KeylessEffect {
     const EFFECT_TYPE: &'static str = "test.keyless";
     const SCHEMA_VERSION: u32 = 1;
-    const SAFETY: EffectSafety = EffectSafety::NonIdempotentRequiresKey;
+    const GUARANTEE: EffectGuarantee = EffectGuarantee::ExactlyOnceKeyed;
     type BindingMode = Named<FixtureEvidence>;
 
     type Outcome = CountingOutput;
@@ -7932,7 +7932,7 @@ struct KeyedEffect {
 impl Effect for KeyedEffect {
     const EFFECT_TYPE: &'static str = "test.keyed";
     const SCHEMA_VERSION: u32 = 1;
-    const SAFETY: EffectSafety = EffectSafety::NonIdempotentRequiresKey;
+    const GUARANTEE: EffectGuarantee = EffectGuarantee::ExactlyOnceKeyed;
     type BindingMode = Named<FixtureEvidence>;
 
     type Outcome = CountingOutput;
@@ -8003,7 +8003,7 @@ struct AlternatingOutcomeEffect {
 impl Effect for AlternatingOutcomeEffect {
     const EFFECT_TYPE: &'static str = "test.alternating_outcome";
     const SCHEMA_VERSION: u32 = 1;
-    const SAFETY: EffectSafety = EffectSafety::Idempotent;
+    const GUARANTEE: EffectGuarantee = EffectGuarantee::ExactlyOnceIdempotent;
     type BindingMode = Named<FixtureEvidence>;
     type Outcome = u64;
     type OutcomeSemantics = RecordedReply;
@@ -8154,7 +8154,7 @@ struct PreparationFailureEffect {
 impl Effect for PreparationFailureEffect {
     const EFFECT_TYPE: &'static str = "test.preparation_failure";
     const SCHEMA_VERSION: u32 = 1;
-    const SAFETY: EffectSafety = EffectSafety::Idempotent;
+    const GUARANTEE: EffectGuarantee = EffectGuarantee::ExactlyOnceIdempotent;
     type BindingMode = Named<FixtureEvidence>;
     type Outcome = UnserializableReply;
     type OutcomeSemantics = crate::effects::RecordedReply;
@@ -8641,7 +8641,10 @@ impl EffectBoundary for TransactionalOnlyAbortBoundary {
         _event: &ChainEvent,
         operation: SingleUseEffectOperation,
     ) -> SingleUseEffectBoundaryReport {
-        assert!(matches!(identity.safety, EffectSafety::Transactional));
+        assert!(matches!(
+            identity.guarantee,
+            EffectGuarantee::ExactlyOnceTransactional
+        ));
         operation.abort(
             EffectAbortReason {
                 cause: EffectFailureCause {

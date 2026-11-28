@@ -25,7 +25,7 @@ use super::control::{ControlMiddlewareAggregator, RateLimiterMiddleware};
 use obzenflow_core::event::context::StageType;
 use obzenflow_core::ingress::{IngressBoundaryMiddleware, IngressKey};
 use obzenflow_core::{StageId, StageKey};
-use obzenflow_runtime::effects::EffectSafety;
+use obzenflow_runtime::effects::EffectGuarantee;
 use obzenflow_runtime::pipeline::config::StageConfig;
 use obzenflow_runtime::stages::observer::{
     EffectObserver, HandlerObserver, JoinObserver, SourcePollObserver, StageLifecycleObserver,
@@ -94,7 +94,7 @@ pub struct SourcePollSurface {
 pub struct EffectSurface {
     pub stage_id: StageId,
     pub effect_type: EffectTypeKey,
-    pub safety: EffectSafety,
+    pub guarantee: EffectGuarantee,
 }
 
 // ---------------------------------------------------------------------------
@@ -1543,7 +1543,7 @@ mod tests {
         let effect_surface = MiddlewareSurface::Effect(EffectSurface {
             stage_id,
             effect_type: EffectTypeKey::from("http"),
-            safety: EffectSafety::Idempotent,
+            guarantee: EffectGuarantee::ExactlyOnceIdempotent,
         });
         let effect_unit = ProtectedUnitId {
             stage_id,
@@ -1610,7 +1610,7 @@ mod tests {
                 MiddlewareSurface::Effect(EffectSurface {
                     stage_id,
                     effect_type: EffectTypeKey::from("matrix.effect"),
-                    safety: EffectSafety::Idempotent,
+                    guarantee: EffectGuarantee::ExactlyOnceIdempotent,
                 }),
                 ProtectedUnitId {
                     stage_id,
@@ -1792,7 +1792,7 @@ mod tests {
         let http_surface = MiddlewareSurface::Effect(EffectSurface {
             stage_id,
             effect_type: EffectTypeKey::from("http"),
-            safety: EffectSafety::Idempotent,
+            guarantee: EffectGuarantee::ExactlyOnceIdempotent,
         });
         let http_unit = ProtectedUnitId {
             stage_id,
@@ -1804,7 +1804,7 @@ mod tests {
         let sql_surface = MiddlewareSurface::Effect(EffectSurface {
             stage_id,
             effect_type: EffectTypeKey::from("sql"),
-            safety: EffectSafety::Idempotent,
+            guarantee: EffectGuarantee::ExactlyOnceIdempotent,
         });
         let sql_unit = ProtectedUnitId {
             stage_id,
