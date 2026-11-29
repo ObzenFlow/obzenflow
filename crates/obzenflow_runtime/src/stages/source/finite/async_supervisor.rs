@@ -673,9 +673,11 @@ impl<H: UnifiedAsyncFiniteSourceHandler + Send + Sync + 'static> HandlerSupervis
                     .expect("Running owns a source handler");
                 let live_poll = !replaying && !handler.has_pending_records();
                 let source_boundary = self.source_boundary.clone().filter(|_| live_poll);
+                let invoked = std::sync::atomic::AtomicBool::new(false);
                 let boundary_future = around_source_boundary(
                     source_boundary,
                     Box::pin(async {
+                        invoked.store(true, Ordering::Relaxed);
                         let poll_started_at = time::Instant::now();
                         let invocation = self
                             .handler
@@ -695,10 +697,12 @@ impl<H: UnifiedAsyncFiniteSourceHandler + Send + Sync + 'static> HandlerSupervis
                 let report = match report {
                     Ok(report) => report,
                     Err(maybe_event) => {
-                        self.handler
-                            .as_mut()
-                            .expect("Running owns a source handler")
-                            .poll_cancelled();
+                        if invoked.load(Ordering::Relaxed) {
+                            self.handler
+                                .as_mut()
+                                .expect("Running owns a source handler")
+                                .poll_cancelled();
+                        }
                         return Ok(EventLoopDirective::Transition(maybe_event.unwrap_or_else(
                             || {
                                 FiniteSourceEvent::Error(

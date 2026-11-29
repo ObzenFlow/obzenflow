@@ -88,6 +88,16 @@ async fn pipeline_recording_ended_records_cancelled() {
 }
 
 #[tokio::test]
+async fn pipeline_hold_before_running_records_cancelled() {
+    pipeline::pipeline_hold_before_running_records_cancelled(journals).await;
+}
+
+#[tokio::test]
+async fn share_end_after_stop_publishes_evidence() {
+    pipeline::share_end_after_stop_publishes_evidence(journals).await;
+}
+
+#[tokio::test]
 async fn failure_during_graceful_stop_aborts_by_the_graceful_deadline() {
     pipeline::failure_during_graceful_stop_aborts_by_the_graceful_deadline(journals).await;
 }

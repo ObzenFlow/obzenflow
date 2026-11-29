@@ -416,6 +416,24 @@ mod tests {
     }
 
     #[test]
+    fn eof_evidence_excludes_stop_cause() {
+        use obzenflow_core::event::payloads::flow_control_payload::{EofCause, EofKind};
+        let ended = |cause: EofCause| {
+            let mut event = ChainEventFactory::eof_event_with_kind(writer(), EofKind::Truncated);
+            if let ChainPayload::FlowControl(FlowControlPayload::Eof { cause: field, .. }) =
+                &mut event.payload
+            {
+                *field = cause;
+            }
+            match project(&event) {
+                Some(ProjectedRow::EofEvidence(evidence)) => evidence,
+                other => panic!("an end projects as evidence, found {other:?}"),
+            }
+        };
+        assert_eq!(ended(EofCause::Input), ended(EofCause::Stop));
+    }
+
+    #[test]
     fn excluded_rows_project_to_none() {
         let drain = ChainEventFactory::drain_event(writer());
         assert!(project(&drain).is_none());

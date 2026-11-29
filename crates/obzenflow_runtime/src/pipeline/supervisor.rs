@@ -160,13 +160,7 @@ impl PipelineSupervisor {
                     },
                     None => Poll::Pending,
                 },
-                8 => match ctx.recording_end.as_mut() {
-                    Some(ended) => match ended.poll_recv(cx) {
-                        Poll::Ready(Some(())) => Poll::Ready(E::RecordingEnded),
-                        Poll::Ready(None) | Poll::Pending => Poll::Pending,
-                    },
-                    None => Poll::Pending,
-                },
+                8 => Self::poll_observation(&mut ctx.resources.shares, cx),
                 _ => Poll::Pending,
             };
             if result.is_ready() {

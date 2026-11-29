@@ -15,7 +15,7 @@
 //! safety/contract story as other stages, while keeping the default
 //! behaviour unchanged.
 
-use obzenflow_core::event::payloads::flow_control_payload::EofKind;
+use obzenflow_core::event::payloads::flow_control_payload::{EofCause, EofKind};
 use std::collections::HashMap;
 
 /// High-level decision a source control strategy can make
@@ -107,6 +107,13 @@ impl SourceCompletionCause {
             },
             Self::Stopped => EofKind::Truncated,
             Self::ReplayExhausted { recorded_kind } => recorded_kind.unwrap_or(EofKind::Truncated),
+        }
+    }
+
+    pub(crate) fn eof_cause(self) -> EofCause {
+        match self {
+            Self::Stopped => EofCause::Stop,
+            Self::Exhausted | Self::ReplayExhausted { .. } => EofCause::Input,
         }
     }
 }

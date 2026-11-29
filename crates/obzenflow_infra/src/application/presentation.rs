@@ -3,6 +3,7 @@
 // https://obzenflow.dev
 
 use super::run_mode::RunMode;
+use crate::journal::read::ShareReach;
 use obzenflow_core::journal::factory::CurrentRunLocator;
 use std::fmt::Display;
 use std::io::IsTerminal;
@@ -333,7 +334,7 @@ impl RunPresentationOutcome {
             RunMode::Rebuild(ctx) => {
                 let source = ctx.source.archive_path.display();
                 match &ctx.tally {
-                    Some(tally) if tally.reached_last_settled_action => {
+                    Some(tally) if tally.reach == ShareReach::Reached => {
                         let stages = and_list(&ctx.stages);
                         lines.push(format!(
                             "{flow_name} reached the last recorded {} of {stages} (rebuild from {source}).",
@@ -344,7 +345,7 @@ impl RunPresentationOutcome {
                             systems(&ctx.stages)
                         ));
                         for sink in &tally.sinks {
-                            lines.push(made_calls_line(sink, true));
+                            lines.push(made_calls_line(sink, ShareReach::Reached));
                             if sink.unsettled > 0 {
                                 lines.push(format!(
                                     "The recording contains no outcome for {} of {}. A rebuild does not make the calls of {}.",
@@ -359,13 +360,18 @@ impl RunPresentationOutcome {
                         }
                         lines.push(format!("Journal: {location}"));
                     }
-                    _ => {
+                    Some(tally) => {
+                        lines.push(format!("{flow_name} stopped (rebuild from {source})."));
+                        lines.extend(
+                            tally
+                                .sinks
+                                .iter()
+                                .map(|sink| made_calls_line(sink, ShareReach::Short)),
+                        );
+                        lines.push(format!("Journal: {location}"));
+                    }
+                    None => {
                         lines.push(format!("{flow_name} {verb} (rebuild from {source})."));
-                        if let Some(tally) = &ctx.tally {
-                            lines.extend(
-                                tally.sinks.iter().map(|sink| made_calls_line(sink, false)),
-                            );
-                        }
                         lines.push(format!("Journal: {location}"));
                     }
                 }
@@ -481,18 +487,20 @@ fn destinations(stages: &[String]) -> &'static str {
     }
 }
 
-pub(super) fn made_calls_line(sink: &crate::journal::read::SinkTally, reached: bool) -> String {
+pub(super) fn made_calls_line(sink: &crate::journal::read::SinkTally, reach: ShareReach) -> String {
     let system = format!("the system of {}", sink.stage);
-    match (sink.made, reached) {
-        (0, true) => format!("The rebuild made no successful call to {system}."),
-        (0, false) => format!("The rebuild made no successful call to {system} before it stopped."),
-        (made, true) => format!(
+    match (sink.made, reach) {
+        (0, ShareReach::Reached) => format!("The rebuild made no successful call to {system}."),
+        (0, ShareReach::Short) => {
+            format!("The rebuild made no successful call to {system} before it stopped.")
+        }
+        (made, ShareReach::Reached) => format!(
             "The rebuild made {} to {system} again. {} had the recorded request hash and got the \
              recorded reply.",
             count(made, "successful call", "successful calls"),
             if made == 1 { "The call" } else { "Each call" }
         ),
-        (made, false) => format!(
+        (made, ShareReach::Short) => format!(
             "The rebuild made {} to {system} again before it stopped.",
             count(made, "successful call", "successful calls")
         ),
@@ -871,7 +879,7 @@ mod tests {
         );
     }
 
-    fn rebuild_mode(reached: bool, made: u64, unsettled: u64) -> RunMode {
+    fn rebuild_mode(reach: ShareReach, made: u64, unsettled: u64) -> RunMode {
         RunMode::Rebuild(super::super::run_mode::RebuildRunContext {
             source: super::super::run_mode::ReplayRunContext {
                 archive_path: PathBuf::from("runs/r1"),
@@ -880,7 +888,7 @@ mod tests {
             },
             stages: vec!["case_register".to_string()],
             tally: Some(crate::journal::read::RebuildTally {
-                reached_last_settled_action: reached,
+                reach,
                 sinks: vec![crate::journal::read::SinkTally {
                     stage: "case_register".to_string(),
                     made,
@@ -902,16 +910,34 @@ mod tests {
     }
 
     #[test]
+    fn completed_unreached_rebuild_prints_stopped() {
+        let footer = RunPresentationOutcome::Completed {
+            flow_name: "aml_overnight_monitoring".to_string(),
+            location: Some(CurrentRunLocator::new(PathBuf::from("runs/b"))),
+            run_mode: rebuild_mode(ShareReach::Short, 3, 2),
+            offers: ArchiveOffers::default(),
+        }
+        .footer();
+        assert_eq!(
+            footer,
+            "aml_overnight_monitoring stopped (rebuild from runs/r1).\n\
+             The rebuild made 3 successful calls to the system of case_register again before it \
+             stopped.\n\
+             Journal: runs/b"
+        );
+    }
+
+    #[test]
     fn unfinished_rebuild_prints_stopped_footer() {
         assert_eq!(
-            rebuild_footer(rebuild_mode(false, 3, 2)),
+            rebuild_footer(rebuild_mode(ShareReach::Short, 3, 2)),
             "aml_overnight_monitoring stopped (rebuild from runs/r1).\n\
              The rebuild made 3 successful calls to the system of case_register again before it \
              stopped.\n\
              Journal: runs/b"
         );
         assert_eq!(
-            rebuild_footer(rebuild_mode(true, 3, 2)),
+            rebuild_footer(rebuild_mode(ShareReach::Reached, 3, 2)),
             "aml_overnight_monitoring reached the last recorded outcome of case_register (rebuild \
              from runs/r1).\n\
              The rebuild called only the system of case_register. It gave every other effect its \
@@ -923,7 +949,7 @@ mod tests {
              Resume runs/r1 to complete the work of this run.\n\
              Journal: runs/b"
         );
-        assert!(rebuild_footer(rebuild_mode(true, 1, 2)).contains(
+        assert!(rebuild_footer(rebuild_mode(ShareReach::Reached, 1, 2)).contains(
             "The rebuild made 1 successful call to the system of case_register again. The call \
              had the recorded request hash and got the recorded reply."
         ));
@@ -932,7 +958,7 @@ mod tests {
     #[test]
     fn rebuild_footer_zero_pending_omits_advice() {
         assert_eq!(
-            rebuild_footer(rebuild_mode(true, 0, 0)),
+            rebuild_footer(rebuild_mode(ShareReach::Reached, 0, 0)),
             "aml_overnight_monitoring reached the last recorded outcome of case_register (rebuild \
              from runs/r1).\n\
              The rebuild called only the system of case_register. It gave every other effect its \

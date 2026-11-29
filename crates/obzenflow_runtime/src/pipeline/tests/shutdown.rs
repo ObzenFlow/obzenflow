@@ -9,10 +9,12 @@ use crate::bootstrap::{
 };
 use crate::pipeline::fsm::PipelineFsmEvent as E;
 use crate::pipeline::PipelineState as S;
+use crate::stages::common::stage_handle::StageMilestone;
 use crate::supervised_base::ChannelBuilder;
 use obzenflow_core::event::context::StageType;
 use obzenflow_core::event::payloads::system_payload::{
-    PipelineLifecycleEvent as PipelineFact, SystemPayload as SystemFact,
+    PipelineCancellationCause, PipelineLifecycleEvent as PipelineFact, PipelineStopAdmission,
+    SystemPayload as SystemFact,
 };
 use obzenflow_core::journal::factory::FlowJournalFactory;
 use obzenflow_core::{Journal, SystemId};
@@ -736,9 +738,6 @@ pub async fn pipeline_recording_ended_records_cancelled(
     make_journals: fn() -> Box<dyn FlowJournalFactory>,
 ) {
     use crate::stages::common::stage_handle::STOP_REASON_RECORDING_ENDED;
-    use obzenflow_core::event::payloads::system_payload::{
-        PipelineCancellationCause, PipelineStopAdmission,
-    };
     let _lock = bootstrap_test_lock_async().await;
     let _guard = install_bootstrap_config(BootstrapConfig {
         startup_mode: StartupMode::Auto,
@@ -749,22 +748,20 @@ pub async fn pipeline_recording_ended_records_cancelled(
     let journal = new_system_journal(&mut *journals, system_id);
     let (topology, source, sink) = source_sink_topology_with_source();
     let mut ctx = test_context(topology, system_id, journal.clone());
-    let (ended, recording_end) = tokio::sync::mpsc::unbounded_channel();
-    ctx.recording_end = Some(recording_end);
+    ctx.shares = Some(named_share(sink));
     ctx.source_supervisors.insert(
         source,
         Arc::new(owned_test_stage(source, StageType::FiniteSource, None)),
     );
-    ctx.stage_supervisors.insert(
-        sink,
-        Arc::new(owned_test_stage(sink, StageType::Sink, None)),
-    );
+    let sink_stage = owned_test_stage(sink, StageType::Sink, None);
+    let sink_signals = sink_stage.signals.clone();
+    ctx.stage_supervisors.insert(sink, Arc::new(sink_stage));
     let (_sender, receiver, watcher) = ChannelBuilder::new().build(S::Created);
     let mut states = watcher.subscribe();
     let task = spawn_supervisor_loop(S::Created, system_id, ctx, receiver, watcher);
     wait_for_state(&mut states, "Running", |s| matches!(s, S::Running)).await;
 
-    ended.send(()).unwrap();
+    sink_signals.acknowledge(StageMilestone::Held);
     tokio::time::timeout(Duration::from_secs(2), task)
         .await
         .unwrap()
@@ -787,4 +784,195 @@ pub async fn pipeline_recording_ended_records_cancelled(
         SystemFact::PipelineLifecycle(PipelineFact::Cancelled { reason, .. })
             if reason == STOP_REASON_RECORDING_ENDED
     )));
+}
+
+fn named_share(sink: obzenflow_core::StageId) -> crate::pipeline::fsm::Shares {
+    crate::pipeline::fsm::Shares::Pending {
+        stages: vec![obzenflow_core::id::StageKey::from("sink")],
+        pending: std::collections::HashSet::from([sink]),
+        held: Default::default(),
+    }
+}
+
+fn row_position(
+    rows: &[obzenflow_core::JournalRecord<SystemFact>],
+    fact: fn(&SystemFact) -> bool,
+) -> usize {
+    rows.iter()
+        .position(|row| fact(&row.payload))
+        .expect("the system journal holds the row")
+}
+
+pub async fn pipeline_hold_before_running_records_cancelled(
+    make_journals: fn() -> Box<dyn FlowJournalFactory>,
+) {
+    use crate::stages::common::stage_handle::STOP_REASON_RECORDING_ENDED;
+    let _lock = bootstrap_test_lock_async().await;
+    let _guard = install_bootstrap_config(BootstrapConfig {
+        startup_mode: StartupMode::Auto,
+        ..Default::default()
+    });
+    for during_start in [true, false] {
+        let mut journals = make_journals();
+        let system_id = SystemId::new();
+        let gate = Arc::new(TerminalAppendGate {
+            entered: Default::default(),
+            release: Default::default(),
+            fail: false,
+        });
+        let mut journal = ControlledJournal::new(new_system_journal(&mut *journals, system_id));
+        if !during_start {
+            journal.gate_event = Some(|event| {
+                matches!(
+                    &event.payload,
+                    SystemFact::PipelineLifecycle(PipelineFact::Running { .. })
+                )
+            });
+            journal.gate = Some(gate.clone());
+        }
+        let journal = Arc::new(journal);
+        let (topology, source, sink) = source_sink_topology_with_source();
+        let mut ctx = test_context(topology, system_id, journal.clone());
+        ctx.shares = Some(named_share(sink));
+        let mut source_stage = owned_test_stage(source, StageType::FiniteSource, None);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        if during_start {
+            source_stage.start_gate = Some(StartGate {
+                entered: std::sync::Mutex::new(Some(entered_tx)),
+                release: tokio::sync::Mutex::new(Some(release_rx)),
+                count: Default::default(),
+            });
+        }
+        ctx.source_supervisors
+            .insert(source, Arc::new(source_stage));
+        let sink_stage = owned_test_stage(sink, StageType::Sink, None);
+        let sink_signals = sink_stage.signals.clone();
+        ctx.stage_supervisors.insert(sink, Arc::new(sink_stage));
+        let (_sender, receiver, watcher) = ChannelBuilder::new().build(S::Created);
+        let states = watcher.subscribe();
+        let task = spawn_supervisor_loop(S::Created, system_id, ctx, receiver, watcher);
+        if during_start {
+            tokio::time::timeout(Duration::from_secs(2), entered_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(*states.borrow(), S::StartingSources);
+        } else {
+            tokio::time::timeout(Duration::from_secs(2), gate.entered.notified())
+                .await
+                .unwrap();
+            assert_eq!(*states.borrow(), S::PublishingRunning);
+        }
+        sink_signals.acknowledge(StageMilestone::Held);
+        tokio::task::yield_now().await;
+        if during_start {
+            release_tx.send(()).unwrap();
+        } else {
+            gate.release.notify_one();
+        }
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(&*states.borrow(), S::Cancelled { reason } if reason == STOP_REASON_RECORDING_ENDED),
+            "the hold during start {during_start} ends the run"
+        );
+        let rows = journal.read_all_unordered().await.unwrap();
+        assert!(
+            row_position(&rows, |fact| matches!(
+                fact,
+                SystemFact::PipelineLifecycle(PipelineFact::Running { .. })
+            )) < row_position(&rows, |fact| matches!(
+                fact,
+                SystemFact::PipelineLifecycle(PipelineFact::StopAdmitted {
+                    admission: PipelineStopAdmission::Cancel {
+                        cause: PipelineCancellationCause::Requested
+                    }
+                })
+            ))
+        );
+        row_position(&rows, |fact| {
+            matches!(
+                fact,
+                SystemFact::PipelineLifecycle(PipelineFact::Cancelled { reason, .. })
+                    if reason == STOP_REASON_RECORDING_ENDED
+            )
+        });
+    }
+}
+
+pub async fn share_end_after_stop_publishes_evidence(
+    make_journals: fn() -> Box<dyn FlowJournalFactory>,
+) {
+    use crate::id_conversions::StageIdExt;
+    use crate::stages::common::stage_handle::STOP_REASON_RECORDING_ENDED;
+    use obzenflow_topology::TopologyBuilder;
+    let _lock = bootstrap_test_lock_async().await;
+    let _guard = install_bootstrap_config(BootstrapConfig {
+        startup_mode: StartupMode::Auto,
+        ..Default::default()
+    });
+    let mut journals = make_journals();
+    let system_id = SystemId::new();
+    let journal = new_system_journal(&mut *journals, system_id);
+    let mut builder = TopologyBuilder::new();
+    let ids = ["source", "transform", "sink"].map(|name| {
+        obzenflow_core::StageId::from_topology_id(builder.add_stage(Some(name.into())))
+    });
+    let [source, transform, sink] = ids;
+    let topology = Arc::new(builder.build_unchecked().expect("three-stage topology"));
+    let mut ctx = test_context(topology, system_id, journal.clone());
+    ctx.shares = Some(named_share(sink));
+    ctx.source_supervisors.insert(
+        source,
+        Arc::new(owned_test_stage(source, StageType::FiniteSource, None)),
+    );
+    let transform_stage = owned_test_stage(transform, StageType::Transform, None);
+    let transform_signals = transform_stage.signals.clone();
+    ctx.stage_supervisors
+        .insert(transform, Arc::new(transform_stage));
+    let sink_stage = owned_test_stage(sink, StageType::Sink, None);
+    let sink_signals = sink_stage.signals.clone();
+    ctx.stage_supervisors.insert(sink, Arc::new(sink_stage));
+    let (sender, receiver, watcher) = ChannelBuilder::new().build(S::Created);
+    let mut states = watcher.subscribe();
+    let task = spawn_supervisor_loop(S::Created, system_id, ctx, receiver, watcher);
+    wait_for_state(&mut states, "Running", |s| matches!(s, S::Running)).await;
+
+    transform_signals.acknowledge(StageMilestone::Held);
+    sender
+        .send(E::GracefulStop {
+            timeout: Duration::from_secs(30),
+        })
+        .await
+        .unwrap();
+    wait_for_state(&mut states, "Draining", |s| matches!(s, S::Draining)).await;
+    sink_signals.acknowledge(StageMilestone::ShareEnded);
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(&*states.borrow(), S::Cancelled { reason } if reason == STOP_REASON_RECORDING_ENDED)
+    );
+    let rows = journal.read_all_unordered().await.unwrap();
+    let reached = row_position(&rows, |fact| {
+        matches!(
+            fact,
+            SystemFact::PipelineLifecycle(PipelineFact::SharesReached { stages })
+                if stages == &[obzenflow_core::id::StageKey::from("sink")]
+        )
+    });
+    assert!(
+        row_position(&rows, |fact| matches!(
+            fact,
+            SystemFact::PipelineLifecycle(PipelineFact::StopAdmitted {
+                admission: PipelineStopAdmission::Graceful { .. }
+            })
+        )) < reached
+    );
 }

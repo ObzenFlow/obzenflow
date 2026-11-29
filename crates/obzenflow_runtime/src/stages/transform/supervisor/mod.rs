@@ -157,7 +157,7 @@ impl<H: UnifiedTransformHandler + Clone + Debug + Send + Sync + 'static> Supervi
                     Box::pin(async move { Ok(Transition { next_state: TransformState::Draining, actions: vec![] }) })
                 };
                 on TransformEvent::RecordingEnded => |_state: &TransformState<H>, _event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: TransformState::Held, actions: vec![TransformAction::ForwardEOF, TransformAction::ReportHold] }) })
+                    Box::pin(async move { Ok(Transition { next_state: TransformState::Holding, actions: vec![TransformAction::TruncateEnd, TransformAction::ForwardEOF, TransformAction::ReleaseInputs, TransformAction::Host(SupervisorAction::Emit(TransformEvent::HoldSettled))] }) })
                 };
                 on TransformEvent::BeginDrain => |_state: &TransformState<H>, _event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
                     Box::pin(async move { Ok(Transition { next_state: TransformState::Draining, actions: vec![] }) })
@@ -183,7 +183,7 @@ impl<H: UnifiedTransformHandler + Clone + Debug + Send + Sync + 'static> Supervi
                     Box::pin(async move { Ok(Transition { next_state: TransformState::ClosingCycle, actions: vec![TransformAction::DrainHandler, TransformAction::ForwardEOF] }) })
                 };
                 on TransformEvent::RecordingEnded => |_state: &TransformState<H>, _event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: TransformState::Held, actions: vec![TransformAction::ForwardEOF, TransformAction::ReportHold] }) })
+                    Box::pin(async move { Ok(Transition { next_state: TransformState::Holding, actions: vec![TransformAction::TruncateEnd, TransformAction::ForwardEOF, TransformAction::ReleaseInputs, TransformAction::Host(SupervisorAction::Emit(TransformEvent::HoldSettled))] }) })
                 };
                 on TransformEvent::Error => |_state: &TransformState<H>, event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
                     let TransformEvent::Error(cause) = event else { unreachable!() };
@@ -225,6 +225,20 @@ impl<H: UnifiedTransformHandler + Clone + Debug + Send + Sync + 'static> Supervi
 
             state TransformState::Drained {
 
+            }
+
+            state TransformState::Holding {
+                on TransformEvent::HoldSettled => |_state: &TransformState<H>, _event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
+                    Box::pin(async move { Ok(Transition { next_state: TransformState::Held, actions: vec![] }) })
+                };
+                on TransformEvent::Error => |_state: &TransformState<H>, event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
+                    let TransformEvent::Error(cause) = event else { unreachable!() };
+                    let cause = cause.clone();
+                    Box::pin(async move { Ok(Transition {
+                        next_state: TransformState::failure(cause.clone()),
+                        actions: vec![TransformAction::SendFailure { message: cause }, TransformAction::Cleanup, TransformAction::Host(SupervisorAction::CloseMailbox), TransformAction::Host(SupervisorAction::SettlePublications), TransformAction::Host(SupervisorAction::Emit(TransformEvent::TerminationSettled))],
+                    }) })
+                };
             }
 
             state TransformState::Held {
@@ -281,7 +295,7 @@ impl<H: UnifiedTransformHandler + Clone + Debug + Send + Sync + 'static> Supervi
                 let event = event.clone();
                 Box::pin(async move {
                     if matches!(event, TransformEvent::Initialize | TransformEvent::Ready | TransformEvent::BeginDrain)
-                        || matches!(state, TransformState::Failing(_) | TransformState::Cancelling(_) | TransformState::Failed(_) | TransformState::Cancelled(_) | TransformState::Drained | TransformState::Held)
+                        || matches!(state, TransformState::Failing(_) | TransformState::Cancelling(_) | TransformState::Failed(_) | TransformState::Cancelled(_) | TransformState::Drained | TransformState::Holding | TransformState::Held)
                     {
                         return Ok(());
                     }
@@ -425,6 +439,7 @@ impl<H: UnifiedTransformHandler + Clone + Debug + Send + Sync + 'static> Handler
             TransformState::Initializing
             | TransformState::Starting
             | TransformState::Finalizing
+            | TransformState::Holding
             | TransformState::Failing(_)
             | TransformState::Cancelling(_) => Ok(EventLoopDirective::Continue),
             TransformState::Cancelled(_) => Ok(EventLoopDirective::Terminate),

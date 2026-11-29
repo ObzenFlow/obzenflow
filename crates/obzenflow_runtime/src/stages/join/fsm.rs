@@ -13,7 +13,9 @@ use crate::stages::common::supervision::flow_context_factory::make_flow_context;
 use crate::stages::observer::StageLifecyclePhase;
 use obzenflow_core::event::context::StageType;
 use obzenflow_core::event::payloads::execution_payload::{ExecutionPayload, JoinPhaseFact};
-use obzenflow_core::event::payloads::flow_control_payload::{EofKind, FlowControlPayload};
+use obzenflow_core::event::payloads::flow_control_payload::{
+    EofCause, EofKind, FlowControlPayload,
+};
 use obzenflow_core::event::provenance::FlowContext;
 use obzenflow_core::event::vector_clock::VectorClock;
 use obzenflow_core::event::{ChainEventFactory, ChainPayload};
@@ -123,6 +125,7 @@ pub struct JoinReading {
     pub(crate) plan: JoinPlan,
     pub(crate) catch_up: CatchUpState,
     pub(crate) worst_eof: Option<EofKind>,
+    pub(crate) worst_cause: Option<EofCause>,
 }
 
 impl JoinReading {
@@ -131,6 +134,7 @@ impl JoinReading {
             plan,
             catch_up: CatchUpState::default(),
             worst_eof: None,
+            worst_cause: None,
         }
     }
 
@@ -139,6 +143,10 @@ impl JoinReading {
             worst_eof: match (self.worst_eof, eof.side_worst) {
                 (Some(current), Some(kind)) => Some(current.worst(kind)),
                 (current, kind) => current.or(kind),
+            },
+            worst_cause: match (self.worst_cause, eof.side_cause) {
+                (Some(current), Some(cause)) => Some(current.worst(cause)),
+                (current, cause) => current.or(cause),
             },
             ..self
         }
@@ -183,6 +191,7 @@ pub struct JoinLive {
 pub struct JoinDrain {
     pub(crate) step: DrainStep,
     pub(crate) worst_eof: Option<EofKind>,
+    pub(crate) worst_cause: Option<EofCause>,
     pub(crate) clock: Option<VectorClock>,
 }
 
@@ -327,6 +336,7 @@ pub struct EofRead {
     pub(crate) envelope: Arc<DeliveredRecord<ChainPayload>>,
     pub(crate) ends_reads: bool,
     pub(crate) side_worst: Option<EofKind>,
+    pub(crate) side_cause: Option<EofCause>,
     pub(crate) frontier: ReaderFrontier,
     pub(crate) generation: ReaderGeneration,
     pub(crate) ended_by: Option<StageKey>,
@@ -343,6 +353,7 @@ impl EofRead {
             envelope: Arc::new(envelope),
             ends_reads: outcome.as_ref().is_some_and(|outcome| outcome.is_final),
             side_worst: outcome.as_ref().and_then(|outcome| outcome.worst_kind),
+            side_cause: outcome.as_ref().and_then(|outcome| outcome.worst_cause),
             frontier,
             generation: generation.unwrap_or_default(),
             ended_by: outcome.map(|outcome| StageKey::from(outcome.stage_name)),
@@ -462,6 +473,7 @@ pub(crate) enum JoinAction<H> {
     ReleaseInputs,
     AuthorEof {
         kind: EofKind,
+        cause: EofCause,
         clock: Option<VectorClock>,
     },
     SendCompletion,
@@ -1016,7 +1028,7 @@ impl<H: UnifiedJoinHandler + Clone + Send + Sync + 'static> JoinAction<H> {
                 Ok(())
             }
 
-            JoinAction::AuthorEof { kind, clock } => {
+            JoinAction::AuthorEof { kind, cause, clock } => {
                 let writer_id = ctx.writer_id.ok_or_else(|| {
                     obzenflow_fsm::FsmError::HandlerError(
                         "No writer ID available to forward EOF".to_string(),
@@ -1031,6 +1043,7 @@ impl<H: UnifiedJoinHandler + Clone + Send + Sync + 'static> JoinAction<H> {
 
                 if let ChainPayload::FlowControl(FlowControlPayload::Eof {
                     writer_id: ref mut eof_writer,
+                    cause: eof_cause,
                     writer_seq,
                     writer_seq_by_event_type: eof_writer_seq_by_event_type,
                     writer_seq_by_event_type_complete,
@@ -1040,6 +1053,7 @@ impl<H: UnifiedJoinHandler + Clone + Send + Sync + 'static> JoinAction<H> {
                 }) = &mut eof_event.payload
                 {
                     *eof_writer = Some(writer_id);
+                    *eof_cause = *cause;
                     *writer_seq = Some(authored_writer_seq);
                     *eof_writer_seq_by_event_type = writer_seq_by_event_type.clone();
                     *writer_seq_by_event_type_complete = true;

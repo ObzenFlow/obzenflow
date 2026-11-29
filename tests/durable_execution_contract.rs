@@ -7275,8 +7275,8 @@ mod csv_register {
         let pay = Pay {
             gateway: Port::to(Gateway {
                 calls: CallLog::open(scenario.ledger()).expect("the gateway's call log opens"),
-                hold: match hold {
-                    Some(Hold::Gateway(order)) => Some(order),
+                hold: match &hold {
+                    Some(Hold::Gateway(order)) => Some(order.clone()),
                     _ => None,
                 },
                 release: scenario.release(),
@@ -7287,6 +7287,12 @@ mod csv_register {
             .path(register_file(scenario))
             .build()
             .expect("the register is configured");
+        let hold_after_write = HoldAfterWrite {
+            hold: match hold {
+                Some(Hold::RegisterWrite(write)) => Some((write, scenario.release())),
+                _ => None,
+            },
+        };
         let journals = scenario.journals();
         FlowDefinition::materialize(move |_runtime_config| {
             Ok(flow! {
@@ -7298,7 +7304,7 @@ mod csv_register {
                     authorize_payment = effectful_transform!(
                         CustomerOrderPlaced -> { PaymentAuthorized, PaymentDeclined } => pay
                     );
-                    register = sink!(PaymentAuthorized => register_csv);
+                    register = sink!(PaymentAuthorized with hold_after_write => register_csv);
                 },
 
                 topology: {
@@ -7948,6 +7954,137 @@ mod csv_register {
             log_tail(&log)
         );
         assert!(!output.contains("contains only"), "{}", log_tail(&log));
+    }
+
+    async fn sigterm_after_held_payment(
+        scenario: &Scenario,
+        killed: &Path,
+        fix: bool,
+    ) -> (PathBuf, PathBuf, ExitStatus) {
+        let child = Child::spawn_with(
+            scenario,
+            [
+                rebuild(killed, &["register"]),
+                sink_group_config(scenario, 1),
+            ]
+            .concat(),
+            Some(Hold::RegisterWrite(1)),
+            fix,
+        );
+        let rebuilt = child.run().await;
+        until(&rebuilt, "held payment", |archive| {
+            archive.eof("authorize_payment") == Some(EofKind::Truncated)
+        })
+        .await;
+        child.signal(Signal::Term);
+        std::fs::write(scenario.release(), b"").unwrap();
+        let log = child.log.clone();
+        let status = child.exit().await;
+        (rebuilt, log, status)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rebuild_held_upstream_stop_fails() {
+        let scenario = fresh_payments("held_upstream_stop");
+        let killed = kill_held_payment(&scenario, 1, ORDERS[2]).await;
+        std::fs::remove_file(register_file(&scenario)).unwrap();
+        let (rebuilt, log, status) = sigterm_after_held_payment(&scenario, &killed, true).await;
+        assert!(!status.success(), "{}", log_tail(&log));
+        let archive = Archive::read(&rebuilt).await;
+        assert!(
+            archive.status().starts_with("failed"),
+            "{}",
+            archive.status()
+        );
+        let fatal = archive
+            .rows("register", RunJournalKind::Error)
+            .find_map(|row| match &row.payload {
+                ChainPayload::Execution(ExecutionPayload::StageFatalRecorded(fatal)) => {
+                    Some(fatal.reason)
+                }
+                _ => None,
+            });
+        assert_eq!(
+            fatal,
+            Some(obzenflow_core::event::StageFatalReason::UnusedEffectHistory),
+            "{}",
+            log_tail(&log)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rebuild_sigterm_after_hold_prints_reached() {
+        let scenario = fresh_payments("sigterm_after_hold");
+        let file = register_file(&scenario);
+        let killed = kill_held_payment(&scenario, 1, ORDERS[2]).await;
+        std::fs::remove_file(&file).unwrap();
+        let (rebuilt, log, status) = sigterm_after_held_payment(&scenario, &killed, false).await;
+        assert!(status.success(), "{}", log_tail(&log));
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            payment_rows(&ORDERS[..2])
+        );
+        let archive = Archive::read(&rebuilt).await;
+        assert_eq!(archive.status(), "cancelled (recording_ended)");
+        let output = read_log(&log);
+        assert!(
+            output.contains(&format!(
+                "durable_execution_contract_payment_register reached the last recorded outcome \
+                 of register (rebuild from {}).",
+                killed.display()
+            )),
+            "{output}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rebuild_sigterm_prints_stopped_footer() {
+        let scenario = fresh("rebuild_sigterm");
+        let file = register_file(&scenario);
+        let config = scenario.root.join("held-register.toml");
+        std::fs::write(
+            &config,
+            "[runtime.sink_batches.flow]\nsize = 1\nmax_wait_ms = 30000\n\n\
+             [runtime.backpressure.flow]\nmode = \"enforce\"\nwindow = 1\n\
+             stall_timeout_ms = 120000\n",
+        )
+        .unwrap();
+        let recorded = Child::spawn(&scenario, config_args(&config), None)
+            .completed()
+            .await;
+        std::fs::remove_file(&file).unwrap();
+        let child = Child::spawn(
+            &scenario,
+            [rebuild(&recorded, &["register"]), config_args(&config)].concat(),
+            Some(Hold::RegisterWrite(1)),
+        );
+        let rebuilt = child.run().await;
+        until(&rebuilt, "first rebuilt row", |archive| {
+            archive.eof("entries").is_none()
+                && std::fs::read_to_string(&file).unwrap_or_default() == rows(&ENTRIES[..1])
+        })
+        .await;
+        child.signal(Signal::Term);
+        std::fs::write(scenario.release(), b"").unwrap();
+        let log = child.log.clone();
+        assert!(child.exit().await.success(), "{}", log_tail(&log));
+        let archive = Archive::read(&rebuilt).await;
+        assert_eq!(archive.status(), "completed");
+        assert_eq!(archive.eof("entries"), Some(EofKind::Truncated));
+        assert!(appended(&archive) < ENTRIES.len());
+        let output = read_log(&log);
+        assert!(
+            output.contains(&format!(
+                "durable_execution_contract_csv_register stopped (rebuild from {}).",
+                recorded.display()
+            )),
+            "{output}"
+        );
+        assert!(output.contains("before it stopped."), "{output}");
+        assert!(
+            !output.contains("reached the last recorded outcome"),
+            "{output}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

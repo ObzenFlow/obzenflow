@@ -234,8 +234,8 @@ pub async fn blocked_registration_preserves_cancellation_and_cleanup(
         })
         .await
         .expect("both children must receive cancellation before registration settles");
-        assert_eq!(source_results.0.borrow().milestones, [false; 3]);
-        assert_eq!(sink_results.0.borrow().milestones, [false; 3]);
+        assert_eq!(source_results.0.borrow().milestones, [false; 5]);
+        assert_eq!(sink_results.0.borrow().milestones, [false; 5]);
         assert!(!task.is_finished());
 
         // Cleanup expiry must also execute while the accepted append is blocked.

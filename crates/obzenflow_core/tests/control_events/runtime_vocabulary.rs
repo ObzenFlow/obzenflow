@@ -37,7 +37,7 @@ fn stream_and_subscription_wire_names_match_the_contract() {
         json!({"upstream": stage, "reader": StageId::new(), "selection": {"selection": "all"}});
     for (payload, name) in [
         (
-            json!({"flow_control_type":"eof", "kind":"natural", "timestamp":1, "writer_seq_by_event_type_complete":false}),
+            json!({"flow_control_type":"eof", "kind":"natural", "cause":"input", "timestamp":1, "writer_seq_by_event_type_complete":false}),
             "runtime.stream.eof_declared",
         ),
         (

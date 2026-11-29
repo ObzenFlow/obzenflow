@@ -233,6 +233,11 @@ pub enum PipelineLifecycleEvent {
     ReconstructionCompleted {
         generation: u64,
     },
+    /// `SharesReached` records that each named sink of a rebuild reached the last
+    /// settled action of its share. The closing lines of the rebuild read it.
+    SharesReached {
+        stages: Vec<StageKey>,
+    },
     /// Runtime admitted this intent; publication may follow admission later.
     StopAdmitted {
         admission: PipelineStopAdmission,
@@ -284,6 +289,7 @@ impl PipelineLifecycleEvent {
             Self::ReadyForRun { .. } => supervisor::READY_FOR_RUN,
             Self::Running { .. } => supervisor::SOURCES_STARTED,
             Self::ReconstructionCompleted { .. } => supervisor::RECONSTRUCTION_COMPLETED,
+            Self::SharesReached { .. } => supervisor::SHARES_REACHED,
             Self::StopAdmitted { admission } => match admission {
                 PipelineStopAdmission::Graceful { .. } => supervisor::GRACEFUL_STOP_ACCEPTED,
                 PipelineStopAdmission::Cancel { .. } => supervisor::CANCEL_ACCEPTED,

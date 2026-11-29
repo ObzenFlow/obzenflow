@@ -1080,6 +1080,46 @@ async fn tally_untyped_upstream_returns_every_fact() {
     );
 }
 
+async fn alert_reach(run: &Run) -> rebuild::ShareReach {
+    read_rebuild_tally(run.dir.path(), &["unopened_alerts".to_string()], &|_| {
+        std::collections::HashMap::new()
+    })
+    .await
+    .unwrap()
+    .reach
+}
+
+#[tokio::test]
+async fn tally_without_shares_reached_returns_unreached() {
+    let mut run = Run::new();
+    with_alert_sink(&mut run);
+    case_facts(&run, 2, 0).await;
+    end_run(&run, false).await;
+    assert_eq!(alert_reach(&run).await, rebuild::ShareReach::Short);
+}
+
+#[tokio::test]
+async fn tally_shares_reached_returns_reached() {
+    use obzenflow_core::event::types::DurationMs;
+    let mut run = Run::new();
+    with_alert_sink(&mut run);
+    case_facts(&run, 2, 0).await;
+    run.system(
+        run.factory
+            .pipeline_shares_reached(vec![obzenflow_core::StageKey::from("unopened_alerts")]),
+    )
+    .await;
+    run.system(run.factory.pipeline_cancelled(
+        obzenflow_runtime::stages::common::stage_handle::STOP_REASON_USER_STOP.into(),
+        DurationMs(1),
+        None,
+        None,
+    ))
+    .await;
+    run.system(run.factory.pipeline_drained()).await;
+    assert_eq!(alert_reach(&run).await, rebuild::ShareReach::Reached);
+}
+
 #[tokio::test]
 async fn tally_error_journal_fact_returns_zero() {
     let mut run = Run::new();

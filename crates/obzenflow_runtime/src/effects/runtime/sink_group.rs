@@ -294,8 +294,8 @@ impl<C: SinkRole<In>, In: TypedPayload + Send + Sync + 'static> OpenSinkBatch fo
         if let Some(error) = history_error {
             return Err(error.into());
         }
-        if let Some(fatal) = core.authoring_halt_fatal() {
-            return Err(HandlerError::Fatal(fatal));
+        if let Some(error) = core.authoring_halt_error() {
+            return Err(error);
         }
         self.cores.push(core);
         self.results.push(result);
@@ -502,8 +502,8 @@ impl<C: SinkRole<In>, In: TypedPayload + Send + Sync + 'static> SinkGroup<C, In>
         drop(guards);
         let settled = stopped_at.map_or(cores.len(), |index| index + 1);
         for (core, result) in cores.iter_mut().zip(results.iter_mut()).take(settled) {
-            if let Some(fatal) = core.authoring_halt_fatal() {
-                *result = Err(HandlerError::Fatal(fatal));
+            if let Some(error) = core.authoring_halt_error() {
+                *result = Err(error);
                 continue;
             }
             core.settle_without_action().await?;

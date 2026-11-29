@@ -2,7 +2,9 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-use obzenflow_core::event::payloads::flow_control_payload::{EofKind, FlowControlPayload};
+use obzenflow_core::event::payloads::flow_control_payload::{
+    EofCause, EofKind, FlowControlPayload,
+};
 use obzenflow_core::event::{ChainEventFactory, ChainPayload, WriterId};
 use obzenflow_core::id::StageId;
 use serde_json::json;
@@ -94,9 +96,10 @@ fn test_flow_signal_payloads() {
 #[test]
 fn obsolete_eof_alias_and_missing_frontier_availability_are_rejected() {
     for payload in [
-        json!({"flow_control_type":"eof", "natural":false, "writer_seq_by_event_type_complete":false}),
-        json!({"flow_control_type":"eof", "kind":"natural"}),
-        json!({"flow_control_type":"eof", "kind":true, "writer_seq_by_event_type_complete":false}),
+        json!({"flow_control_type":"eof", "natural":false, "cause":"input", "writer_seq_by_event_type_complete":false}),
+        json!({"flow_control_type":"eof", "kind":"natural", "cause":"input"}),
+        json!({"flow_control_type":"eof", "kind":true, "cause":"input", "writer_seq_by_event_type_complete":false}),
+        json!({"flow_control_type":"eof", "kind":"natural", "writer_seq_by_event_type_complete":false}),
     ] {
         assert!(serde_json::from_value::<FlowControlPayload>(payload).is_err());
     }
@@ -107,18 +110,23 @@ fn truncated_eof_kind_round_trips_through_serde() {
     let payload: FlowControlPayload = serde_json::from_value(json!({
         "flow_control_type": "eof",
         "kind": "truncated",
+        "cause": "stop",
         "writer_seq_by_event_type_complete": false,
         "timestamp": 12345
     }))
     .expect("truncated EOF kind should deserialize");
 
     match &payload {
-        FlowControlPayload::Eof { kind, .. } => assert_eq!(*kind, EofKind::Truncated),
+        FlowControlPayload::Eof { kind, cause, .. } => {
+            assert_eq!(*kind, EofKind::Truncated);
+            assert_eq!(*cause, EofCause::Stop);
+        }
         _ => panic!("Expected EOF signal"),
     }
 
     let serialized = serde_json::to_value(payload).expect("EOF payload should serialize");
     assert_eq!(serialized["kind"], "truncated");
+    assert_eq!(serialized["cause"], "stop");
 }
 
 #[test]
@@ -239,6 +247,7 @@ fn test_direct_chain_event_construction() {
         WriterId::from(StageId::new()),
         FlowControlPayload::Eof {
             kind: EofKind::Natural,
+            cause: EofCause::Input,
             timestamp: 12345,
             writer_id: Some(WriterId::from(StageId::new())),
             writer_seq: None,

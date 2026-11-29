@@ -117,6 +117,7 @@ pub mod supervisor {
         READY_FOR_RUN => "ready_for_run",
         SOURCES_STARTED => "sources_started",
         RECONSTRUCTION_COMPLETED => "reconstruction_completed",
+        SHARES_REACHED => "shares_reached",
         DRAIN_STARTED => "drain_started",
         DRAIN_COMPLETED => "drain_completed",
         ALL_STAGES_COMPLETED => "all_stages_completed",

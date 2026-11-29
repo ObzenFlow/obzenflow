@@ -215,7 +215,7 @@ pub(in crate::pipeline) fn test_context(
         source_supervisors: HashMap::new(),
         completed_stages: HashSet::new(),
         reconstruction: None,
-        recording_end: None,
+        shares: None,
         outstanding_milestones: HashSet::new(),
         outstanding_children: HashSet::new(),
         cleanup_deadline: None,
@@ -236,7 +236,7 @@ pub(in crate::pipeline) fn test_context(
 
 #[derive(Clone, Default)]
 pub(in crate::pipeline) struct StageResults {
-    pub milestones: [bool; 3],
+    pub milestones: [bool; 5],
     pub failure: Option<crate::stages::common::stage_handle::StageFailure>,
     pub exit: Option<crate::stages::common::stage_lifecycle::LifecycleExit>,
 }
@@ -631,7 +631,7 @@ pub(in crate::pipeline) fn make_context(
         source_supervisors: HashMap::new(),
         completed_stages: HashSet::new(),
         reconstruction: None,
-        recording_end: None,
+        shares: None,
         outstanding_milestones: HashSet::new(),
         outstanding_children: HashSet::new(),
         cleanup_deadline: None,

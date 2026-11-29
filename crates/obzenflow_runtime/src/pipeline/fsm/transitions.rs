@@ -85,6 +85,56 @@ pub(super) fn stages_crossed<'a>(state: &'a S, _: &'a E, ctx: &'a mut C) -> Deci
     decided(change(state.clone(), actions))
 }
 
+fn shares_progress(state: &S, ctx: &mut C) -> Vec<A> {
+    if !matches!(state, S::Running | S::Draining) {
+        return Vec::new();
+    }
+    let Some(shares) = ctx.shares.as_mut() else {
+        return Vec::new();
+    };
+    let reached = shares.reach();
+    let ends_run = shares.ends_run();
+    let mut actions = Vec::new();
+    if let Some(stages) = reached {
+        actions.push(publish(
+            factory(ctx).pipeline_shares_reached(stages),
+            PublicationStep::Evidence,
+        ));
+    }
+    if ends_run {
+        actions.push(A::Host(H::Emit(E::RecordingEnded)));
+    }
+    actions
+}
+
+pub(super) fn child_held<'a>(state: &'a S, event: &'a E, ctx: &'a mut C) -> Decision<'a> {
+    Box::pin(async move {
+        let E::ChildHeld(ack) = event else {
+            return Err(invalid_input(state, event));
+        };
+        observe(ctx, ack.stage_id, &ack.snapshot)?;
+        if let Some(shares) = ctx.shares.as_mut() {
+            shares.hold(ack.stage_id);
+        }
+        let actions = shares_progress(state, ctx);
+        Ok(change(state.clone(), actions))
+    })
+}
+
+pub(super) fn child_share_ended<'a>(state: &'a S, event: &'a E, ctx: &'a mut C) -> Decision<'a> {
+    Box::pin(async move {
+        let E::ChildShareEnded(ack) = event else {
+            return Err(invalid_input(state, event));
+        };
+        observe(ctx, ack.stage_id, &ack.snapshot)?;
+        if let Some(shares) = ctx.shares.as_mut() {
+            shares.end_share(ack.stage_id);
+        }
+        let actions = shares_progress(state, ctx);
+        Ok(change(state.clone(), actions))
+    })
+}
+
 fn observe(ctx: &mut C, stage: StageId, snapshot: &StageSnapshot) -> Result<(), FsmError> {
     publication::incorporate(&snapshot.causal_context)
         .map_err(|error| FsmError::HandlerError(error.to_string()))?;
@@ -116,6 +166,8 @@ pub(super) fn unhandled<'a>(
             | E::TerminalPublished
             | E::StagesCrossed
             | E::RecordingEnded
+            | E::ChildHeld(_)
+            | E::ChildShareEnded(_)
             | E::MetricsExited(_) => Ok(()),
             _ => Err(invalid_input(state, event)),
         }
@@ -195,7 +247,8 @@ pub(super) fn sources_started<'a>(state: &'a S, event: &'a E, ctx: &'a mut C) ->
 }
 pub(super) fn running_published<'a>(_: &'a S, _: &'a E, ctx: &'a mut C) -> Decision<'a> {
     // Sources may have crossed before the run was published as running.
-    let actions = reconstruction_progress(&S::Running, ctx);
+    let mut actions = reconstruction_progress(&S::Running, ctx);
+    actions.extend(shares_progress(&S::Running, ctx));
     decided(change(S::Running, actions))
 }
 pub(super) fn sources_completed<'a>(state: &'a S, event: &'a E, ctx: &'a mut C) -> Decision<'a> {

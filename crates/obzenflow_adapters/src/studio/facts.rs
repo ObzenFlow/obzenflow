@@ -171,9 +171,10 @@ fn system_frame(envelope: &SystemJournalRecord) -> Option<SseFrame> {
         },
         // Lineage evidence, not a flow state: `obzenflow-ui` reads an unknown
         // flow lifecycle type as `Unknown`.
-        SystemPayload::PipelineLifecycle(PipelineLifecycleEvent::ReconstructionCompleted {
-            ..
-        }) => return None,
+        SystemPayload::PipelineLifecycle(
+            PipelineLifecycleEvent::ReconstructionCompleted { .. }
+            | PipelineLifecycleEvent::SharesReached { .. },
+        ) => return None,
         SystemPayload::PipelineLifecycle(event) => StudioMessage::FlowLifecycle { event, at },
         SystemPayload::MetricsCoordination(MetricsCoordinationEvent::Exported { watermark }) => {
             StudioMessage::MetricsWatermark {

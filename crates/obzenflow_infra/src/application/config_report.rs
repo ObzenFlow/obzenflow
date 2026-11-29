@@ -227,7 +227,12 @@ pub(super) fn rebuild_stop_lines(
             tally
                 .sinks
                 .iter()
-                .map(|sink| super::presentation::made_calls_line(sink, false))
+                .map(|sink| {
+                    super::presentation::made_calls_line(
+                        sink,
+                        crate::journal::read::ShareReach::Short,
+                    )
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -581,7 +586,7 @@ mod tests {
 
     fn tally(sinks: &[(&str, u64)]) -> crate::journal::read::RebuildTally {
         crate::journal::read::RebuildTally {
-            reached_last_settled_action: false,
+            reach: crate::journal::read::ShareReach::Short,
             sinks: sinks
                 .iter()
                 .map(|(stage, made)| crate::journal::read::SinkTally {

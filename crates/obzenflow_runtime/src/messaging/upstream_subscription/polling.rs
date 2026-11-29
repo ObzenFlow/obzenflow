@@ -10,7 +10,9 @@ use super::{
 use crate::messaging::{record_descriptor, DeliveredRecord};
 use obzenflow_core::event::payloads::chain_payload::EventKind;
 use obzenflow_core::event::payloads::execution_payload::ExecutionPayload;
-use obzenflow_core::event::payloads::flow_control_payload::{EofKind, FlowControlPayload};
+use obzenflow_core::event::payloads::flow_control_payload::{
+    EofCause, EofKind, FlowControlPayload,
+};
 use obzenflow_core::event::provenance::{ChainEventProvenance, CompositeActivationContext};
 use obzenflow_core::event::status::processing_status::ProcessingStatus;
 use obzenflow_core::event::types::SeqNo;
@@ -513,11 +515,11 @@ where
 
         if is_eof {
             // FLOWIP-095k: the authored EOF's kind feeds the worst-wins fold.
-            let eof_kind = original_chain_event.and_then(|event| match &event.payload {
-                ChainPayload::FlowControl(fc) => fc.eof_kind(),
+            let end = original_chain_event.and_then(|event| match &event.payload {
+                ChainPayload::FlowControl(fc) => fc.eof_kind().zip(fc.eof_cause()),
                 _ => None,
             });
-            self.record_eof_exhaustion(reader_index, stage_id, &stage_key, eof_kind);
+            self.record_eof_exhaustion(reader_index, stage_id, &stage_key, end);
         } else if is_drain {
             tracing::debug!(
                 owner = %self.owner_label,
@@ -810,11 +812,12 @@ where
         reader_index: usize,
         stage_id: StageId,
         stage_key: &StageKey,
-        eof_kind: Option<EofKind>,
+        end: Option<(EofKind, EofCause)>,
     ) {
         self.state.mark_reader_eof(reader_index);
-        if let Some(kind) = eof_kind {
+        if let Some((kind, cause)) = end {
             self.state.mark_reader_eof_kind(reader_index, kind);
+            self.state.mark_reader_eof_cause(reader_index, cause);
         }
         let total_readers = self.readers.len();
         let eof_count = self.state.eof_count();
@@ -827,6 +830,7 @@ where
             total_readers,
             is_final,
             worst_kind: self.state.worst_eof_kind(),
+            worst_cause: self.state.worst_eof_cause(),
         });
         tracing::debug!(
             owner = %self.owner_label,

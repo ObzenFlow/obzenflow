@@ -129,6 +129,13 @@ impl SystemEventFactory {
         )
     }
 
+    pub fn pipeline_shares_reached(&self, stages: Vec<crate::id::StageKey>) -> SystemEvent {
+        SystemEvent::new(
+            self.writer_id,
+            SystemPayload::PipelineLifecycle(PipelineLifecycleEvent::SharesReached { stages }),
+        )
+    }
+
     pub fn pipeline_ready_for_run(&self, stage_count: Option<usize>) -> SystemEvent {
         SystemEvent::new(
             self.writer_id,

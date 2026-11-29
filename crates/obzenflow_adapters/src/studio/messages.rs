@@ -23,7 +23,7 @@ use obzenflow_core::event::{
 };
 use obzenflow_core::journal::{ArchiveStatus, StatusDerivation};
 use obzenflow_core::metrics::FlowLifecycleMetricsSnapshot;
-use obzenflow_core::{web::SseFrame, EventId, StageId};
+use obzenflow_core::{web::SseFrame, EventId, StageId, StageKey};
 use serde::{Serialize, Serializer};
 use std::path::PathBuf;
 
@@ -321,6 +321,8 @@ enum FlowUpdate {
     },
     #[serde(rename = "flow_reconstruction_completed")]
     ReconstructionCompleted { generation: u64 },
+    #[serde(rename = "flow_shares_reached")]
+    SharesReached { stages: Vec<StageKey> },
     #[serde(rename = "flow_stop_admitted")]
     StopAdmitted { admission: PipelineStopAdmission },
     #[serde(rename = "flow_not_started")]

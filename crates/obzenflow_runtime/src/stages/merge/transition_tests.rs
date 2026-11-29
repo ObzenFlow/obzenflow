@@ -6,7 +6,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use obzenflow_core::event::context::StageType;
-use obzenflow_core::event::payloads::flow_control_payload::{EofKind, FlowControlPayload};
+use obzenflow_core::event::payloads::flow_control_payload::{
+    EofCause, EofKind, FlowControlPayload,
+};
 use obzenflow_core::event::vector_clock::VectorClock;
 use obzenflow_core::event::{ChainEventFactory, ChainPayload};
 use obzenflow_core::journal::Journal;
@@ -111,7 +113,19 @@ impl Merge {
             .await
             .expect("the merge drains");
         match actions.into_iter().next() {
-            Some(MergeAction::AuthorEof { kind, clock }) => (kind, clock),
+            Some(MergeAction::AuthorEof { kind, clock, .. }) => (kind, clock),
+            other => panic!("the merge authors its EOF first, found {other:?}"),
+        }
+    }
+
+    async fn authored_cause(&mut self) -> EofCause {
+        let actions = self
+            .machine
+            .handle(MergeEvent::DrainComplete, &mut self.ctx)
+            .await
+            .expect("the merge drains");
+        match actions.into_iter().next() {
+            Some(MergeAction::AuthorEof { cause, .. }) => cause,
             other => panic!("the merge authors its EOF first, found {other:?}"),
         }
     }
@@ -167,8 +181,17 @@ fn eof(author: StageId, kind: EofKind, ends_reads: bool, frontier: ReaderFrontie
         envelope: Arc::new(DeliveredRecord::from(record)),
         ends_reads,
         side_worst: Some(kind),
+        side_cause: Some(EofCause::Input),
         frontier,
     })
+}
+
+fn with_cause(event: MergeEvent, cause: EofCause) -> MergeEvent {
+    let MergeEvent::EofRead(mut eof) = event else {
+        unreachable!("the helper takes an EOF read")
+    };
+    eof.side_cause = Some(cause);
+    MergeEvent::EofRead(eof)
 }
 
 fn not_crossing() -> ReaderFrontier {
@@ -283,6 +306,21 @@ async fn a_merge_drains_with_the_clock_of_the_eof_that_ended_its_reading() {
         (EofKind::Natural, Some(clock_of(live)))
     );
     assert_eq!(ended.state().variant_name(), "Finalizing");
+}
+
+#[tokio::test]
+async fn merge_released_input_stop_omitted() {
+    for cause in [EofCause::Input, EofCause::Stop] {
+        let mut left_open = Merge::resumed(first_phase());
+        left_open
+            .send(with_cause(
+                eof(StageId::new(), EofKind::Poison, true, not_crossing()),
+                cause,
+            ))
+            .await;
+        assert_eq!(left_open.state().variant_name(), "Draining");
+        assert_eq!(left_open.authored_cause().await, cause);
+    }
 }
 
 #[tokio::test]

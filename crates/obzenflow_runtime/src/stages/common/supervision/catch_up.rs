@@ -3,11 +3,12 @@
 // https://obzenflow.dev
 
 use crate::effects::{ActionDeparture, EffectHistory};
-use crate::execution::RuntimeExecution;
+use crate::execution::{InputEndCheck, RuntimeExecution};
 use crate::messaging::upstream_subscription::ReaderFrontier;
 use crate::messaging::UpstreamSubscription;
 use crate::metrics::instrumentation::StageInstrumentation;
 use crate::stages::common::handler_error::StageFatal;
+use obzenflow_core::event::payloads::flow_control_payload::{EofCause, EofKind};
 use obzenflow_core::event::provenance::FlowContext;
 use obzenflow_core::event::{ChainEventFactory, StageFatalCode, StageFatalReason};
 use obzenflow_core::journal::Journal;
@@ -27,15 +28,16 @@ pub(crate) enum CatchUpDisposition {
 
 #[derive(Clone, Debug, PartialEq, StateVariant)]
 pub(crate) enum CatchUpState {
-    Rebuilding { crossed: ReaderGeneration },
+    Reconstructing { crossed: ReaderGeneration },
     Live { crossed: ReaderGeneration },
+    ShareEnded { crossed: ReaderGeneration },
     Refused { fatal: StageFatal },
     Failed { fatal: StageFatal },
 }
 
 impl Default for CatchUpState {
     fn default() -> Self {
-        Self::Rebuilding {
+        Self::Reconstructing {
             crossed: ReaderGeneration(0),
         }
     }
@@ -44,7 +46,9 @@ impl Default for CatchUpState {
 impl CatchUpState {
     fn crossed(&self) -> Option<ReaderGeneration> {
         match self {
-            Self::Rebuilding { crossed } | Self::Live { crossed } => Some(*crossed),
+            Self::Reconstructing { crossed }
+            | Self::Live { crossed }
+            | Self::ShareEnded { crossed } => Some(*crossed),
             Self::Refused { .. } | Self::Failed { .. } => None,
         }
     }
@@ -56,7 +60,10 @@ pub(crate) enum CatchUpEvent {
         generation: ReaderGeneration,
         frontier: ReaderFrontier,
     },
-    InputsEnded,
+    InputsEnded {
+        kind: EofKind,
+        cause: EofCause,
+    },
     RecordedCrossingReached {
         generation: ReaderGeneration,
     },
@@ -72,7 +79,7 @@ pub(crate) enum CatchUpAction {
     RecordBoundary {
         generation: ReaderGeneration,
     },
-    RecordShareEnd,
+    RetainShareEnd,
 }
 
 pub(crate) struct MarkerWriter {
@@ -110,7 +117,7 @@ pub(crate) fn frontier_step(
     ctx: &CatchUpContext,
 ) -> FrontierStep {
     match state {
-        CatchUpState::Rebuilding { crossed }
+        CatchUpState::Reconstructing { crossed }
             if generation > *crossed && frontier.caught_up(generation) =>
         {
             let Transition {
@@ -195,10 +202,8 @@ impl CatchUpContext {
         Some(ActionDeparture::skipped(self.stage_key.clone(), None, expected).stage_fatal())
     }
 
-    fn rebuilds(&self) -> bool {
-        self.execution
-            .rebuild_control()
-            .is_some_and(|control| control.is_named(self.stage_id))
+    fn checks_share(&self) -> bool {
+        self.execution.input_end_check(self.stage_id) == InputEndCheck::Settled
     }
 
     fn unreproduced_settled(&self) -> Option<StageFatal> {
@@ -253,7 +258,7 @@ impl CatchUpContext {
                 crossed: generation,
             }
         } else {
-            CatchUpState::Rebuilding {
+            CatchUpState::Reconstructing {
                 crossed: generation,
             }
         };
@@ -309,20 +314,8 @@ impl CatchUpContext {
                 ),
             }),
             _ if generation > crossed => self.crossing(crossed, generation, false),
-            _ => to(CatchUpState::Rebuilding { crossed }),
+            _ => to(CatchUpState::Reconstructing { crossed }),
         }
-    }
-}
-
-pub(crate) fn checks_input_end(
-    execution: &RuntimeExecution,
-    stage_id: StageId,
-    kind: obzenflow_core::event::payloads::flow_control_payload::EofKind,
-) -> bool {
-    let natural = kind == obzenflow_core::event::payloads::flow_control_payload::EofKind::Natural;
-    match execution.rebuild_control() {
-        Some(control) if control.is_named(stage_id) => natural || !control.source_stopped(),
-        _ => natural,
     }
 }
 
@@ -355,28 +348,33 @@ fn step(
             }
         }
         (
-            CatchUpState::Rebuilding { crossed },
+            CatchUpState::Reconstructing { crossed },
             CatchUpEvent::RecordedCrossingReached { generation },
         ) => ctx.recorded_crossing(*crossed, *generation),
-        (CatchUpState::Rebuilding { crossed }, CatchUpEvent::RecordedActionsExhausted) => {
+        (CatchUpState::Reconstructing { crossed }, CatchUpEvent::RecordedActionsExhausted) => {
             match resume {
                 Some(generation) if generation > *crossed => ctx.going_live(*crossed, generation),
                 _ => to(state.clone()),
             }
         }
-        (CatchUpState::Rebuilding { .. }, CatchUpEvent::InputsEnded) if resume.is_some() => {
+        (CatchUpState::Reconstructing { .. }, CatchUpEvent::InputsEnded { kind, .. })
+            if resume.is_some() && kind.is_natural() =>
+        {
             match ctx.unreproduced() {
                 Some(fatal) => to(CatchUpState::Refused { fatal }),
                 None => to(state.clone()),
             }
         }
-        (CatchUpState::Rebuilding { .. }, CatchUpEvent::InputsEnded) if ctx.rebuilds() => {
+        (CatchUpState::Reconstructing { crossed }, CatchUpEvent::InputsEnded { cause, .. })
+            if ctx.checks_share() =>
+        {
             match ctx.unreproduced_settled() {
-                Some(fatal) => to(CatchUpState::Refused { fatal }),
                 None => Transition {
-                    next_state: state.clone(),
-                    actions: vec![CatchUpAction::RecordShareEnd],
+                    next_state: CatchUpState::ShareEnded { crossed: *crossed },
+                    actions: vec![CatchUpAction::RetainShareEnd],
                 },
+                Some(fatal) if *cause == EofCause::Input => to(CatchUpState::Refused { fatal }),
+                Some(_) => to(state.clone()),
             }
         }
         _ => to(state.clone()),
@@ -454,10 +452,8 @@ impl FsmAction for CatchUpAction {
                 }
                 Ok(())
             }
-            Self::RecordShareEnd => {
-                if let Some(control) = ctx.execution.rebuild_control() {
-                    control.record_share_end(ctx.stage_id);
-                }
+            Self::RetainShareEnd => {
+                crate::stages::common::stage_lifecycle::LifecycleResults::retain_share_end();
                 Ok(())
             }
         }
@@ -474,7 +470,7 @@ fn machine(initial: CatchUpState) -> CatchUpMachine {
         action: CatchUpAction;
         initial: initial;
         unhandled => refuse_unhandled;
-        state CatchUpState::Rebuilding {
+        state CatchUpState::Reconstructing {
             on CatchUpEvent::FrontierReached => transition;
             on CatchUpEvent::InputsEnded => transition;
             on CatchUpEvent::RecordedCrossingReached => transition;
@@ -483,6 +479,12 @@ fn machine(initial: CatchUpState) -> CatchUpMachine {
         state CatchUpState::Live {
             on CatchUpEvent::FrontierReached => transition;
             on CatchUpEvent::InputsEnded => transition;
+            on CatchUpEvent::RecordedActionsExhausted => transition;
+        }
+        state CatchUpState::ShareEnded {
+            on CatchUpEvent::FrontierReached => transition;
+            on CatchUpEvent::InputsEnded => transition;
+            on CatchUpEvent::RecordedCrossingReached => transition;
             on CatchUpEvent::RecordedActionsExhausted => transition;
         }
     }
@@ -544,6 +546,11 @@ impl CatchUpHandle {
     #[cfg(test)]
     pub(crate) async fn crossed(&self) -> Option<ReaderGeneration> {
         self.0.lock().await.machine.state().crossed()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn state(&self) -> CatchUpState {
+        self.0.lock().await.machine.state().clone()
     }
 
     pub(crate) async fn watermark_delivered(
@@ -926,9 +933,17 @@ mod tests {
         let ended = self::stage(resumed(1), true);
         with_actions(&ended, vec![effect(4)]).await;
         assert!(matches!(
-            ended.catch_up.send(CatchUpEvent::InputsEnded).await,
+            ended.catch_up.send(input_end(EofKind::Natural)).await,
             CatchUpDisposition::Refused(_)
         ));
+    }
+
+    fn ends(kind: EofKind, cause: EofCause) -> CatchUpEvent {
+        CatchUpEvent::InputsEnded { kind, cause }
+    }
+
+    fn input_end(kind: EofKind) -> CatchUpEvent {
+        ends(kind, EofCause::Input)
     }
 
     #[tokio::test]
@@ -957,7 +972,7 @@ mod tests {
         for repeat in [
             reached(2, caught_up_through(2)),
             CatchUpEvent::RecordedActionsExhausted,
-            CatchUpEvent::InputsEnded,
+            input_end(EofKind::Natural),
         ] {
             assert!(matches!(
                 stage.catch_up.send(repeat).await,
@@ -1023,7 +1038,7 @@ mod tests {
         let stage = stage(resumed(1), true);
         with_actions(&stage, vec![effect(4)]).await;
         assert!(matches!(
-            stage.catch_up.send(CatchUpEvent::InputsEnded).await,
+            stage.catch_up.send(input_end(EofKind::Natural)).await,
             CatchUpDisposition::Refused(_)
         ));
         assert!(matches!(
@@ -1083,14 +1098,14 @@ mod tests {
         }
     }
 
+    const KINDS: [EofKind; 3] = [EofKind::Natural, EofKind::Truncated, EofKind::Poison];
+
     #[tokio::test]
     async fn rebuild_sink_short_input_refused() {
-        use obzenflow_core::event::payloads::flow_control_payload::EofKind;
-        for kind in [EofKind::Natural, EofKind::Truncated, EofKind::Poison] {
+        for kind in KINDS {
             let stage = rebuild(true);
             with_actions(&stage, vec![effect(4)]).await;
-            assert!(checks_input_end(&stage.execution, stage.id, kind));
-            match stage.catch_up.send(CatchUpEvent::InputsEnded).await {
+            match stage.catch_up.send(input_end(kind)).await {
                 CatchUpDisposition::Refused(fatal) => {
                     assert_eq!(fatal.reason, StageFatalReason::UnusedEffectHistory);
                     assert!(fatal
@@ -1106,82 +1121,78 @@ mod tests {
 
     #[tokio::test]
     async fn rebuild_sink_stopped_end_consumed() {
-        use obzenflow_core::event::payloads::flow_control_payload::EofKind;
-        let stage = rebuild(true);
-        stage
-            .execution
-            .rebuild_control()
-            .unwrap()
-            .record_source_stop();
-        assert!(!checks_input_end(
-            &stage.execution,
-            stage.id,
-            EofKind::Truncated
-        ));
-        assert!(!checks_input_end(
-            &stage.execution,
-            stage.id,
-            EofKind::Poison
-        ));
-        assert!(checks_input_end(
-            &stage.execution,
-            stage.id,
-            EofKind::Natural
-        ));
+        for kind in KINDS {
+            let stage = rebuild(true);
+            with_actions(&stage, vec![effect(4)]).await;
+            assert!(
+                matches!(
+                    stage.catch_up.send(ends(kind, EofCause::Stop)).await,
+                    CatchUpDisposition::Consumed
+                ),
+                "{kind:?}"
+            );
+            assert_eq!(stage.catch_up.state().await, CatchUpState::default());
+        }
+    }
+
+    #[tokio::test]
+    async fn rebuild_sink_stopped_full_share_ends() {
+        for kind in KINDS {
+            let stage = rebuild(true);
+            with_actions(&stage, Vec::new()).await;
+            assert!(matches!(
+                stage.catch_up.send(ends(kind, EofCause::Stop)).await,
+                CatchUpDisposition::Consumed
+            ));
+            assert_eq!(
+                stage.catch_up.state().await,
+                CatchUpState::ShareEnded {
+                    crossed: ReaderGeneration(0)
+                },
+                "{kind:?}"
+            );
+        }
     }
 
     #[tokio::test]
     async fn rebuild_sink_in_doubt_tail_consumed() {
         let stage = rebuild(true);
         with_actions(&stage, vec![in_doubt(4)]).await;
-        let (observer, mut ended) = tokio::sync::mpsc::unbounded_channel();
-        let control = stage.execution.rebuild_control().unwrap().clone();
-        control.observe_recording_end(observer);
-        control.record_hold();
         assert!(matches!(
-            stage.catch_up.send(CatchUpEvent::InputsEnded).await,
+            stage.catch_up.send(input_end(EofKind::Truncated)).await,
             CatchUpDisposition::Consumed
         ));
-        assert!(
-            ended.try_recv().is_ok(),
-            "the selected sink stage reached its share end"
+        assert_eq!(
+            stage.catch_up.state().await,
+            CatchUpState::ShareEnded {
+                crossed: ReaderGeneration(0)
+            }
         );
     }
 
     #[tokio::test]
     async fn rebuild_unnamed_stage_short_input_consumed() {
-        use obzenflow_core::event::payloads::flow_control_payload::EofKind;
         let stage = rebuild(false);
         with_actions(&stage, vec![effect(4)]).await;
-        assert!(!checks_input_end(
-            &stage.execution,
-            stage.id,
-            EofKind::Truncated
-        ));
         assert!(matches!(
-            stage.catch_up.send(CatchUpEvent::InputsEnded).await,
+            stage.catch_up.send(input_end(EofKind::Truncated)).await,
             CatchUpDisposition::Consumed
         ));
+        assert_eq!(stage.catch_up.state().await, CatchUpState::default());
     }
 
     #[tokio::test]
     async fn resume_truncated_input_end_consumed() {
-        use obzenflow_core::event::payloads::flow_control_payload::EofKind;
-        let stage = stage(resumed(1), true);
-        assert!(!checks_input_end(
-            &stage.execution,
-            stage.id,
-            EofKind::Truncated
-        ));
-        assert!(!checks_input_end(
-            &stage.execution,
-            stage.id,
-            EofKind::Poison
-        ));
-        assert!(checks_input_end(
-            &stage.execution,
-            stage.id,
-            EofKind::Natural
-        ));
+        for kind in [EofKind::Truncated, EofKind::Poison] {
+            let stage = stage(resumed(1), true);
+            with_actions(&stage, vec![effect(4)]).await;
+            assert!(
+                matches!(
+                    stage.catch_up.send(input_end(kind)).await,
+                    CatchUpDisposition::Consumed
+                ),
+                "{kind:?}"
+            );
+        }
     }
 }

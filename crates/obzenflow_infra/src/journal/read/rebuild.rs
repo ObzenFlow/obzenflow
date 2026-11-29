@@ -6,19 +6,40 @@ use super::{open_disk_run, JournalReadError};
 use obzenflow_core::event::payloads::chain_payload::EventKind;
 use obzenflow_core::event::payloads::effect_payload::EffectOutcomePayload;
 use obzenflow_core::event::payloads::execution_payload::ExecutionPayload;
+use obzenflow_core::event::payloads::system_payload::{PipelineLifecycleEvent, SystemPayload};
 use obzenflow_core::event::provenance::ChainEventProvenance;
 use obzenflow_core::event::ChainPayload;
-use obzenflow_core::journal::read::{RunJournalKind, RunOutcome, RunRecordData};
-use obzenflow_core::{EventDescriptor, EventId, StageId};
+use obzenflow_core::journal::read::{RunJournalKind, RunRecordData};
+use obzenflow_core::{EventDescriptor, EventId, StageId, StageKey};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::str::FromStr;
 
 pub(crate) type SelectedEventTypes = HashMap<StageId, HashSet<EventDescriptor>>;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum ShareReach {
+    Reached,
+    #[default]
+    Short,
+}
+
+impl ShareReach {
+    fn of(named: &[String], reached: &[StageKey]) -> Self {
+        if named
+            .iter()
+            .all(|stage| reached.iter().any(|key| key.as_str() == stage))
+        {
+            Self::Reached
+        } else {
+            Self::Short
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct RebuildTally {
-    pub(crate) reached_last_settled_action: bool,
+    pub(crate) reach: ShareReach,
     pub(crate) sinks: Vec<SinkTally>,
 }
 
@@ -83,9 +104,19 @@ pub(crate) async fn read_rebuild_tally(
         .iter()
         .map(|stage| (stage.clone(), Observed::default()))
         .collect();
+    let mut reach = ShareReach::Short;
     while let Some(record) = snapshot.next().await? {
-        let RunRecordData::Chain(row) = &record.record else {
-            continue;
+        let row = match &record.record {
+            RunRecordData::Chain(row) => row,
+            RunRecordData::System(row) => {
+                if let SystemPayload::PipelineLifecycle(PipelineLifecycleEvent::SharesReached {
+                    stages: reached,
+                }) = &row.payload
+                {
+                    reach = ShareReach::of(stages, reached);
+                }
+                continue;
+            }
         };
         let Some((stage, stage_id)) = record
             .journal
@@ -126,16 +157,6 @@ pub(crate) async fn read_rebuild_tally(
             }
         }
     }
-    let reached_last_settled_action =
-        match &snapshot.into_tail().progress().outcome {
-            Some(recorded) => match &recorded.outcome {
-                RunOutcome::Completed => true,
-                RunOutcome::Cancelled { reason } => reason
-                    == obzenflow_runtime::stages::common::stage_handle::STOP_REASON_RECORDING_ENDED,
-                RunOutcome::Failed { .. } | RunOutcome::NotStarted => false,
-            },
-            None => false,
-        };
     let sinks = stages
         .iter()
         .map(|stage| {
@@ -152,8 +173,5 @@ pub(crate) async fn read_rebuild_tally(
             }
         })
         .collect();
-    Ok(RebuildTally {
-        reached_last_settled_action,
-        sinks,
-    })
+    Ok(RebuildTally { reach, sinks })
 }

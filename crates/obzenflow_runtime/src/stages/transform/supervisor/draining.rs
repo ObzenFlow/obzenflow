@@ -201,7 +201,7 @@ async fn dispatch_draining_inner<
                 ctx.runtime_execution
                     .dispatch_scope(ctx.stage_id, stage_input_position, None);
             if ctx.sink_batch.is_some() {
-                if super::sink_batch::enqueue(
+                if let Some(event) = super::sink_batch::enqueue(
                     ctx,
                     flow_context,
                     envelope,
@@ -211,9 +211,7 @@ async fn dispatch_draining_inner<
                 )
                 .await?
                 {
-                    return Ok(EventLoopDirective::Transition(
-                        TransformEvent::RecordingEnded,
-                    ));
+                    return Ok(EventLoopDirective::Transition(event));
                 }
                 return Ok(EventLoopDirective::Continue);
             }
@@ -307,12 +305,12 @@ async fn dispatch_draining_inner<
                     if let Some(handler_error) =
                         error.downcast_ref::<crate::stages::common::handler_error::HandlerError>()
                     {
+                        if handler_error.is_held() {
+                            return Ok(EventLoopDirective::Transition(
+                                TransformEvent::RecordingEnded,
+                            ));
+                        }
                         if let Some(fatal) = handler_error.as_fatal() {
-                            if super::sink_batch::rebuild_holds(ctx, fatal) {
-                                return Ok(EventLoopDirective::Transition(
-                                    TransformEvent::RecordingEnded,
-                                ));
-                            }
                             let writer_id = ctx.writer_id.ok_or_else(|| {
                                 "fatal transform drain input has no stage writer id".to_string()
                             })?;

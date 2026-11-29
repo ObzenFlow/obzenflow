@@ -8,7 +8,9 @@ use std::sync::Arc;
 
 use obzenflow_core::event::context::StageType;
 use obzenflow_core::event::payloads::execution_payload::JoinPhaseFact;
-use obzenflow_core::event::payloads::flow_control_payload::{EofKind, FlowControlPayload};
+use obzenflow_core::event::payloads::flow_control_payload::{
+    EofCause, EofKind, FlowControlPayload,
+};
 use obzenflow_core::event::vector_clock::VectorClock;
 use obzenflow_core::event::{ChainEventFactory, ChainPayload};
 use obzenflow_core::journal::Journal;
@@ -306,6 +308,7 @@ fn eof(author: StageId, kind: EofKind, ends_reads: bool, frontier: ReaderFrontie
         envelope: Arc::new(DeliveredRecord::from(record)),
         ends_reads,
         side_worst: Some(kind),
+        side_cause: Some(EofCause::Input),
         frontier,
         generation: frontier.highest(),
         ended_by: Some(StageKey::from("upstream")),
@@ -468,6 +471,24 @@ async fn a_hydration_left_open_drains_at_flush_with_no_clock() {
 }
 
 #[tokio::test]
+async fn join_left_open_stream_stop_omitted() {
+    for cause in [EofCause::Input, EofCause::Stop] {
+        let prices = witness("prices");
+        let witnesses = then_live(
+            vec![prices.clone()],
+            vec![witness("orders")],
+            LiveStream::Present,
+        );
+        let plan = plan(JoinReferenceMode::FiniteThenLive, Some(&witnesses));
+        let mut join = Join::new(hydrating(plan), Some(witnesses), Vec::new());
+        let mut end = eof(prices.stage_id, EofKind::Poison, true, not_crossing());
+        end.side_cause = Some(cause);
+        join.send(JoinEvent::ReferenceEofRead(end)).await;
+        assert_eq!(draining(join.state()).worst_cause, Some(cause));
+    }
+}
+
+#[tokio::test]
 async fn a_holding_batch_goes_live_on_its_witnesses_and_drains_when_left_open() {
     let orders = witness("orders");
     let witnesses = then_live(
@@ -610,6 +631,7 @@ async fn the_drain_runs_its_steps_in_order() {
             final_eof: final_eof.clone(),
         },
         worst_eof: Some(EofKind::Poison),
+        worst_cause: None,
         clock: Some(clock_of(orders)),
     };
     let mut join = Join::new(JoinState::Draining(drain), None, Vec::new());
@@ -634,6 +656,7 @@ async fn the_drain_runs_its_steps_in_order() {
     let early = JoinDrain {
         step: DrainStep::Finalize { final_eof },
         worst_eof: None,
+        worst_cause: None,
         clock: None,
     };
     let mut join = Join::new(JoinState::Draining(early), None, Vec::new());
@@ -643,6 +666,7 @@ async fn the_drain_runs_its_steps_in_order() {
     let flushed = JoinDrain {
         step: DrainStep::Flush,
         worst_eof: None,
+        worst_cause: None,
         clock: None,
     };
     let mut join = Join::new(JoinState::Draining(flushed), None, Vec::new());
@@ -669,8 +693,9 @@ async fn the_join_authors_its_eof_with_the_clock_of_the_eof_that_ended_its_readi
         .await
         .expect("the join drains");
     match &actions[0] {
-        JoinAction::AuthorEof { kind, clock } => {
+        JoinAction::AuthorEof { kind, cause, clock } => {
             assert_eq!(*kind, EofKind::Natural);
+            assert_eq!(*cause, EofCause::Input);
             assert_eq!(clock.as_ref(), Some(&clock_of(orders)));
         }
         other => panic!("the join authors its EOF first, found {other:?}"),
@@ -699,7 +724,7 @@ async fn each_crossing_promotes_only_what_its_state_holds() {
         assert_eq!(join.state().variant_name(), name);
         assert_eq!(
             reading_of(join.state()).catch_up,
-            CatchUpState::Rebuilding {
+            CatchUpState::Reconstructing {
                 crossed: ReaderGeneration(1)
             }
         );
@@ -824,10 +849,11 @@ async fn ready_leaves_each_reading_state_as_it_was() {
     let plan = plan(JoinReferenceMode::FiniteThenLive, Some(&witnesses));
     let reading = JoinReading {
         plan,
-        catch_up: CatchUpState::Rebuilding {
+        catch_up: CatchUpState::Reconstructing {
             crossed: ReaderGeneration(1),
         },
         worst_eof: Some(EofKind::Poison),
+        worst_cause: None,
     };
     let hold = JoinHold {
         reading: reading.clone(),
@@ -877,6 +903,7 @@ fn every_join_state_keeps_its_name() {
     let drain = JoinDrain {
         step: DrainStep::Flush,
         worst_eof: None,
+        worst_cause: None,
         clock: None,
     };
     let names: Vec<_> = [
@@ -981,6 +1008,7 @@ async fn hydrate(
 fn loaded(plan: JoinPlan) -> JoinReading {
     JoinReading {
         worst_eof: Some(EofKind::Natural),
+        worst_cause: Some(EofCause::Input),
         ..JoinReading::new(plan)
     }
 }

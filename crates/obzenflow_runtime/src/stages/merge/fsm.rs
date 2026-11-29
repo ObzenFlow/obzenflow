@@ -11,7 +11,9 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use obzenflow_core::event::context::StageType;
-use obzenflow_core::event::payloads::flow_control_payload::{EofKind, FlowControlPayload};
+use obzenflow_core::event::payloads::flow_control_payload::{
+    EofCause, EofKind, FlowControlPayload,
+};
 use obzenflow_core::event::provenance::FlowContext;
 use obzenflow_core::event::vector_clock::VectorClock;
 use obzenflow_core::event::{ChainEventFactory, ChainPayload};
@@ -65,6 +67,7 @@ pub enum MergeState {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MergeInputs {
     pub(crate) worst_eof: Option<EofKind>,
+    pub(crate) worst_cause: Option<EofCause>,
     pub(crate) catch_up: CatchUpState,
 }
 
@@ -72,6 +75,7 @@ pub struct MergeInputs {
 #[derive(Clone, Debug, PartialEq)]
 pub struct MergeDrain {
     pub(crate) worst_eof: Option<EofKind>,
+    pub(crate) worst_cause: Option<EofCause>,
     pub(crate) eof_clock: Option<VectorClock>,
 }
 
@@ -112,6 +116,10 @@ impl MergeInputs {
                 (Some(current), Some(kind)) => Some(current.worst(kind)),
                 (current, kind) => current.or(kind),
             },
+            worst_cause: match (self.worst_cause, eof.side_cause) {
+                (Some(current), Some(cause)) => Some(current.worst(cause)),
+                (current, cause) => current.or(cause),
+            },
             ..self
         }
     }
@@ -130,6 +138,7 @@ pub struct EofRead {
     pub(crate) envelope: Arc<DeliveredRecord<ChainPayload>>,
     pub(crate) ends_reads: bool,
     pub(crate) side_worst: Option<EofKind>,
+    pub(crate) side_cause: Option<EofCause>,
     pub(crate) frontier: ReaderFrontier,
 }
 
@@ -142,7 +151,8 @@ impl EofRead {
         Self {
             envelope: Arc::new(envelope),
             ends_reads: outcome.as_ref().is_some_and(|outcome| outcome.is_final),
-            side_worst: outcome.and_then(|outcome| outcome.worst_kind),
+            side_worst: outcome.as_ref().and_then(|outcome| outcome.worst_kind),
+            side_cause: outcome.and_then(|outcome| outcome.worst_cause),
             frontier,
         }
     }
@@ -199,6 +209,7 @@ pub(crate) enum MergeAction {
     ReleaseInputs,
     AuthorEof {
         kind: EofKind,
+        cause: EofCause,
         clock: Option<VectorClock>,
     },
     SendCompletion,
@@ -432,7 +443,7 @@ impl MergeAction {
                 }
                 Ok(())
             }
-            MergeAction::AuthorEof { kind, clock } => {
+            MergeAction::AuthorEof { kind, cause, clock } => {
                 let writer_id = ctx.writer_id.ok_or_else(|| {
                     FsmError::HandlerError(
                         "No writer ID available to author the merge's EOF".to_string(),
@@ -444,6 +455,7 @@ impl MergeAction {
                 let mut eof_event = ChainEventFactory::eof_event_with_kind(writer_id, *kind);
                 if let ChainPayload::FlowControl(FlowControlPayload::Eof {
                     writer_id: ref mut eof_writer,
+                    cause: eof_cause,
                     writer_seq,
                     writer_seq_by_event_type: eof_writer_seq_by_event_type,
                     writer_seq_by_event_type_complete,
@@ -453,6 +465,7 @@ impl MergeAction {
                 }) = &mut eof_event.payload
                 {
                     *eof_writer = Some(writer_id);
+                    *eof_cause = *cause;
                     *writer_seq = Some(authored_writer_seq);
                     *eof_writer_seq_by_event_type = writer_seq_by_event_type;
                     *writer_seq_by_event_type_complete = true;

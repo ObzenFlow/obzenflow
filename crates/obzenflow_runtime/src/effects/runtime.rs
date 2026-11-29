@@ -413,6 +413,7 @@ enum AuthoringHalt {
     /// A replay reached a cursor its recording holds no outcome for
     /// (FLOWIP-134i B13).
     RecordingEnded(EffectCursor),
+    Held(EffectCursor),
     Reconstruction(ReconstructionRefusal),
     Crossing(crate::stages::common::handler_error::StageFatal),
 }
@@ -423,7 +424,7 @@ impl AuthoringHalt {
             Self::Binding(fault) => EffectError::BindingAuthority {
                 fault: fault.clone(),
             },
-            Self::RecordingEnded(cursor) => EffectError::RecordingEnded {
+            Self::RecordingEnded(cursor) | Self::Held(cursor) => EffectError::RecordingEnded {
                 cursor: cursor.clone(),
             },
             Self::Reconstruction(refusal) => refusal.error(),
@@ -452,11 +453,13 @@ impl AuthoringHalt {
     fn stage_fatal(&self) -> crate::stages::common::handler_error::StageFatal {
         match self {
             Self::Binding(fault) => fault.stage_fatal(),
-            Self::RecordingEnded(_) => crate::stages::common::handler_error::StageFatal::new(
-                obzenflow_core::event::StageFatalCode::Replay,
-                obzenflow_core::event::StageFatalReason::RecordingEnded,
-                self.error().to_string(),
-            ),
+            Self::RecordingEnded(_) | Self::Held(_) => {
+                crate::stages::common::handler_error::StageFatal::new(
+                    obzenflow_core::event::StageFatalCode::Replay,
+                    obzenflow_core::event::StageFatalReason::RecordingEnded,
+                    self.error().to_string(),
+                )
+            }
             Self::Reconstruction(ReconstructionRefusal::Departed(departure)) => {
                 departure.stage_fatal()
             }
@@ -577,6 +580,19 @@ impl EffectsCore {
 
     fn latch(&mut self, halt: AuthoringHalt) -> EffectError {
         self.halt.get_or_insert(halt).error()
+    }
+
+    fn latch_recording_end(&mut self, cursor: EffectCursor) -> EffectError {
+        let halt = match self
+            .ctx
+            .stage
+            .runtime_execution
+            .end_of_recording(self.ctx.stage.stage_id)
+        {
+            crate::execution::EndOfRecording::Stop => AuthoringHalt::RecordingEnded(cursor),
+            crate::execution::EndOfRecording::Hold => AuthoringHalt::Held(cursor),
+        };
+        self.latch(halt)
     }
 
     fn latch_binding_fault(&mut self, fault: BindingAuthorityFault) -> EffectError {
@@ -729,9 +745,7 @@ impl EffectsCore {
             UnrecordedEffect::Corrupt => {
                 Some(self.refuse(ReconstructionRefusal::Unrecorded { cursor }))
             }
-            UnrecordedEffect::RecordingEnded => {
-                Some(self.latch(AuthoringHalt::RecordingEnded(cursor)))
-            }
+            UnrecordedEffect::RecordingEnded => Some(self.latch_recording_end(cursor)),
         }
     }
 
@@ -811,6 +825,18 @@ impl EffectsCore {
         &self,
     ) -> Option<crate::stages::common::handler_error::StageFatal> {
         self.halt.as_ref().map(AuthoringHalt::stage_fatal)
+    }
+
+    pub(crate) fn authoring_halt_error(
+        &self,
+    ) -> Option<crate::stages::common::handler_error::HandlerError> {
+        use crate::stages::common::handler_error::HandlerError;
+        let halt = self.halt.as_ref()?;
+        let fatal = halt.stage_fatal();
+        Some(match halt {
+            AuthoringHalt::Held(_) => HandlerError::Held(fatal),
+            _ => HandlerError::Fatal(fatal),
+        })
     }
 
     fn halted(&self) -> bool {
@@ -1790,7 +1816,7 @@ impl EffectsCore {
                         highest_started_attempt = highest_started_attempt.get(),
                         "replay recording ends inside an attempt"
                     );
-                    return Err(self.latch(AuthoringHalt::RecordingEnded(cursor)));
+                    return Err(self.latch_recording_end(cursor));
                 }
                 self.append_replayed_prefix(&cursor, &selected, descriptor.clone())
                     .await?;
@@ -1828,7 +1854,7 @@ impl EffectsCore {
             }
             EffectHistorySelection::Miss => match plan {
                 ActionPlan::Live if self.executes_recorded_success() => {
-                    return Err(self.latch(AuthoringHalt::RecordingEnded(cursor)));
+                    return Err(self.latch_recording_end(cursor));
                 }
                 ActionPlan::Live => self.cross_before_live_action().await?,
                 ActionPlan::Unchecked | ActionPlan::Reproduce => {

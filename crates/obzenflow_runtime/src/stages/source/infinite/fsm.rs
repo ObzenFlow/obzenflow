@@ -555,11 +555,6 @@ impl<H: Send + Sync + 'static> InfiniteSourceAction<H> {
 
                 // An operator stop is `Truncated`, never `Poison` (134i B5).
                 let cause = ctx.completion.cause();
-                if cause == crate::stages::source::strategies::SourceCompletionCause::Stopped {
-                    if let Some(control) = ctx.runtime_execution.rebuild_control() {
-                        control.record_source_stop();
-                    }
-                }
                 let eof_kind =
                     cause.eof_kind(ctx.control_strategy.as_ref(), &mut ctx.control_context);
 
@@ -571,6 +566,7 @@ impl<H: Send + Sync + 'static> InfiniteSourceAction<H> {
                 let mut eof_event = ChainEventFactory::eof_event_with_kind(writer_id, eof_kind);
                 if let ChainPayload::FlowControl(FlowControlPayload::Eof {
                     writer_id: writer_id_field,
+                    cause: eof_cause,
                     writer_seq,
                     writer_seq_by_event_type: eof_writer_seq_by_event_type,
                     writer_seq_by_event_type_complete,
@@ -579,6 +575,7 @@ impl<H: Send + Sync + 'static> InfiniteSourceAction<H> {
                 }) = &mut eof_event.payload
                 {
                     *writer_id_field = Some(writer_id);
+                    *eof_cause = cause.eof_cause();
                     *writer_seq = Some(authored_writer_seq);
                     *eof_writer_seq_by_event_type = writer_seq_by_event_type.clone();
                     *writer_seq_by_event_type_complete = true;

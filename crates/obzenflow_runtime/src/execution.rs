@@ -123,6 +123,27 @@ pub enum RecordedSuccess {
     Execute,
 }
 
+/// `EndOfRecording` tells what a stage does when a call of the stage reaches the
+/// end of its recording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndOfRecording {
+    /// The stage stops with a stage fatal.
+    Stop,
+    /// The stage holds its input, writes a truncated end and waits for the
+    /// pipeline to cancel it.
+    Hold,
+}
+
+/// `InputEndCheck` tells which recorded actions the input of a stage must reach
+/// before the input ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputEndCheck {
+    /// The run gives the stage no share of recorded actions to reach.
+    NoShare,
+    /// The input must reach each settled action of the share of the stage.
+    Settled,
+}
+
 /// `StageRecording` tells whether a stage's recording continues past a cursor
 /// that holds no recorded attempt, or ended before that cursor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,6 +194,16 @@ pub trait ExecutionStrategy: std::fmt::Debug + Send + Sync {
     /// a call whose recorded outcome is a success.
     fn recorded_success(&self, _at: ExecutionPosition) -> RecordedSuccess {
         RecordedSuccess::Reproduce
+    }
+    /// `end_of_recording` tells what a stage does when a call of the stage reaches
+    /// the end of its recording.
+    fn end_of_recording(&self, _stage: StageId) -> EndOfRecording {
+        EndOfRecording::Stop
+    }
+    /// `input_end_check` tells which recorded actions the input of a stage must
+    /// reach before the input ends.
+    fn input_end_check(&self, _stage: StageId) -> InputEndCheck {
+        InputEndCheck::NoShare
     }
     /// Whether a durable Start without a terminal authorizes a new
     /// at-least-once attempt; otherwise the recording ends there.
@@ -291,7 +322,7 @@ impl ExecutionStrategy for Replay {
 
 #[derive(Debug)]
 struct Rebuild {
-    state: Arc<RebuildState>,
+    named: std::collections::HashSet<StageId>,
 }
 
 impl ExecutionStrategy for Rebuild {
@@ -309,10 +340,20 @@ impl ExecutionStrategy for Rebuild {
         UnrecordedEffect::RecordingEnded
     }
     fn recorded_success(&self, at: ExecutionPosition) -> RecordedSuccess {
-        if self.state.named.contains(&at.stage_id) {
+        if self.named.contains(&at.stage_id) {
             RecordedSuccess::Execute
         } else {
             RecordedSuccess::Reproduce
+        }
+    }
+    fn end_of_recording(&self, _stage: StageId) -> EndOfRecording {
+        EndOfRecording::Hold
+    }
+    fn input_end_check(&self, stage: StageId) -> InputEndCheck {
+        if self.named.contains(&stage) {
+            InputEndCheck::Settled
+        } else {
+            InputEndCheck::NoShare
         }
     }
     fn in_doubt_authorizes_attempt(&self) -> bool {
@@ -326,82 +367,6 @@ impl ExecutionStrategy for Rebuild {
     }
     fn heartbeat_policy_for(&self, _stage: StageId) -> HeartbeatExecutionPolicy {
         HeartbeatExecutionPolicy::Suppressed
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct RebuildState {
-    named: std::collections::HashSet<StageId>,
-    progress: Mutex<RebuildProgress>,
-}
-
-#[derive(Debug, Default)]
-struct RebuildProgress {
-    reached: std::collections::HashSet<StageId>,
-    held: bool,
-    source_stopped: bool,
-    ended: bool,
-    observer: Option<tokio::sync::mpsc::UnboundedSender<()>>,
-}
-
-impl RebuildProgress {
-    fn tell_if_ended(&mut self, named: &std::collections::HashSet<StageId>) {
-        if self.ended || !self.held || !named.is_subset(&self.reached) {
-            return;
-        }
-        if let Some(observer) = &self.observer {
-            self.ended = true;
-            if observer.send(()).is_err() {
-                self.observer = None;
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct RebuildControl(Arc<RebuildState>);
-
-impl RebuildControl {
-    pub(crate) fn is_named(&self, stage: StageId) -> bool {
-        self.0.named.contains(&stage)
-    }
-
-    fn update(&self, change: impl FnOnce(&mut RebuildProgress)) {
-        let mut progress = self
-            .0
-            .progress
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        change(&mut progress);
-        progress.tell_if_ended(&self.0.named);
-    }
-
-    pub(crate) fn record_share_end(&self, stage: StageId) {
-        if self.is_named(stage) {
-            self.update(|progress| {
-                progress.reached.insert(stage);
-            });
-        }
-    }
-
-    pub(crate) fn record_hold(&self) {
-        self.update(|progress| progress.held = true);
-    }
-
-    pub(crate) fn record_source_stop(&self) {
-        self.update(|progress| progress.source_stopped = true);
-    }
-
-    pub(crate) fn source_stopped(&self) -> bool {
-        self.0
-            .progress
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .source_stopped
-    }
-
-    pub(crate) fn observe_recording_end(&self, observer: tokio::sync::mpsc::UnboundedSender<()>) {
-        self.update(|progress| progress.observer = Some(observer));
     }
 }
 
@@ -603,7 +568,6 @@ pub struct RuntimeExecution {
     observations: Arc<ObservationRegistry>,
     /// Present only under `RuntimeMode::Resume` (FLOWIP-120n).
     resume: Option<ResumeControl>,
-    rebuild: Option<RebuildControl>,
 }
 
 impl std::fmt::Debug for RuntimeExecution {
@@ -628,7 +592,6 @@ impl RuntimeExecution {
     /// where the recording ends.
     pub fn new(mode: RuntimeMode, archive: Option<Arc<dyn ReplayArchive>>) -> Self {
         let mut resume = None;
-        let mut rebuild = None;
         let strategy: Arc<dyn ExecutionStrategy> = match mode {
             RuntimeMode::Live => Arc::new(Live),
             RuntimeMode::Replay => {
@@ -648,14 +611,9 @@ impl RuntimeExecution {
                 resume = Some(ResumeControl(Arc::clone(&state)));
                 Arc::new(Resume { state })
             }
-            RuntimeMode::Rebuild { stages } => {
-                let state = Arc::new(RebuildState {
-                    named: stages.into_iter().collect(),
-                    progress: Mutex::new(RebuildProgress::default()),
-                });
-                rebuild = Some(RebuildControl(Arc::clone(&state)));
-                Arc::new(Rebuild { state })
-            }
+            RuntimeMode::Rebuild { stages } => Arc::new(Rebuild {
+                named: stages.into_iter().collect(),
+            }),
         };
         Self {
             strategy,
@@ -663,7 +621,6 @@ impl RuntimeExecution {
             effect_cursors: Arc::new(crate::effects::EffectCursorCoordinator::default()),
             observations: Arc::new(ObservationRegistry::default()),
             resume,
-            rebuild,
         }
     }
 
@@ -679,7 +636,6 @@ impl RuntimeExecution {
             effect_cursors: Arc::new(crate::effects::EffectCursorCoordinator::default()),
             observations: Arc::new(ObservationRegistry::default()),
             resume: Some(ResumeControl(state)),
-            rebuild: None,
         }
     }
 
@@ -706,10 +662,6 @@ impl RuntimeExecution {
 
     pub fn resume_control(&self) -> Option<&ResumeControl> {
         self.resume.as_ref()
-    }
-
-    pub(crate) fn rebuild_control(&self) -> Option<&RebuildControl> {
-        self.rebuild.as_ref()
     }
 
     /// Migration bridge from the legacy `EffectRuntimeMode`, for unit tests
@@ -743,7 +695,6 @@ impl RuntimeExecution {
             effect_cursors: Arc::new(crate::effects::EffectCursorCoordinator::default()),
             observations: Arc::new(ObservationRegistry::default()),
             resume,
-            rebuild: None,
         }
     }
 
@@ -829,6 +780,18 @@ impl RuntimeExecution {
     /// a call whose recorded outcome is a success.
     pub fn recorded_success(&self, at: ExecutionPosition) -> RecordedSuccess {
         self.strategy.recorded_success(at)
+    }
+
+    /// `end_of_recording` tells what a stage does when a call of the stage reaches
+    /// the end of its recording.
+    pub fn end_of_recording(&self, stage: StageId) -> EndOfRecording {
+        self.strategy.end_of_recording(stage)
+    }
+
+    /// `input_end_check` tells which recorded actions the input of a stage must
+    /// reach before the input ends.
+    pub fn input_end_check(&self, stage: StageId) -> InputEndCheck {
+        self.strategy.input_end_check(stage)
     }
 
     /// Whether an in-doubt attempt authorizes a new at-least-once attempt.
@@ -1156,55 +1119,48 @@ mod tests {
     }
 
     #[test]
-    fn rebuild_held_stage_requests_cancel() {
-        for hold_first in [true, false] {
-            let (case_register, unopened_alerts) = (StageId::new(), StageId::new());
-            let execution = RuntimeExecution::new(
-                RuntimeMode::Rebuild {
-                    stages: vec![case_register, unopened_alerts],
-                },
-                None,
-            );
-            let control = execution.rebuild_control().unwrap().clone();
-            let (observer, mut ended) = tokio::sync::mpsc::unbounded_channel();
-            control.observe_recording_end(observer);
-            if hold_first {
-                control.record_hold();
-            }
-            control.record_share_end(case_register);
-            assert!(
-                ended.try_recv().is_err(),
-                "a selected sink stage did not reach its share end"
-            );
-            control.record_share_end(unopened_alerts);
-            if !hold_first {
-                assert!(ended.try_recv().is_err(), "no stage holds yet");
-                control.record_hold();
-            }
-            assert!(ended.try_recv().is_ok());
-            control.record_hold();
-            control.record_share_end(case_register);
-            assert!(
-                ended.try_recv().is_err(),
-                "the rebuild tells the pipeline one time"
-            );
+    fn rebuild_end_of_recording_returns_hold() {
+        let (named, other) = (StageId::new(), StageId::new());
+        let execution = RuntimeExecution::new(
+            RuntimeMode::Rebuild {
+                stages: vec![named],
+            },
+            None,
+        );
+        for stage in [named, other] {
+            assert_eq!(execution.end_of_recording(stage), EndOfRecording::Hold);
         }
     }
 
     #[test]
-    fn rebuild_unheld_omits_cancel() {
-        let case_register = StageId::new();
-        let execution = RuntimeExecution::new(
+    fn replay_end_of_recording_returns_stop() {
+        let stage = StageId::new();
+        for execution in [
+            RuntimeExecution::new(RuntimeMode::Live, None),
+            RuntimeExecution::new(RuntimeMode::Replay, None),
+            RuntimeExecution::resume_for_test(ReaderGeneration(1)),
+        ] {
+            assert_eq!(execution.end_of_recording(stage), EndOfRecording::Stop);
+        }
+    }
+
+    #[test]
+    fn settled_share_check_requires_named_stage() {
+        let (named, other) = (StageId::new(), StageId::new());
+        let rebuild = RuntimeExecution::new(
             RuntimeMode::Rebuild {
-                stages: vec![case_register],
+                stages: vec![named],
             },
             None,
         );
-        let control = execution.rebuild_control().unwrap().clone();
-        let (observer, mut ended) = tokio::sync::mpsc::unbounded_channel();
-        control.observe_recording_end(observer);
-        control.record_share_end(case_register);
-        control.record_share_end(StageId::new());
-        assert!(ended.try_recv().is_err());
+        assert_eq!(rebuild.input_end_check(named), InputEndCheck::Settled);
+        assert_eq!(rebuild.input_end_check(other), InputEndCheck::NoShare);
+        for execution in [
+            RuntimeExecution::new(RuntimeMode::Live, None),
+            RuntimeExecution::new(RuntimeMode::Replay, None),
+            RuntimeExecution::resume_for_test(ReaderGeneration(1)),
+        ] {
+            assert_eq!(execution.input_end_check(named), InputEndCheck::NoShare);
+        }
     }
 }

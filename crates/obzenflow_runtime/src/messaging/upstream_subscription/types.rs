@@ -4,8 +4,8 @@
 
 use crate::control_plane::ControlPlaneProvider;
 use obzenflow_core::contracts::SubscriptionFeed;
-use obzenflow_core::event::payloads::flow_control_payload::EofKind;
 use obzenflow_core::event::payloads::flow_control_payload::SelectedInput;
+use obzenflow_core::event::payloads::flow_control_payload::{EofCause, EofKind};
 use obzenflow_core::event::payloads::system_payload::SystemFeedRole;
 use obzenflow_core::event::provenance::FlowContext;
 use obzenflow_core::event::types::{
@@ -254,6 +254,8 @@ pub struct SubscriptionState {
     /// resumed run's terminal kind inherits catch-up-synthesized kinds.
     pub(super) eof_kinds: Vec<Option<EofKind>>,
 
+    pub(super) eof_causes: Vec<Option<EofCause>>,
+
     /// True when a reader was created at the journal tail position.
     /// This is used for "logical EOF" checks where starting at tail
     /// should count as having no historical data to consume, while
@@ -272,6 +274,7 @@ impl SubscriptionState {
             current_reader_index: 0,
             eof_received: vec![false; reader_count],
             eof_kinds: vec![None; reader_count],
+            eof_causes: vec![None; reader_count],
             baseline_at_tail: vec![false; reader_count],
             pending_events: VecDeque::new(),
         }
@@ -310,6 +313,24 @@ impl SubscriptionState {
             .flatten()
             .copied()
             .reduce(EofKind::worst)
+    }
+
+    /// `mark_reader_eof_cause` records the cause of a reader's terminal end. A later
+    /// end on the same input never replaces a stop.
+    pub fn mark_reader_eof_cause(&mut self, index: usize, cause: EofCause) {
+        if let Some(slot) = self.eof_causes.get_mut(index) {
+            *slot = Some(slot.map_or(cause, |current| current.worst(cause)));
+        }
+    }
+
+    /// `worst_eof_cause` joins the causes of every input's terminal end. It
+    /// returns `None` until an end arrives.
+    pub fn worst_eof_cause(&self) -> Option<EofCause> {
+        self.eof_causes
+            .iter()
+            .flatten()
+            .copied()
+            .reduce(EofCause::worst)
     }
 
     /// Mark a reader as having started at tail (logical EOF baseline).
@@ -366,6 +387,7 @@ pub struct EofOutcome {
     pub is_final: bool,
     /// Worst-wins join over the inputs' terminal kinds so far (FLOWIP-095k).
     pub worst_kind: Option<EofKind>,
+    pub worst_cause: Option<EofCause>,
 }
 
 /// The variant order participates in `FeedIdentity`'s total order

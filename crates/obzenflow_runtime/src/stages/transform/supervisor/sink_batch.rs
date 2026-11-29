@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-use super::TransformResources;
+use super::{TransformEvent, TransformResources};
 use crate::effects::EffectInvocationContext;
 use crate::messaging::{upstream_subscription::StageInputPosition, DeliveredRecord};
 use crate::stages::common::handler_error::StageFatal;
@@ -63,23 +63,6 @@ impl SinkBatch {
     }
 }
 
-pub(super) fn rebuild_holds<H: UnifiedTransformHandler>(
-    ctx: &mut TransformResources<H>,
-    fatal: &StageFatal,
-) -> bool {
-    if ctx.runtime_execution.rebuild_control().is_none()
-        || fatal.reason != obzenflow_core::event::StageFatalReason::RecordingEnded
-    {
-        return false;
-    }
-    ctx.terminal_eof_kind = Some(
-        ctx.terminal_eof_kind
-            .unwrap_or(obzenflow_core::event::payloads::flow_control_payload::EofKind::Natural)
-            .worst(obzenflow_core::event::payloads::flow_control_payload::EofKind::Truncated),
-    );
-    true
-}
-
 pub(super) async fn enqueue<H: UnifiedTransformHandler>(
     ctx: &mut TransformResources<H>,
     flow: &FlowContext,
@@ -87,7 +70,7 @@ pub(super) async fn enqueue<H: UnifiedTransformHandler>(
     position: StageInputPosition,
     upstream: Option<StageId>,
     generation: Option<obzenflow_core::ReaderGeneration>,
-) -> Result<bool, DispatchError> {
+) -> Result<Option<TransformEvent<H>>, DispatchError> {
     if ctx.sink_batch.as_ref().is_some_and(|batch| {
         batch
             .group
@@ -136,11 +119,11 @@ pub(super) async fn enqueue<H: UnifiedTransformHandler>(
     let probe = match admission {
         Ok(close) => close,
         Err(error) => {
+            if error.is_held() {
+                flush(ctx, flow).await?;
+                return Ok(Some(TransformEvent::RecordingEnded));
+            }
             if let Some(fatal) = error.as_fatal() {
-                if rebuild_holds(ctx, fatal) {
-                    flush(ctx, flow).await?;
-                    return Ok(true);
-                }
                 record_fatal(ctx, fatal, position, &parent).await?;
             }
             return Err(error.into());
@@ -157,7 +140,7 @@ pub(super) async fn enqueue<H: UnifiedTransformHandler>(
     if probe || batch.inputs.len() >= batch.size || batch.expired() {
         flush(ctx, flow).await?;
     }
-    Ok(false)
+    Ok(None)
 }
 
 pub(super) async fn flush<H: UnifiedTransformHandler>(

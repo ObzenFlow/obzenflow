@@ -16,6 +16,8 @@ pub enum StageMilestone {
     Initialized,
     Ready,
     Started,
+    Held,
+    ShareEnded,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -73,6 +75,7 @@ pub enum LifecyclePhase {
     Initialized,
     Ready,
     Active,
+    Held,
     Finalizing,
     Failing(String),
     Cancelling(String),
@@ -86,9 +89,23 @@ pub(crate) struct Results {
     pub(crate) initialized: Option<MilestoneAck>,
     pub(crate) ready: Option<MilestoneAck>,
     pub(crate) started: Option<MilestoneAck>,
+    pub(crate) held: Option<MilestoneAck>,
+    pub(crate) share_ended: Option<MilestoneAck>,
     pub(crate) failure: Option<LifecycleFailure>,
     pub(crate) outcome: Option<LifecycleExit>,
     pub(crate) snapshot: StageSnapshot,
+}
+
+impl Results {
+    pub(crate) fn milestone(&self, milestone: StageMilestone) -> Option<MilestoneAck> {
+        match milestone {
+            StageMilestone::Initialized => self.initialized.clone(),
+            StageMilestone::Ready => self.ready.clone(),
+            StageMilestone::Started => self.started.clone(),
+            StageMilestone::Held => self.held.clone(),
+            StageMilestone::ShareEnded => self.share_ended.clone(),
+        }
+    }
 }
 
 pub(crate) struct LifecycleResults {
@@ -179,6 +196,12 @@ impl LifecycleResults {
                             snapshot,
                         });
                     }
+                    LifecyclePhase::Held => {
+                        results.held.get_or_insert(MilestoneAck {
+                            milestone: StageMilestone::Held,
+                            snapshot,
+                        });
+                    }
                     LifecyclePhase::Failing(cause) | LifecyclePhase::Failed(cause) => {
                         results.failure.get_or_insert_with(|| LifecycleFailure {
                             cause: failure.unwrap_or_else(|| StageError::Other(cause.clone())),
@@ -207,6 +230,21 @@ impl LifecycleResults {
         });
         if observed.is_err() {
             tracing::debug!("stage lifecycle phase observed outside its owner");
+        }
+    }
+
+    pub(crate) fn retain_share_end() {
+        let retained = CURRENT.try_with(|owner| {
+            owner.tx.send_modify(|results| {
+                let snapshot = results.snapshot.clone();
+                results.share_ended.get_or_insert(MilestoneAck {
+                    milestone: StageMilestone::ShareEnded,
+                    snapshot,
+                });
+            })
+        });
+        if retained.is_err() {
+            tracing::debug!("stage share end retained outside its owner");
         }
     }
 

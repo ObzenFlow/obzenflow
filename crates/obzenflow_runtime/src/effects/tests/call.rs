@@ -1520,6 +1520,7 @@ async fn rebuild_unsettled_call_reaches_no_port() {
         );
     };
     assert_eq!(*index, 2);
+    assert!(error.is_held(), "{error:?}");
     assert_eq!(
         error.as_fatal().unwrap().reason,
         obzenflow_core::event::StageFatalReason::RecordingEnded

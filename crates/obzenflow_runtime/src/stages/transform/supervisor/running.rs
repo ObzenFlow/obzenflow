@@ -206,6 +206,9 @@ async fn dispatch_running_inner<
                             .map_or(kind, |current| current.worst(kind)),
                     );
                 }
+                if let Some(cause) = last_eof_outcome.as_ref().and_then(|o| o.worst_cause) {
+                    ctx.terminal_eof_cause = ctx.terminal_eof_cause.worst(cause);
+                }
             }
 
             if let (Some(heartbeat), Some(upstream)) = (&ctx.heartbeat, upstream_stage) {
@@ -343,15 +346,14 @@ async fn dispatch_running_inner<
                             EventLoopDirective::Continue
                         }
                         ControlAction::ForwardAndDrain => {
-                            if envelope.is_eof()
-                                && crate::stages::common::supervision::catch_up::checks_input_end(
-                                    &ctx.runtime_execution,
-                                    ctx.stage_id,
-                                    ctx.terminal_eof_kind.unwrap_or(EofKind::Natural),
-                                )
-                            {
-                                let disposition =
-                                    ctx.catch_up.send(CatchUpEvent::InputsEnded).await;
+                            if envelope.is_eof() {
+                                let disposition = ctx
+                                    .catch_up
+                                    .send(CatchUpEvent::InputsEnded {
+                                        kind: ctx.terminal_eof_kind.unwrap_or(EofKind::Natural),
+                                        cause: ctx.terminal_eof_cause,
+                                    })
+                                    .await;
                                 if matches!(
                                     disposition,
                                     CatchUpDisposition::Failed(_) | CatchUpDisposition::Refused(_)
@@ -438,7 +440,7 @@ async fn dispatch_running_inner<
                 payload if payload.consumes_data_credit() && ctx.sink_batch.is_some() => {
                     let position =
                         stage_input_position.ok_or("sink input lacks a stage input position")?;
-                    if super::sink_batch::enqueue(
+                    if let Some(event) = super::sink_batch::enqueue(
                         ctx,
                         flow_context,
                         envelope,
@@ -448,9 +450,7 @@ async fn dispatch_running_inner<
                     )
                     .await?
                     {
-                        return Ok(EventLoopDirective::Transition(
-                            TransformEvent::RecordingEnded,
-                        ));
+                        return Ok(EventLoopDirective::Transition(event));
                     }
                     EventLoopDirective::Continue
                 }
@@ -687,12 +687,12 @@ async fn dispatch_running_inner<
                             if let Some(handler_error) = e.downcast_ref::<
                                 crate::stages::common::handler_error::HandlerError,
                             >() {
+                                if handler_error.is_held() {
+                                    return Ok(EventLoopDirective::Transition(
+                                        TransformEvent::RecordingEnded,
+                                    ));
+                                }
                                 if let Some(fatal) = handler_error.as_fatal() {
-                                    if super::sink_batch::rebuild_holds(ctx, fatal) {
-                                        return Ok(EventLoopDirective::Transition(
-                                            TransformEvent::RecordingEnded,
-                                        ));
-                                    }
                                     let writer_id = ctx.writer_id.ok_or_else(|| {
                                         "fatal transform input has no stage writer id".to_string()
                                     })?;

@@ -4,8 +4,12 @@
 
 //! Control reduction and explicit lifecycle admission.
 use crate::pipeline::fsm::context::{StopIntent, StopRequestOutcome};
+use crate::pipeline::fsm::Shares;
 use crate::pipeline::FlowStopMode;
 use crate::stages::common::stage_handle::{STOP_REASON_TIMEOUT, STOP_REASON_USER_STOP};
+use obzenflow_core::id::StageKey;
+use obzenflow_core::StageId;
+use std::collections::HashSet;
 use std::time::Duration;
 
 #[test]
@@ -201,4 +205,36 @@ fn timeout_cancel_requires_an_expired_graceful_stop() {
     ));
     assert_eq!(intent.deadline, deadline);
     assert!(matches!(intent.mode, Some(FlowStopMode::Graceful { .. })));
+}
+
+fn named_share(sink: StageId) -> Shares {
+    Shares::Pending {
+        stages: vec![StageKey::from("sink")],
+        pending: HashSet::from([sink]),
+        held: HashSet::new(),
+    }
+}
+
+#[test]
+fn rebuild_held_stage_requests_cancel() {
+    let (sink, transform) = (StageId::new(), StageId::new());
+    let mut shares = named_share(sink);
+    shares.hold(transform);
+    assert_eq!(shares.reach(), None);
+    assert!(!shares.ends_run());
+    shares.end_share(sink);
+    assert_eq!(shares.reach(), Some(vec![StageKey::from("sink")]));
+    assert!(shares.ends_run());
+    assert_eq!(shares.reach(), None);
+}
+
+#[test]
+fn rebuild_unheld_omits_cancel() {
+    let sink = StageId::new();
+    let mut shares = named_share(sink);
+    shares.end_share(sink);
+    assert_eq!(shares.reach(), Some(vec![StageKey::from("sink")]));
+    assert!(!shares.ends_run());
+    shares.hold(StageId::new());
+    assert!(shares.ends_run());
 }

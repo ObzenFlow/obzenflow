@@ -49,6 +49,27 @@ pub(super) fn effect_fatal(
         })
 }
 
+fn effect_end(
+    effects: &crate::effects::EffectsCore,
+    error: &crate::effects::EffectError,
+) -> ErasedSourceInvocation {
+    halted_end(effects.authoring_halt_error(), || {
+        effect_fatal(effects, error)
+    })
+}
+
+fn halted_end(
+    halt: Option<crate::stages::common::handler_error::HandlerError>,
+    fatal: impl FnOnce() -> StageFatal,
+) -> ErasedSourceInvocation {
+    match halt {
+        Some(crate::stages::common::handler_error::HandlerError::Held(_)) => {
+            ErasedSourceInvocation::completed(ErasedSourceCompletion::Eof)
+        }
+        _ => ErasedSourceInvocation::fatal(fatal()),
+    }
+}
+
 /// Pure synchronous finite source contract.
 #[diagnostic::on_unimplemented(
     message = "this source handler does not witness its arrow contract",
@@ -256,9 +277,7 @@ impl<Output: OneFactOutcome + Send + Sync + 'static> DrivenReads<Output> {
             if super::read::recording_ends(&context, number) {
                 let mut effects = crate::effects::EffectsCore::new(context);
                 if let Err(error) = effects.reproduce_trailing_crossing().await {
-                    return Some(ErasedSourceInvocation::fatal(effect_fatal(
-                        &effects, &error,
-                    )));
+                    return Some(effect_end(&effects, &error));
                 }
                 return Some(ErasedSourceInvocation::completed(
                     ErasedSourceCompletion::Eof,
@@ -290,13 +309,11 @@ impl<Output: OneFactOutcome + Send + Sync + 'static> DrivenReads<Output> {
                     }
                 }
                 Err(error) => {
-                    if let Some(fatal) = effects.authoring_halt_fatal() {
-                        return Some(ErasedSourceInvocation::fatal(fatal));
+                    if effects.authoring_halt_error().is_some() {
+                        return Some(effect_end(&effects, &error));
                     }
                     let Some(failure) = read_failure(&error) else {
-                        return Some(ErasedSourceInvocation::fatal(effect_fatal(
-                            &effects, &error,
-                        )));
+                        return Some(effect_end(&effects, &error));
                     };
                     let retry_after = (!reproduced).then(|| error.retry_after()).flatten();
                     self.retry_at = retry_after.map(|delay| tokio::time::Instant::now() + delay);
@@ -319,7 +336,7 @@ impl<Output: OneFactOutcome + Send + Sync + 'static> DrivenReads<Output> {
     ) -> Option<ErasedSourceInvocation> {
         if self.read.is_continuous() {
             if let Err(error) = effects.cross_to_live().await {
-                return Some(ErasedSourceInvocation::fatal(effect_fatal(effects, &error)));
+                return Some(effect_end(effects, &error));
             }
             if let Err(error) = self.read.ready().await {
                 return Some(ErasedSourceInvocation::handler_error(error));
@@ -369,7 +386,7 @@ impl<Output: OneFactOutcome + Send + Sync + 'static> DrivenReads<Output> {
         };
         let mut event = match effects.prepare_typed_fact(fact, false).await {
             Ok((event, _)) => event,
-            Err(error) => return ErasedSourceInvocation::fatal(effect_fatal(effects, &error)),
+            Err(error) => return effect_end(effects, &error),
         };
         if self.reproduced
             && self.context.as_ref().is_some_and(|context| {
@@ -378,7 +395,7 @@ impl<Output: OneFactOutcome + Send + Sync + 'static> DrivenReads<Output> {
         {
             return match effects.reproduce_trailing_crossing().await {
                 Ok(()) => ErasedSourceInvocation::completed(ErasedSourceCompletion::Eof),
-                Err(error) => ErasedSourceInvocation::fatal(effect_fatal(effects, &error)),
+                Err(error) => effect_end(effects, &error),
             };
         }
         let admission = admission.map(|(context, admission)| {
@@ -720,5 +737,29 @@ impl<H: TypedFiniteSourceHandler + 'static> super::prepared::AdmitSource<SyncFin
 
     fn admit(self) -> super::prepared::AdmittedSource<Self::Handler> {
         admitted(self.read(), None, |reads| FiniteReadAdapter { reads })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stages::common::handler_error::HandlerError;
+    use crate::stages::common::handlers::source::erased::ErasedSourceOutcome;
+
+    #[test]
+    fn source_held_read_returns_eof() {
+        let fatal = StageFatal::new(
+            StageFatalCode::Replay,
+            StageFatalReason::RecordingEnded,
+            "replay reached the end of its recording at stage 'fx_rates', input 4",
+        );
+        assert!(matches!(
+            halted_end(Some(HandlerError::Held(fatal.clone())), || fatal.clone()).into_outcome(),
+            ErasedSourceOutcome::Completed(ErasedSourceCompletion::Eof)
+        ));
+        assert!(matches!(
+            halted_end(Some(HandlerError::Fatal(fatal.clone())), || fatal.clone()).into_outcome(),
+            ErasedSourceOutcome::Fatal(_)
+        ));
     }
 }

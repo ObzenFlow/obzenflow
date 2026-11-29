@@ -349,15 +349,27 @@ impl PipelineBuilder {
                     crossings,
                 }
             });
-        let recording_end = self
-            .runtime_execution
-            .as_ref()
-            .and_then(|execution| execution.rebuild_control())
-            .map(|control| {
-                let (observer, ended) = tokio::sync::mpsc::unbounded_channel();
-                control.observe_recording_end(observer);
-                ended
-            });
+        let shares = self.runtime_execution.as_ref().and_then(|execution| {
+            let mut checked: Vec<_> = stage_map
+                .iter()
+                .chain(source_map.iter())
+                .filter(|(stage, _)| {
+                    execution.input_end_check(**stage) == crate::execution::InputEndCheck::Settled
+                })
+                .map(|(stage, handle)| {
+                    (
+                        obzenflow_core::id::StageKey::from(handle.stage_name()),
+                        *stage,
+                    )
+                })
+                .collect();
+            checked.sort();
+            (!checked.is_empty()).then(|| super::fsm::Shares::Pending {
+                pending: checked.iter().map(|(_, stage)| *stage).collect(),
+                stages: checked.into_iter().map(|(key, _)| key).collect(),
+                held: Default::default(),
+            })
+        });
         let mut pipeline_context = PipelineContext {
             system_id,
             topology: self.topology.clone(),
@@ -368,7 +380,7 @@ impl PipelineBuilder {
             source_supervisors: source_map,
             completed_stages: Default::default(),
             reconstruction,
-            recording_end,
+            shares,
             outstanding_milestones: Default::default(),
             outstanding_children: Default::default(),
             cleanup_deadline: None,

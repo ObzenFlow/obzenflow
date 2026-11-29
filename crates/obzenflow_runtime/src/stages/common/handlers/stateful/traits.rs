@@ -512,8 +512,8 @@ where
                 ))
             })?;
         }
-        if let Some(fatal) = fx.authoring_halt_fatal() {
-            return Err(HandlerError::Fatal(fatal));
+        if let Some(error) = fx.authoring_halt_error() {
+            return Err(error);
         }
         if decide_result.as_ref().is_err_and(HandlerError::is_fatal) {
             return decide_result.map(|_| ());
