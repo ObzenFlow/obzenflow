@@ -73,6 +73,7 @@ use obzenflow::stages::transforms::EffectfulTransformHandler;
 use obzenflow::systems::Port;
 use obzenflow_core::event::payloads::execution_payload::{ReattachGuarantee, SourceReattachedFact};
 use obzenflow_core::event::payloads::flow_control_payload::EofKind;
+use obzenflow_core::event::vector_clock::CausalOrderingService;
 use obzenflow_core::EventId;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -480,6 +481,13 @@ fn receipt_for(payment: &PaymentAuthorized) -> Receipt {
     }
 }
 
+fn renamed_receipt(payment: &PaymentAuthorized) -> Receipt {
+    Receipt {
+        order_id: payment.order_id.clone(),
+        authorization_id: format!("{}-renamed", payment.authorization_id),
+    }
+}
+
 fn build_flow(scenario: &Scenario, hold: Option<Hold>, web: WebOrders) -> FlowDefinition {
     let store_orders_input = orders(scenario.store_input(), "/store_orders");
     let gateway_hold = match hold {
@@ -640,6 +648,7 @@ fn durable_execution_contract_child() {
         Graph::PaymentRegister => {
             app.run_blocking(csv_register::payment_flow(scenario, plan.hold, plan.fix))
         }
+        Graph::PaymentReceipts => app.run_blocking(csv_register::receipts_flow(scenario, plan.fix)),
         Graph::SourcePortReplay => app.run_blocking(source_ports::replay_flow(scenario)),
         Graph::SourcePortChanged => app
             .with_config_file(source_ports::ticks_config(scenario))
@@ -736,6 +745,7 @@ enum Graph {
     CsvRegister,
     CsvRegisterFanIn,
     PaymentRegister,
+    PaymentReceipts,
     SourcePortReplay,
     SourcePortChanged,
     SourcePortLimited,
@@ -1601,6 +1611,33 @@ impl Archive {
                     )
                 )
             )
+        })
+    }
+
+    fn shares_reached_follows(&self, stage: &str) -> bool {
+        let Some(write) = self
+            .rows(stage, RunJournalKind::Data)
+            .filter(|row| {
+                matches!(
+                    row.payload,
+                    ChainPayload::Execution(ExecutionPayload::EffectRecord(_))
+                )
+            })
+            .last()
+        else {
+            return false;
+        };
+        self.records.iter().any(|record| match &record.record {
+            RunRecordData::System(row) => {
+                matches!(
+                    row.payload,
+                    SystemPayload::PipelineLifecycle(PipelineLifecycleEvent::SharesReached { .. })
+                ) && CausalOrderingService::happened_before(
+                    &write.envelope.provenance.journal.vector_clock,
+                    &row.envelope.provenance.journal.vector_clock,
+                )
+            }
+            RunRecordData::Chain(_) => false,
         })
     }
 
@@ -7256,7 +7293,11 @@ mod csv_register {
     }
 
     fn fresh_payments(name: &str) -> Scenario {
-        let scenario = Scenario::for_graph(name, Graph::PaymentRegister);
+        fresh_payment_graph(name, Graph::PaymentRegister)
+    }
+
+    fn fresh_payment_graph(name: &str, graph: Graph) -> Scenario {
+        let scenario = Scenario::for_graph(name, graph);
         let orders: String = ORDERS
             .iter()
             .map(|order| order_yaml(order, "Web", "1000", "Valid"))
@@ -7310,6 +7351,49 @@ mod csv_register {
                 topology: {
                     orders |> authorize_payment;
                     authorize_payment |> register;
+                }
+            })
+        })
+    }
+
+    pub(super) fn receipts_flow(scenario: &Scenario, fix: bool) -> FlowDefinition {
+        let orders_input = orders(payment_input(scenario), "/orders");
+        let pay = Pay {
+            gateway: Port::to(Gateway {
+                calls: CallLog::open(scenario.ledger()).expect("the gateway's call log opens"),
+                hold: None,
+                release: scenario.release(),
+            }),
+            fix: false,
+        };
+        let register_csv = CsvSink::builder(PaymentRow)
+            .path(register_file(scenario))
+            .build()
+            .expect("the register is configured");
+        let request: fn(&PaymentAuthorized) -> Receipt =
+            if fix { renamed_receipt } else { receipt_for };
+        let receipt_file = perform(request).through(Port::to(ReceiptFile {
+            path: scenario.receipts(),
+        }));
+        let journals = scenario.journals();
+        FlowDefinition::materialize(move |_runtime_config| {
+            Ok(flow! {
+                name: "durable_execution_contract_payment_receipts",
+                journals: disk_journals(journals),
+
+                stages: {
+                    orders = source!(CustomerOrderPlaced => orders_input);
+                    authorize_payment = effectful_transform!(
+                        CustomerOrderPlaced -> { PaymentAuthorized, PaymentDeclined } => pay
+                    );
+                    register = sink!(PaymentAuthorized => register_csv);
+                    receipts = sink!(PaymentAuthorized => receipt_file);
+                },
+
+                topology: {
+                    orders |> authorize_payment;
+                    authorize_payment |> register;
+                    authorize_payment |> receipts;
                 }
             })
         })
@@ -7769,6 +7853,10 @@ mod csv_register {
         );
         let archive = Archive::read(&rebuilt).await;
         assert_eq!(archive.status(), "cancelled (recording_ended)");
+        assert!(
+            archive.shares_reached_follows("register"),
+            "shares_reached follows the last register write that the held register made"
+        );
         assert_eq!(
             archive
                 .facts::<PaymentAuthorized>("authorize_payment")
@@ -8026,6 +8114,10 @@ mod csv_register {
         );
         let archive = Archive::read(&rebuilt).await;
         assert_eq!(archive.status(), "cancelled (recording_ended)");
+        assert!(
+            archive.shares_reached_follows("register"),
+            "shares_reached follows the last register write before the share end"
+        );
         let output = read_log(&log);
         assert!(
             output.contains(&format!(
@@ -8157,6 +8249,37 @@ mod csv_register {
             serde_json::json!(refused.display().to_string())
         );
         assert_eq!(std::fs::read_to_string(&file).unwrap(), rows(&ENTRIES));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn replayed_rebuild_rejection_verifies_matched() {
+        let scenario = fresh_payment_graph("replayed_rebuild_rejection", Graph::PaymentReceipts);
+        let recorded = Child::spawn(&scenario, Vec::new(), None).completed().await;
+        let rebuilt = Child::spawn_with(&scenario, rebuild(&recorded, &["register"]), None, true)
+            .completed()
+            .await;
+        let rejections = Archive::read(&rebuilt)
+            .await
+            .rows("receipts", RunJournalKind::Data)
+            .filter(|row| {
+                matches!(
+                    &row.payload,
+                    ChainPayload::Execution(ExecutionPayload::EffectRecord(record))
+                        if matches!(
+                            &record.outcome,
+                            EffectOutcomePayload::Failed { cause: Some(cause), .. }
+                                if cause.code.as_str() == "request_differs"
+                        )
+                )
+            })
+            .count();
+        assert_eq!(rejections, ORDERS.len());
+        remove_input(&payment_input(&scenario));
+        let replayed = Child::spawn_with(&scenario, replay(&rebuilt), None, true)
+            .completed()
+            .await;
+        let (code, report) = verify_exit(&rebuilt, &replayed);
+        assert_eq!(code, Some(0), "{report}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

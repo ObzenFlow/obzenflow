@@ -283,7 +283,16 @@ pub fn verify_sources(
                 merge_counts(&mut baseline_counts, b_err.counts_by_type);
                 let mut candidate_counts = c_data.counts_by_type;
                 merge_counts(&mut candidate_counts, c_err.counts_by_type);
-                let replay_rejections = c_data.replay_rejections + c_err.replay_rejections;
+                let mut baseline_rejections = b_data.replay_rejections;
+                merge_counts(&mut baseline_rejections, b_err.replay_rejections);
+                let mut candidate_rejections = c_data.replay_rejections;
+                merge_counts(&mut candidate_rejections, c_err.replay_rejections);
+                let replay_rejections: u64 = candidate_rejections
+                    .iter()
+                    .map(|(row, count)| {
+                        count.saturating_sub(baseline_rejections.get(row).copied().unwrap_or(0))
+                    })
+                    .sum();
                 let mut informational = match (vacuous, recorded) {
                     (true, _) => Vec::new(),
                     (false, true) => vec![
@@ -484,8 +493,11 @@ mod tests {
     use obzenflow_core::event::chain_event::ChainEventFactory;
     use obzenflow_core::event::context::StageType;
     use obzenflow_core::event::payloads::effect_payload::{
-        EffectCursor, EffectDescriptor, EffectProvenance,
+        CallKind, EffectCursor, EffectDescriptor, EffectFailureCause, EffectFailureCode,
+        EffectFailureSource, EffectObservation, EffectOutcomePayload, EffectProvenance,
+        EffectRecord, RetryDisposition,
     };
+    use obzenflow_core::event::payloads::execution_payload::ExecutionPayload;
     use obzenflow_core::event::ChainEvent;
     use obzenflow_core::journal::archive::manifest::{
         DeliveryOrder, RunManifest, RunManifestReplayConfig, RunManifestStage,
@@ -705,29 +717,24 @@ mod tests {
         assert!(!render_verdict(&outcome).contains(MATCHED_LINE));
     }
 
-    #[test]
-    fn replay_rejection_counts_as_difference() {
-        use obzenflow_core::event::payloads::effect_payload::{
-            CallKind, EffectFailureCause, EffectFailureCode, EffectFailureSource,
-            EffectObservation, EffectOutcomePayload, EffectRecord, RetryDisposition,
-        };
-        use obzenflow_core::event::payloads::execution_payload::ExecutionPayload;
-        let sink_call = |outcome| {
-            ChainEventFactory::execution_event(
-                writer(),
-                ExecutionPayload::EffectRecord(Box::new(EffectRecord {
-                    observation: EffectObservation::returned_success(),
-                    cursor: EffectCursor::new("flow_b", "merge", 1, 0),
-                    descriptor_hash: "hash".into(),
-                    descriptor: EffectDescriptor::new("sink.record", "record", 1, "1", "input"),
-                    outcome,
-                    origin: None,
-                    call: CallKind::Command,
-                    request: None,
-                })),
-            )
-        };
-        let rejected = EffectOutcomePayload::Failed {
+    fn sink_call(input_seq: u64, request: &str, outcome: EffectOutcomePayload) -> ChainEvent {
+        ChainEventFactory::execution_event(
+            writer(),
+            ExecutionPayload::EffectRecord(Box::new(EffectRecord {
+                observation: EffectObservation::returned_success(),
+                cursor: EffectCursor::new("flow_b", "merge", input_seq, 0_u32),
+                descriptor_hash: request.into(),
+                descriptor: EffectDescriptor::new("sink.record", "record", 1, "1", "input"),
+                outcome,
+                origin: None,
+                call: CallKind::Command,
+                request: None,
+            })),
+        )
+    }
+
+    fn rejected() -> EffectOutcomePayload {
+        EffectOutcomePayload::Failed {
             error_type: "boundary_rejected".into(),
             error_message: "this build's request differs from the recorded call".to_string(),
             retry: RetryDisposition::NotRetryable,
@@ -736,35 +743,68 @@ mod tests {
                 code: EffectFailureCode::new("request_differs"),
             }),
             detail: None,
-        };
-        let stages: Vec<(&str, &[&str], DeliveryOrder)> = vec![
+        }
+    }
+
+    fn merge_stages() -> Vec<(&'static str, &'static [&'static str], DeliveryOrder)> {
+        vec![
             ("x", &[], SingleInput),
             ("y", &[], SingleInput),
             ("merge", &["x", "y"], Unordered),
-        ];
+        ]
+    }
+
+    fn merge_sources(baseline: Vec<ChainEvent>, candidate: Vec<ChainEvent>) -> VerifyOutcome {
         let baseline = source(
-            manifest(&stages, None, "flow_b"),
+            manifest(&merge_stages(), None, "flow_b"),
             ArchiveStatus::Completed,
-            &[(
-                "merge.log",
-                vec![sink_call(EffectOutcomePayload::Succeeded {
-                    output: json!(null),
-                })],
-            )],
+            &[("merge.log", baseline)],
             "/runs/b",
         );
         let candidate = source(
-            manifest(&stages, replay_block(), "flow_c"),
+            manifest(&merge_stages(), replay_block(), "flow_c"),
             ArchiveStatus::Completed,
-            &[("merge.log", vec![sink_call(rejected)])],
+            &[("merge.log", candidate)],
             "/runs/c",
         );
-        let outcome = verify_sources(&baseline, &candidate, &no_write()).unwrap();
+        verify_sources(&baseline, &candidate, &no_write()).unwrap()
+    }
+
+    #[test]
+    fn replay_rejection_counts_as_difference() {
+        let outcome = merge_sources(
+            vec![sink_call(
+                1,
+                "hash",
+                EffectOutcomePayload::Succeeded {
+                    output: json!(null),
+                },
+            )],
+            vec![sink_call(1, "hash", rejected())],
+        );
         assert_eq!(outcome.exit_code(), 1);
         let VerifyOutcome::Completed { report, .. } = &outcome else {
             panic!()
         };
         assert_eq!(report.stages["merge"].status, "diverged");
+        assert_eq!(report.stages["merge"].divergence_count, 1);
+    }
+
+    #[test]
+    fn replay_rejection_absent_from_baseline_counted() {
+        let outcome = merge_sources(
+            vec![
+                sink_call(1, "hash", rejected()),
+                sink_call(2, "hash", rejected()),
+            ],
+            vec![
+                sink_call(1, "hash", rejected()),
+                sink_call(2, "changed", rejected()),
+            ],
+        );
+        let VerifyOutcome::Completed { report, .. } = &outcome else {
+            panic!()
+        };
         assert_eq!(report.stages["merge"].divergence_count, 1);
     }
 

@@ -1161,10 +1161,56 @@ async fn rebuild_rows(
     request: fn(&LedgerWritten) -> RebuildRow,
     dispatch: Dispatch,
 ) -> Rebuilt {
-    let journal = Arc::new(MemoryJournal::new(JournalOwner::stage(stage)));
     let calls = Arc::new(AtomicUsize::new(0));
     let port = rebuild_register(&calls, register.0, register.1);
-    let declaration = declaration_for::<Call<RebuildRow>, _>(&port);
+    let sink = RebuildSink {
+        declaration: declaration_for::<Call<RebuildRow>, _>(&port),
+        role: perform(request).through(port),
+        calls,
+    };
+    rebuild_role(stage, history, named, rows, sink, dispatch).await
+}
+
+async fn rebuild_writes(
+    stage: StageId,
+    history: Arc<EffectHistory>,
+    rows: u64,
+    request: fn(&LedgerWritten) -> SinkWrite,
+    dispatch: Dispatch,
+) -> Rebuilt {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let port = Port::to(CountWrites(calls.clone()));
+    let sink = RebuildSink {
+        declaration: declaration_for::<Call<SinkWrite>, _>(&port),
+        role: perform(request).through(port),
+        calls,
+    };
+    rebuild_role(stage, history, false, rows, sink, dispatch).await
+}
+
+struct RebuildSink<C> {
+    declaration: EffectDeclaration,
+    role: C,
+    calls: Arc<AtomicUsize>,
+}
+
+async fn rebuild_role<C>(
+    stage: StageId,
+    history: Arc<EffectHistory>,
+    named: bool,
+    rows: u64,
+    sink: RebuildSink<C>,
+    dispatch: Dispatch,
+) -> Rebuilt
+where
+    C: SinkRole<LedgerWritten> + Clone + std::fmt::Debug + Send + Sync + 'static,
+{
+    let RebuildSink {
+        declaration,
+        role,
+        calls,
+    } = sink;
+    let journal = Arc::new(MemoryJournal::new(JournalOwner::stage(stage)));
     let registry = EffectPortRegistry::collect_from_declarations([&declaration])
         .unwrap()
         .into_run_registry();
@@ -1175,16 +1221,21 @@ async fn rebuild_rows(
         vec![declaration.runtime_projection()],
         Some(history),
     );
-    let stages = if named {
-        vec![ctx.stage.stage_id]
-    } else {
-        Vec::new()
-    };
+    let stage_id = ctx.stage.stage_id;
+    let stages = if named { vec![stage_id] } else { Vec::new() };
+    stage_mut(&mut ctx).flow_context = Some(
+        crate::stages::common::supervision::flow_context_factory::make_flow_context(
+            "ledger_flow",
+            "ledger_flow_id",
+            "ledger_sink",
+            stage_id,
+            obzenflow_core::event::context::StageType::Sink,
+        ),
+    );
     stage_mut(&mut ctx).runtime_execution = crate::execution::RuntimeExecution::new(
         crate::execution::RuntimeMode::Rebuild { stages },
         None,
     );
-    let role = perform(request).through(port);
     let boundary = match dispatch {
         Dispatch::PerInput => {
             return Rebuilt {
@@ -1255,6 +1306,164 @@ async fn rebuild_unnamed_sink_reaches_no_port() {
     let rebuilt = rebuild_rows(stage, history, false, (0, false), 3, same_row, grouped()).await;
     assert_eq!(rebuilt.calls.load(Ordering::SeqCst), 0);
     assert!(rebuilt.outcome.unwrap().iter().all(Result::is_ok));
+}
+
+fn replay_rejections(journal: &MemoryJournal<ChainEvent>) -> Vec<String> {
+    effect_records(journal)
+        .into_iter()
+        .filter_map(|record| match record.outcome {
+            EffectOutcomePayload::Failed {
+                cause: Some(cause), ..
+            } if cause.source.as_str() == "replay" => Some(cause.code.as_str().to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn assert_fourth_input_holds(rebuilt: &Rebuilt) {
+    let Err((index, error)) = &rebuilt.outcome else {
+        panic!("the fourth input holds the sink: {:?}", rebuilt.outcome);
+    };
+    assert_eq!(*index, 3);
+    assert!(error.is_held(), "{error:?}");
+    assert_eq!(rebuilt.calls.load(Ordering::SeqCst), 0);
+    assert!(replay_rejections(&rebuilt.journal).is_empty());
+}
+
+async fn in_doubt_writes(stage: StageId, settled: u64) -> Arc<EffectHistory> {
+    let journal = Arc::new(MemoryJournal::new(JournalOwner::stage(stage)));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let port = Port::to(CountWrites(calls.clone()));
+    let declaration = declaration_for::<Call<SinkWrite>, _>(&port);
+    let registry = EffectPortRegistry::collect_from_declarations([&declaration])
+        .unwrap()
+        .into_run_registry();
+    let ctx = ledger_context(
+        journal.clone(),
+        stage,
+        registry,
+        vec![declaration.runtime_projection()],
+        None,
+    );
+    let role = perform(|row: &LedgerWritten| SinkWrite { value: row.value }).through(port);
+    let mut group = Box::new(super::super::runtime::SinkGroup::new(
+        Arc::new(role.clone()),
+        test_allow_all_effect_boundary(),
+    ));
+    admit_ledger_rows(group.as_mut(), &ctx, stage, settled).await;
+    assert!(group.finish().await.unwrap().iter().all(Result::is_ok));
+    journal
+        .fail_group_prefixes
+        .lock()
+        .unwrap()
+        .push(super::super::history::SINK_OUTCOME_PREFIX.to_string());
+    let mut doubt = Box::new(super::super::runtime::SinkGroup::new(
+        Arc::new(role),
+        test_allow_all_effect_boundary(),
+    ));
+    doubt
+        .admit(EffectInvocationContext {
+            stage: ctx.stage.clone(),
+            input_seq: StageInputPosition(settled + 1),
+            parent: ledger_row(stage, settled + 1).into(),
+            backpressure_writer: ctx.backpressure_writer.clone(),
+            emit_enabled: false,
+            effect_boundary: None,
+        })
+        .await
+        .unwrap();
+    assert!(doubt.finish().await.is_err(), "the outcome group fails");
+    let first = effect_records(&journal)[0].cursor.clone();
+    let erased: Arc<dyn Journal<ChainEvent>> = journal.clone();
+    let mut histories = Vec::new();
+    for n in 1..=settled + 1 {
+        let cursor = EffectCursor::new(
+            first.recorded_flow_id.clone(),
+            first.stage_key.clone(),
+            n,
+            0_u32,
+        );
+        let history = super::super::history::current_cursor_history(&erased, &cursor)
+            .await
+            .unwrap();
+        histories.push((cursor, history));
+    }
+    Arc::new(
+        EffectHistory::from_cursor_histories_for_test(first.recorded_flow_id.clone(), histories)
+            .expect("index the recorded writes"),
+    )
+}
+
+#[tokio::test]
+async fn rebuild_unnamed_sink_miss_holds() {
+    for dispatch in dispatch_paths() {
+        let stage = StageId::new();
+        let history = recorded_register(stage, 3).await;
+        let rebuilt = rebuild_rows(stage, history, false, (0, false), 4, same_row, dispatch).await;
+        assert_fourth_input_holds(&rebuilt);
+    }
+}
+
+#[tokio::test]
+async fn rebuild_unnamed_sink_in_doubt_holds() {
+    for dispatch in dispatch_paths() {
+        let stage = StageId::new();
+        let history = in_doubt_writes(stage, 3).await;
+        let rebuilt = rebuild_writes(
+            stage,
+            history,
+            4,
+            |row| SinkWrite { value: row.value },
+            dispatch,
+        )
+        .await;
+        assert_fourth_input_holds(&rebuilt);
+    }
+}
+
+#[tokio::test]
+async fn rebuild_unnamed_sink_changed_request_rejected() {
+    for dispatch in dispatch_paths() {
+        let stage = StageId::new();
+        let history = recorded_register(stage, 3).await;
+        let settled = rebuild_rows(
+            stage,
+            history,
+            false,
+            (0, false),
+            3,
+            |row| RebuildRow {
+                value: row.value + 100,
+            },
+            dispatch.clone(),
+        )
+        .await;
+        assert!(settled.outcome.is_ok(), "{:?}", settled.outcome);
+        assert_eq!(settled.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            replay_rejections(&settled.journal),
+            vec!["request_differs"; 3]
+        );
+
+        let stage = StageId::new();
+        let history = in_doubt_writes(stage, 3).await;
+        let in_doubt = rebuild_writes(
+            stage,
+            history,
+            4,
+            |row| SinkWrite {
+                value: row.value + 100,
+            },
+            dispatch,
+        )
+        .await;
+        assert!(in_doubt.outcome.is_ok(), "{:?}", in_doubt.outcome);
+        assert_eq!(in_doubt.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            replay_rejections(&in_doubt.journal),
+            vec!["request_differs"; 4]
+        );
+    }
 }
 
 #[tokio::test]

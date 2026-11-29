@@ -72,9 +72,6 @@ pub struct PositionalRow {
     /// Present when the row carries `effect_provenance`. Compared only under
     /// `IdentityMode::Lineage`.
     pub identity: Option<EffectIdentity>,
-    /// A sink's call that replay refused, because this build's request
-    /// differs from the recorded call or the recording holds no call there.
-    /// Every one is a divergence, wherever it appears.
     #[serde(skip)]
     pub replay_rejection: bool,
 }

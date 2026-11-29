@@ -85,7 +85,6 @@ pub(crate) enum CatchUpAction {
 pub(crate) struct MarkerWriter {
     pub(crate) writer_id: WriterId,
     pub(crate) data_journal: Arc<dyn Journal<ChainEvent>>,
-    pub(crate) instrumentation: Arc<StageInstrumentation>,
     pub(crate) flow_context: FlowContext,
 }
 
@@ -98,6 +97,7 @@ pub(crate) struct CatchUpContext {
     stage_id: StageId,
     stage_key: StageKey,
     writer: Option<MarkerWriter>,
+    instrumentation: Arc<StageInstrumentation>,
     execution: RuntimeExecution,
     recorded: Recorded,
 }
@@ -160,22 +160,29 @@ impl CatchUpContext {
         let writer = MarkerWriter {
             writer_id: WriterId::from(stage_id),
             data_journal,
-            instrumentation,
             flow_context,
         };
-        Self::new(stage_id, stage_key, Some(writer), execution)
+        Self::new(
+            stage_id,
+            stage_key,
+            Some(writer),
+            instrumentation,
+            execution,
+        )
     }
 
     fn new(
         stage_id: StageId,
         stage_key: StageKey,
         writer: Option<MarkerWriter>,
+        instrumentation: Arc<StageInstrumentation>,
         execution: RuntimeExecution,
     ) -> Self {
         Self {
             stage_id,
             stage_key,
             writer,
+            instrumentation,
             execution,
             recorded: Recorded::Nothing,
         }
@@ -428,7 +435,7 @@ impl FsmAction for CatchUpAction {
                     marker.flow_context = writer.flow_context.clone();
                     super::output_committer::commit_control_output(
                         &writer.data_journal,
-                        &writer.instrumentation,
+                        &ctx.instrumentation,
                         marker,
                     )
                     .await
@@ -453,7 +460,11 @@ impl FsmAction for CatchUpAction {
                 Ok(())
             }
             Self::RetainShareEnd => {
-                crate::stages::common::stage_lifecycle::LifecycleResults::retain_share_end();
+                crate::stages::common::stage_lifecycle::LifecycleResults::retain_share_end(
+                    crate::metrics::instrumentation::snapshot_stage_accounting(
+                        &ctx.instrumentation,
+                    ),
+                );
                 Ok(())
             }
         }
@@ -691,12 +702,27 @@ pub(crate) mod test_support {
         execution: RuntimeExecution,
         journal: Option<Arc<RecordingJournal>>,
     ) -> CatchUpContext {
+        context_with(
+            stage_id,
+            stage_key,
+            execution,
+            journal,
+            Arc::new(StageInstrumentation::new()),
+        )
+    }
+
+    pub(crate) fn context_with(
+        stage_id: StageId,
+        stage_key: &str,
+        execution: RuntimeExecution,
+        journal: Option<Arc<RecordingJournal>>,
+        instrumentation: Arc<StageInstrumentation>,
+    ) -> CatchUpContext {
         let writer = journal.map(|journal| {
             let data_journal: Arc<dyn Journal<ChainEvent>> = journal;
             MarkerWriter {
                 writer_id: WriterId::from(stage_id),
                 data_journal,
-                instrumentation: Arc::new(StageInstrumentation::new()),
                 flow_context: super::super::flow_context_factory::make_flow_context(
                     "flow",
                     "flow_k",
@@ -706,7 +732,13 @@ pub(crate) mod test_support {
                 ),
             }
         });
-        CatchUpContext::new(stage_id, StageKey::from(stage_key), writer, execution)
+        CatchUpContext::new(
+            stage_id,
+            StageKey::from(stage_key),
+            writer,
+            instrumentation,
+            execution,
+        )
     }
 
     pub(crate) fn caught_up_through(generation: u64) -> ReaderFrontier {
@@ -723,7 +755,9 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{caught_up_through, context, open_at, RecordingJournal};
+    use super::test_support::{
+        caught_up_through, context, context_with, open_at, RecordingJournal,
+    };
     use super::*;
     use crate::effects::{ActionRow, RecordedAction};
     use obzenflow_core::event::payloads::effect_payload::{
@@ -1152,6 +1186,71 @@ mod tests {
                 "{kind:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn share_end_after_commit_captures_snapshot() {
+        use crate::metrics::instrumentation::snapshot_stage_accounting;
+        use crate::stages::common::stage_lifecycle::{
+            LifecyclePhase, LifecycleResults, StageMilestone,
+        };
+        use crate::supervised_base::publication::{self, PublicationScope};
+        use obzenflow_core::event::CausalFrontier;
+        let id = StageId::new();
+        let instrumentation = Arc::new(StageInstrumentation::new());
+        let execution = RuntimeExecution::new(
+            crate::execution::RuntimeMode::Rebuild { stages: vec![id] },
+            None,
+        );
+        let catch_up = CatchUpHandle::with_context(context_with(
+            id,
+            "case_register",
+            execution,
+            None,
+            instrumentation.clone(),
+        ));
+        let journal: Arc<dyn Journal<ChainEvent>> = RecordingJournal::new();
+        let results = LifecycleResults::new();
+        let owner = PublicationScope::new();
+        let record = results
+            .enter(owner.enter(async {
+                LifecycleResults::observe(
+                    &LifecyclePhase::Active,
+                    snapshot_stage_accounting(&instrumentation),
+                    None,
+                );
+                let record = publication::append(
+                    &journal,
+                    ChainEventFactory::data_event(
+                        WriterId::from(id),
+                        "test.case_row",
+                        std::num::NonZeroU32::MIN,
+                        serde_json::json!({}),
+                    ),
+                    Default::default(),
+                )
+                .await
+                .expect("the group commits");
+                instrumentation
+                    .events_processed_total
+                    .fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+                assert!(matches!(
+                    catch_up.send(input_end(EofKind::Natural)).await,
+                    CatchUpDisposition::Consumed
+                ));
+                record
+            }))
+            .await;
+        let retained = results
+            .current()
+            .milestone(StageMilestone::ShareEnded)
+            .expect("the share end is retained");
+        let written = CausalFrontier::from_record(&record).expect("an admitted record");
+        assert!(!written.clock().is_empty());
+        for (coordinate, counter) in &written.clock().clocks {
+            assert!(retained.snapshot.causal_context.clock().get(coordinate) >= *counter);
+        }
+        assert_eq!(retained.snapshot.accounting.events_processed_total, 2);
     }
 
     #[tokio::test]

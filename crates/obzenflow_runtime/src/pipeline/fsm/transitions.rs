@@ -15,7 +15,7 @@ use crate::pipeline::metrics::compute_flow_lifecycle_metrics;
 use crate::pipeline::termination::ExecutionOutcome;
 use crate::pipeline::FlowStopMode;
 use crate::stages::common::stage_handle::{
-    StageError, StageMilestone, STOP_REASON_RECORDING_ENDED, STOP_REASON_TIMEOUT,
+    StageAck, StageError, StageMilestone, STOP_REASON_RECORDING_ENDED, STOP_REASON_TIMEOUT,
 };
 use crate::stages::common::stage_lifecycle::{LifecycleExit, StageSnapshot};
 use crate::supervised_base::handler_supervised::SupervisorAction as H;
@@ -107,12 +107,20 @@ fn shares_progress(state: &S, ctx: &mut C) -> Vec<A> {
     actions
 }
 
+fn observe_report(ctx: &mut C, ack: &StageAck) -> Result<(), FsmError> {
+    if ctx.outstanding_children.contains(&ack.stage_id) {
+        return observe(ctx, ack.stage_id, &ack.snapshot);
+    }
+    publication::incorporate(&ack.snapshot.causal_context)
+        .map_err(|error| FsmError::HandlerError(error.to_string()))
+}
+
 pub(super) fn child_held<'a>(state: &'a S, event: &'a E, ctx: &'a mut C) -> Decision<'a> {
     Box::pin(async move {
         let E::ChildHeld(ack) = event else {
             return Err(invalid_input(state, event));
         };
-        observe(ctx, ack.stage_id, &ack.snapshot)?;
+        observe_report(ctx, ack)?;
         if let Some(shares) = ctx.shares.as_mut() {
             shares.hold(ack.stage_id);
         }
@@ -126,7 +134,7 @@ pub(super) fn child_share_ended<'a>(state: &'a S, event: &'a E, ctx: &'a mut C) 
         let E::ChildShareEnded(ack) = event else {
             return Err(invalid_input(state, event));
         };
-        observe(ctx, ack.stage_id, &ack.snapshot)?;
+        observe_report(ctx, ack)?;
         if let Some(shares) = ctx.shares.as_mut() {
             shares.end_share(ack.stage_id);
         }

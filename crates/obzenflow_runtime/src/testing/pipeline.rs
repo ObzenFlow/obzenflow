@@ -26,8 +26,10 @@ pub use crate::pipeline::tests::shutdown::{
     failure_during_graceful_stop_aborts_by_the_graceful_deadline,
     failure_remains_observable_while_child_cleanup_is_blocked,
     graceful_stop_racing_source_completion_is_not_a_failure,
+    pipeline_completed_rebuild_records_shares_reached,
     pipeline_hold_before_running_records_cancelled, pipeline_recording_ended_records_cancelled,
-    share_end_after_stop_publishes_evidence,
+    share_end_after_stop_publishes_evidence, share_report_after_exit_keeps_accounting,
+    share_report_after_exit_publishes_evidence,
     terminal_publication_is_owned_until_settlement_and_failure_is_retained,
 };
 pub use crate::pipeline::tests::startup::{

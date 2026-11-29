@@ -582,13 +582,15 @@ impl EffectsCore {
         self.halt.get_or_insert(halt).error()
     }
 
-    fn latch_recording_end(&mut self, cursor: EffectCursor) -> EffectError {
-        let halt = match self
-            .ctx
+    fn end_of_recording(&self) -> crate::execution::EndOfRecording {
+        self.ctx
             .stage
             .runtime_execution
             .end_of_recording(self.ctx.stage.stage_id)
-        {
+    }
+
+    fn latch_recording_end(&mut self, cursor: EffectCursor) -> EffectError {
+        let halt = match self.end_of_recording() {
             crate::execution::EndOfRecording::Stop => AuthoringHalt::RecordingEnded(cursor),
             crate::execution::EndOfRecording::Hold => AuthoringHalt::Held(cursor),
         };
@@ -1769,16 +1771,19 @@ impl EffectsCore {
                         started.descriptor_hash != descriptor_hash
                             || started.effect_type.as_str() != E::EFFECT_TYPE
                     });
-                    let code = if differs {
-                        "request_differs"
-                    } else {
-                        "no_recorded_call"
-                    };
-                    let result = self
-                        .record_replay_rejection(cursor, descriptor_hash, descriptor, code)
-                        .await;
-                    self.observe_effect_result(E::EFFECT_TYPE, &result);
-                    return result;
+                    if differs || self.end_of_recording() == crate::execution::EndOfRecording::Stop
+                    {
+                        let code = if differs {
+                            "request_differs"
+                        } else {
+                            "no_recorded_call"
+                        };
+                        let result = self
+                            .record_replay_rejection(cursor, descriptor_hash, descriptor, code)
+                            .await;
+                        self.observe_effect_result(E::EFFECT_TYPE, &result);
+                        return result;
+                    }
                 }
                 for started in &attempts {
                     if started.descriptor_hash != descriptor_hash
@@ -1858,7 +1863,9 @@ impl EffectsCore {
                 }
                 ActionPlan::Live => self.cross_before_live_action().await?,
                 ActionPlan::Unchecked | ActionPlan::Reproduce => {
-                    if self.rejects_in_replay() {
+                    if self.rejects_in_replay()
+                        && self.end_of_recording() == crate::execution::EndOfRecording::Stop
+                    {
                         let result = self
                             .record_replay_rejection(
                                 cursor,

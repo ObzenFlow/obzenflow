@@ -182,8 +182,7 @@ pub struct TallyOutput {
     pub positional: u64,
     pub counts_by_type: BTreeMap<String, u64>,
     pub eof: Vec<String>,
-    /// Calls replay refused, each a divergence even where order is uncertified.
-    pub replay_rejections: u64,
+    pub replay_rejections: BTreeMap<String, u64>,
 }
 
 pub fn tally_journal(
@@ -195,7 +194,9 @@ pub fn tally_journal(
             Some(ProjectedRow::Positional(row)) => {
                 out.positional += 1;
                 if row.replay_rejection {
-                    out.replay_rejections += 1;
+                    let compared = serde_json::to_string(&(&row.kind, &row.payload, &row.status))
+                        .unwrap_or_default();
+                    *out.replay_rejections.entry(compared).or_insert(0) += 1;
                 }
                 let key = match &row.kind {
                     RowKind::Payload { event_type, .. } => event_type.clone(),

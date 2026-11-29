@@ -98,6 +98,21 @@ async fn share_end_after_stop_publishes_evidence() {
 }
 
 #[tokio::test]
+async fn share_report_after_exit_publishes_evidence() {
+    pipeline::share_report_after_exit_publishes_evidence(journals).await;
+}
+
+#[tokio::test]
+async fn share_report_after_exit_keeps_accounting() {
+    pipeline::share_report_after_exit_keeps_accounting(journals).await;
+}
+
+#[tokio::test]
+async fn pipeline_completed_rebuild_records_shares_reached() {
+    pipeline::pipeline_completed_rebuild_records_shares_reached(journals).await;
+}
+
+#[tokio::test]
 async fn failure_during_graceful_stop_aborts_by_the_graceful_deadline() {
     pipeline::failure_during_graceful_stop_aborts_by_the_graceful_deadline(journals).await;
 }

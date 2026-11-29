@@ -6427,6 +6427,78 @@ async fn changed_sink_request_replay_continues() {
 }
 
 #[tokio::test]
+async fn replay_sink_miss_returns_rejection() {
+    let stage_id = StageId::new();
+    let journal = Arc::new(MemoryJournal::new(JournalOwner::stage(stage_id)));
+    let mut live = EffectsCore::new(invocation_context(
+        journal.clone(),
+        parent_envelope(WriterId::from(stage_id)),
+        None,
+    ));
+    live.perform(CountingEffect {
+        binding: bound(),
+        value: 1,
+        label: "recorded",
+        calls: Arc::new(AtomicUsize::new(0)),
+    })
+    .await
+    .expect("live effect should succeed");
+    let records = effect_records(&journal);
+    let history = Arc::new(
+        EffectHistory::from_records(records[0].cursor.recorded_flow_id.clone(), records)
+            .expect("history should index"),
+    );
+    let replay_journal = Arc::new(MemoryJournal::new(JournalOwner::stage(stage_id)));
+    let mut ctx = invocation_context(
+        replay_journal.clone(),
+        parent_envelope(WriterId::from(stage_id)),
+        Some(history),
+    );
+    let stage = stage_mut(&mut ctx);
+    stage.flow_context = Some(
+        crate::stages::common::supervision::flow_context_factory::make_flow_context(
+            "effect_flow",
+            "effect_flow_id",
+            "effect_stage",
+            stage.stage_id,
+            StageType::Sink,
+        ),
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut replay = EffectsCore::new(ctx);
+    replay
+        .perform(CountingEffect {
+            binding: bound(),
+            value: 1,
+            label: "recorded",
+            calls: calls.clone(),
+        })
+        .await
+        .expect("the recorded call reproduces");
+
+    let error = replay
+        .perform(CountingEffect {
+            binding: bound(),
+            value: 2,
+            label: "unrecorded",
+            calls: calls.clone(),
+        })
+        .await
+        .expect_err("an unrecorded sink call settles as a replay rejection");
+
+    assert!(
+        matches!(
+            &error,
+            EffectError::BoundaryRejected { rejected_by, code, .. }
+                if rejected_by.as_str() == "replay" && code.as_str() == "no_recorded_call"
+        ),
+        "{error:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(replay.authoring_halt_fatal().is_none());
+}
+
+#[tokio::test]
 async fn conflicting_archived_and_current_terminals_refuse_whatever_the_handler_does() {
     let stage_id = StageId::new();
     let journal = Arc::new(MemoryJournal::new(JournalOwner::stage(stage_id)));

@@ -598,7 +598,7 @@ impl StageResourcesBuilder {
             (Some(_), _) => RuntimeMode::Replay,
         };
         let flow_runtime_execution =
-            RuntimeExecution::new(runtime_mode.clone(), self.replay_archive.clone());
+            RuntimeExecution::new(runtime_mode, self.replay_archive.clone());
 
         // Build stage resources for each stage
         let mut stage_resources = HashMap::new();
@@ -891,10 +891,7 @@ impl StageResourcesBuilder {
                 upstream_subscription_factory.recorded = Some(RecordedSubscription {
                     stage_key: stage_info.name.clone(),
                     archive: flow_runtime_execution.archive_for_io().cloned(),
-                    after: match runtime_mode {
-                        RuntimeMode::Replay | RuntimeMode::Rebuild { .. } => AfterRecord::Canonical,
-                        RuntimeMode::Live | RuntimeMode::Resume => AfterRecord::Record,
-                    },
+                    after: flow_runtime_execution.after_recorded_fan_in(),
                 });
             }
 

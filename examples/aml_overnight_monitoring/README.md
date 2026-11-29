@@ -34,6 +34,14 @@ cargo run -p obzenflow --example aml_overnight_monitoring -- \
   --replay-from <archive> --verify
 ```
 
+Rebuild the case register of a run from its archive. The rebuild writes
+`target/aml-cases.csv` again and calls neither simulated system:
+
+```sh
+cargo run -p obzenflow --example aml_overnight_monitoring -- \
+  --rebuild-from <archive> --stage case_register
+```
+
 ## A bad night and unreadable replies
 
 Each of two configurations changes one setting. The bad night reads a copy of

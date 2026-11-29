@@ -22,7 +22,7 @@ use obzenflow_core::journal::archive_actions::ArchiveOverrides;
 use obzenflow_core::journal::ArchiveStatus;
 use obzenflow_core::{MiddlewareExecutionScope, ReaderGeneration, StageId};
 
-use crate::messaging::upstream_subscription::StageInputPosition;
+use crate::messaging::upstream_subscription::{AfterRecord, StageInputPosition};
 use obzenflow_core::journal::archive::ReplayArchive;
 
 /// The operator's run verb. This is the only input that picks a strategy.
@@ -205,6 +205,11 @@ pub trait ExecutionStrategy: std::fmt::Debug + Send + Sync {
     fn input_end_check(&self, _stage: StageId) -> InputEndCheck {
         InputEndCheck::NoShare
     }
+    /// `after_recorded_fan_in` tells what a recorded fan-in does after it follows
+    /// each archived row.
+    fn after_recorded_fan_in(&self) -> AfterRecord {
+        AfterRecord::Record
+    }
     /// Whether a durable Start without a terminal authorizes a new
     /// at-least-once attempt; otherwise the recording ends there.
     fn in_doubt_authorizes_attempt(&self) -> bool;
@@ -306,6 +311,9 @@ impl ExecutionStrategy for Replay {
             }
         }
     }
+    fn after_recorded_fan_in(&self) -> AfterRecord {
+        AfterRecord::Canonical
+    }
     fn in_doubt_authorizes_attempt(&self) -> bool {
         false
     }
@@ -355,6 +363,9 @@ impl ExecutionStrategy for Rebuild {
         } else {
             InputEndCheck::NoShare
         }
+    }
+    fn after_recorded_fan_in(&self) -> AfterRecord {
+        AfterRecord::Canonical
     }
     fn in_doubt_authorizes_attempt(&self) -> bool {
         false
@@ -794,6 +805,12 @@ impl RuntimeExecution {
         self.strategy.input_end_check(stage)
     }
 
+    /// `after_recorded_fan_in` tells what a recorded fan-in does after it follows
+    /// each archived row.
+    pub fn after_recorded_fan_in(&self) -> AfterRecord {
+        self.strategy.after_recorded_fan_in()
+    }
+
     /// Whether an in-doubt attempt authorizes a new at-least-once attempt.
     pub fn in_doubt_authorizes_attempt(&self) -> bool {
         self.strategy.in_doubt_authorizes_attempt()
@@ -1129,6 +1146,31 @@ mod tests {
         );
         for stage in [named, other] {
             assert_eq!(execution.end_of_recording(stage), EndOfRecording::Hold);
+        }
+    }
+
+    #[test]
+    fn rebuild_recorded_fan_in_returns_canonical() {
+        for execution in [
+            RuntimeExecution::new(RuntimeMode::Replay, None),
+            RuntimeExecution::new(
+                RuntimeMode::Rebuild {
+                    stages: vec![StageId::new()],
+                },
+                None,
+            ),
+        ] {
+            assert_eq!(execution.after_recorded_fan_in(), AfterRecord::Canonical);
+        }
+    }
+
+    #[test]
+    fn resume_recorded_fan_in_returns_record() {
+        for execution in [
+            RuntimeExecution::new(RuntimeMode::Live, None),
+            RuntimeExecution::resume_for_test(ReaderGeneration(1)),
+        ] {
+            assert_eq!(execution.after_recorded_fan_in(), AfterRecord::Record);
         }
     }
 

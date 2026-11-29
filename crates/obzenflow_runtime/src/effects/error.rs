@@ -349,10 +349,8 @@ impl EffectError {
     /// system, because its request differs from the recording or the
     /// recording holds no call there.
     pub fn is_replay_rejection(&self) -> bool {
-        matches!(
-            self,
-            EffectError::BoundaryRejected { rejected_by, .. } if rejected_by.as_str() == "replay"
-        )
+        self.failure_cause()
+            .is_some_and(|cause| cause.source.as_str() == "replay")
     }
 
     /// `is_definite_no` returns true if the failure shows that the dependency did
@@ -706,6 +704,19 @@ mod tests {
             message: "provider".to_string(),
             retry: RetryDisposition::NotRetryable,
         }
+    }
+
+    #[test]
+    fn reproduced_replay_rejection_recognized() {
+        let live = EffectError::BoundaryRejected {
+            rejected_by: EffectFailureSource::new("replay"),
+            code: EffectFailureCode::new("request_differs"),
+            message: "this build's request differs from the recorded call".to_string(),
+            retry: RetryDisposition::NotRetryable,
+        };
+        assert!(live.is_replay_rejection());
+        assert!(replayed(&live).is_replay_rejection());
+        assert!(!replayed(&dependency("request_differs")).is_replay_rejection());
     }
 
     #[test]

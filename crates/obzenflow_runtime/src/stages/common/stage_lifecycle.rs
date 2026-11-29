@@ -26,6 +26,15 @@ pub struct StageSnapshot {
     pub causal_context: CausalFrontier,
 }
 
+impl StageSnapshot {
+    fn current(accounting: ExecutionAccounting) -> Self {
+        Self {
+            accounting: Box::new(accounting),
+            causal_context: publication::capture(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MilestoneAck {
     pub milestone: StageMilestone,
@@ -166,10 +175,7 @@ impl LifecycleResults {
         accounting: ExecutionAccounting,
         failure: Option<StageError>,
     ) {
-        let snapshot = StageSnapshot {
-            accounting: Box::new(accounting),
-            causal_context: publication::capture(),
-        };
+        let snapshot = StageSnapshot::current(accounting);
         let observed = CURRENT.try_with(|owner| {
             owner.tx.send_modify(|results| {
                 results.snapshot = snapshot.clone();
@@ -233,10 +239,10 @@ impl LifecycleResults {
         }
     }
 
-    pub(crate) fn retain_share_end() {
+    pub(crate) fn retain_share_end(accounting: ExecutionAccounting) {
+        let snapshot = StageSnapshot::current(accounting);
         let retained = CURRENT.try_with(|owner| {
             owner.tx.send_modify(|results| {
-                let snapshot = results.snapshot.clone();
                 results.share_ended.get_or_insert(MilestoneAck {
                     milestone: StageMilestone::ShareEnded,
                     snapshot,
