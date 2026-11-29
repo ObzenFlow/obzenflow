@@ -18,7 +18,7 @@ use obzenflow_core::{FlowId, WriterId};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use obzenflow_core::journal::archive_actions::ArchiveOverrides;
+use obzenflow_core::journal::archive_actions::{ArchiveOverrides, ReplayVerb};
 use obzenflow_core::journal::ArchiveStatus;
 use obzenflow_core::{MiddlewareExecutionScope, ReaderGeneration, StageId};
 
@@ -41,6 +41,28 @@ pub enum RuntimeMode {
     /// `Rebuild` reconstructs a recording and writes again only to the
     /// destinations of the sink stages in `stages`.
     Rebuild { stages: Vec<StageId> },
+}
+
+impl RuntimeMode {
+    /// `selected` returns the mode that the run verb `verb` and the opened archive
+    /// `archive` select. A rebuild names the sink stages that `rebuild_stages`
+    /// returns. When a verb has no opened archive, `selected` returns that verb as
+    /// the error.
+    pub fn selected(
+        verb: Option<ReplayVerb>,
+        archive: Option<&Arc<dyn ReplayArchive>>,
+        rebuild_stages: impl FnOnce() -> Vec<StageId>,
+    ) -> Result<Self, ReplayVerb> {
+        match (archive, verb) {
+            (None, Some(verb)) => Err(verb),
+            (None, None) => Ok(Self::Live),
+            (Some(_), Some(ReplayVerb::Resume)) => Ok(Self::Resume),
+            (Some(_), Some(ReplayVerb::Rebuild)) => Ok(Self::Rebuild {
+                stages: rebuild_stages(),
+            }),
+            (Some(_), Some(ReplayVerb::Replay) | None) => Ok(Self::Replay),
+        }
+    }
 }
 
 /// A positioned point of execution: a stage plus the merged delivery rank of
@@ -144,6 +166,19 @@ pub enum InputEndCheck {
     Settled,
 }
 
+/// `BindingSource` tells where a stage takes the configured values that enter
+/// the identity of its calls, such as the model of an AI stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindingSource {
+    /// Each call takes the value that the archive recorded.
+    Recorded,
+    /// A call with history keeps the value that the archive recorded, and a new
+    /// call takes the value of the configuration.
+    Kept,
+    /// Each call takes the value of the configuration.
+    Configured,
+}
+
 /// `StageRecording` tells whether a stage's recording continues past a cursor
 /// that holds no recorded attempt, or ended before that cursor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,6 +244,11 @@ pub trait ExecutionStrategy: std::fmt::Debug + Send + Sync {
     /// each archived row.
     fn after_recorded_fan_in(&self) -> AfterRecord {
         AfterRecord::Record
+    }
+    /// `binding_source` tells where the stages take the configured values that
+    /// enter the identity of their calls.
+    fn binding_source(&self) -> BindingSource {
+        BindingSource::Configured
     }
     /// Whether a durable Start without a terminal authorizes a new
     /// at-least-once attempt; otherwise the recording ends there.
@@ -314,6 +354,9 @@ impl ExecutionStrategy for Replay {
     fn after_recorded_fan_in(&self) -> AfterRecord {
         AfterRecord::Canonical
     }
+    fn binding_source(&self) -> BindingSource {
+        BindingSource::Recorded
+    }
     fn in_doubt_authorizes_attempt(&self) -> bool {
         false
     }
@@ -366,6 +409,9 @@ impl ExecutionStrategy for Rebuild {
     }
     fn after_recorded_fan_in(&self) -> AfterRecord {
         AfterRecord::Canonical
+    }
+    fn binding_source(&self) -> BindingSource {
+        BindingSource::Recorded
     }
     fn in_doubt_authorizes_attempt(&self) -> bool {
         false
@@ -494,6 +540,9 @@ struct Resume {
 }
 
 impl ExecutionStrategy for Resume {
+    fn binding_source(&self) -> BindingSource {
+        BindingSource::Kept
+    }
     fn scope_at(&self, at: ExecutionPosition) -> MiddlewareExecutionScope {
         if self.state.stage_is_live(at.stage_id) {
             return MiddlewareExecutionScope::LiveHandler;
@@ -809,6 +858,12 @@ impl RuntimeExecution {
     /// each archived row.
     pub fn after_recorded_fan_in(&self) -> AfterRecord {
         self.strategy.after_recorded_fan_in()
+    }
+
+    /// `binding_source` tells where the stages take the configured values that
+    /// enter the identity of their calls.
+    pub fn binding_source(&self) -> BindingSource {
+        self.strategy.binding_source()
     }
 
     /// Whether an in-doubt attempt authorizes a new at-least-once attempt.
@@ -1172,6 +1227,45 @@ mod tests {
         ] {
             assert_eq!(execution.after_recorded_fan_in(), AfterRecord::Record);
         }
+    }
+
+    #[test]
+    fn rebuild_binding_source_returns_recorded() {
+        for execution in [
+            RuntimeExecution::new(RuntimeMode::Replay, None),
+            RuntimeExecution::new(
+                RuntimeMode::Rebuild {
+                    stages: vec![StageId::new()],
+                },
+                None,
+            ),
+        ] {
+            assert_eq!(execution.binding_source(), BindingSource::Recorded);
+        }
+    }
+
+    #[test]
+    fn resume_binding_source_returns_kept() {
+        assert_eq!(
+            RuntimeExecution::resume_for_test(ReaderGeneration(1)).binding_source(),
+            BindingSource::Kept
+        );
+    }
+
+    #[test]
+    fn live_binding_source_returns_configured() {
+        assert_eq!(
+            RuntimeExecution::new(RuntimeMode::Live, None).binding_source(),
+            BindingSource::Configured
+        );
+    }
+
+    #[test]
+    fn mode_selection_without_archive_fails() {
+        assert_eq!(
+            RuntimeMode::selected(Some(ReplayVerb::Rebuild), None, Vec::new),
+            Err(ReplayVerb::Rebuild)
+        );
     }
 
     #[test]

@@ -162,6 +162,24 @@ impl FlowEffectiveConfig {
         }
     }
 
+    /// `rebuild_permission_for` returns the permission that the configuration gives
+    /// a rebuild of the sink stage `stage`. A stage with no value is `Refused`.
+    pub fn rebuild_permission_for(
+        &self,
+        stage: &StageKey,
+    ) -> obzenflow_core::journal::archive_actions::RebuildPermission {
+        use obzenflow_core::journal::archive_actions::RebuildPermission;
+        self.get(
+            super::REBUILD_KEY,
+            &ConfigScope::Stage {
+                stage: stage.clone(),
+            },
+        )
+        .and_then(|resolved| resolved.value.as_text())
+        .and_then(RebuildPermission::from_token)
+        .unwrap_or(RebuildPermission::Refused)
+    }
+
     pub fn cycle_max_iterations(&self) -> u64 {
         self.u64_at("runtime.cycle_max_iterations", &ConfigScope::Flow)
             .expect("registry default guarantees cycle_max_iterations")
@@ -530,6 +548,55 @@ mod tests {
         assert_eq!(docs[1].scope, "stage:sink");
         assert_eq!(docs[1].value, serde_json::json!(7));
         assert_eq!(docs[1].source, "file");
+    }
+
+    fn rebuild_candidate(stage: &str) -> ResolvedRuntimeConfig {
+        let mut set = CandidateSet::default();
+        set.admit(ScopedCandidate {
+            key_path: crate::runtime_config::REBUILD_KEY.to_string(),
+            address: ConfigScope::stage(stage).into(),
+            source: ConfigSource::File,
+            value: ConfigValue::Text("allowed".into()),
+        })
+        .unwrap();
+        ResolvedRuntimeConfig::new(set)
+    }
+
+    #[test]
+    fn rebuild_permission_override_returns_allowed() {
+        use obzenflow_core::journal::archive_actions::RebuildPermission;
+        let mut ctx = two_stage_ctx();
+        for stage in ["src", "sink"] {
+            ctx.dsl
+                .declare_stage_consumption(crate::runtime_config::REBUILD_KEY, stage);
+        }
+        let effective = materialize_flow_config(&rebuild_candidate("sink"), ctx).unwrap();
+        assert_eq!(
+            effective.rebuild_permission_for(&StageKey::from("sink")),
+            RebuildPermission::Allowed
+        );
+        assert_eq!(
+            effective.rebuild_permission_for(&StageKey::from("src")),
+            RebuildPermission::Refused
+        );
+    }
+
+    #[test]
+    fn rebuild_on_unattached_stage_refused() {
+        let mut ctx = two_stage_ctx();
+        ctx.dsl
+            .declare_stage_consumption(crate::runtime_config::REBUILD_KEY, "sink");
+        let error = materialize_flow_config(&rebuild_candidate("src"), ctx).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                crate::runtime_config::ConfigResolveError::UnattachedStageConsumer {
+                    key_path,
+                    stage,
+                } if key_path == crate::runtime_config::REBUILD_KEY && stage == "src"
+            ),
+            "{error:?}"
+        );
     }
 
     #[test]

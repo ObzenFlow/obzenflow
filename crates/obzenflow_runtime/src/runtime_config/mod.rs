@@ -55,4 +55,5 @@ pub use schema::{
 };
 
 pub const SINK_BATCH_SIZE: &str = "runtime.sink_batches.size";
+pub const REBUILD_KEY: &str = "runtime.rebuild";
 pub const SINK_BATCH_MAX_WAIT_MS: &str = "runtime.sink_batches.max_wait_ms";

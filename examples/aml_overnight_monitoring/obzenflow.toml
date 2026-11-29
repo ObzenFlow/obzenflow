@@ -6,6 +6,10 @@ stall_timeout_ms = 30000
 [runtime.backpressure.stages.daily_profile.edges.alerts]
 mode = "track"
 
+# The journal can rebuild the case register, so a rebuild can write to it.
+[runtime.stages.case_register]
+rebuild = "allowed"
+
 [app]
 account_history = "examples/aml_overnight_monitoring/fixtures/account-history.csv"
 transactions = "examples/aml_overnight_monitoring/fixtures/transactions.csv"

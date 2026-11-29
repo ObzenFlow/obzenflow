@@ -99,6 +99,50 @@ pub struct FlowEvidence {
     /// Each source's declared continuation, by stage key.
     pub sources: Vec<(String, SourceContinuation)>,
     pub guarantees: Vec<(String, Vec<EffectGuarantee>)>,
+    pub rebuild_permissions: Vec<(String, RebuildPermission)>,
+}
+
+impl FlowEvidence {
+    fn rebuild_permission(&self, stage: &str) -> RebuildPermission {
+        self.rebuild_permissions
+            .iter()
+            .find(|(stage_key, _)| stage_key == stage)
+            .map_or(RebuildPermission::Refused, |(_, permission)| *permission)
+    }
+}
+
+/// `RebuildPermission` tells if a rebuild can write to the destination of a sink
+/// stage. The configuration of the flow sets it for each sink stage, and a sink
+/// stage that the configuration does not list is `Refused`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RebuildPermission {
+    /// A rebuild does not write to the destination of the stage.
+    Refused,
+    /// The journal can rebuild the destination of the stage, so a rebuild can
+    /// write to it.
+    Allowed,
+}
+
+impl RebuildPermission {
+    /// `as_token` returns the configuration value of the permission.
+    pub const fn as_token(self) -> &'static str {
+        match self {
+            Self::Refused => "refused",
+            Self::Allowed => "allowed",
+        }
+    }
+
+    /// `TOKENS` contains the configuration value of each permission.
+    pub const TOKENS: &'static [&'static str] =
+        &[Self::Refused.as_token(), Self::Allowed.as_token()];
+
+    /// `from_token` returns the permission that a configuration value names, or
+    /// `None` when the value names no permission.
+    pub fn from_token(token: &str) -> Option<Self> {
+        [Self::Refused, Self::Allowed]
+            .into_iter()
+            .find(|permission| permission.as_token() == token)
+    }
 }
 
 /// The operator's overrides for one command.
@@ -156,13 +200,15 @@ pub enum DestinationRefusal {
     /// In this build, no port method of the stage declares a guarantee.
     UndeclaredGuarantee,
     /// In this build, the port method of the stage has the guarantee `guarantee`,
-    /// which is not [`EffectGuarantee::ExactlyOnceIdempotent`].
+    /// which forbids a second call.
     Declares { guarantee: EffectGuarantee },
     /// The history of the run recorded no guarantee for the stage.
     UnrecordedGuarantee,
     /// The history of the run recorded the calls of the stage with `guarantee`,
-    /// which is not [`EffectGuarantee::ExactlyOnceIdempotent`].
+    /// which forbids a second call.
     Recorded { guarantee: EffectGuarantee },
+    /// The configuration of the flow does not allow a rebuild of the stage.
+    NotAllowed,
 }
 
 impl ArchiveRefusal {
@@ -316,11 +362,11 @@ fn listed_guarantees(
     listed
 }
 
-fn not_idempotent(listed: &[EffectGuarantee]) -> Option<EffectGuarantee> {
+fn forbids_repeat(listed: &[EffectGuarantee]) -> Option<EffectGuarantee> {
     listed
         .iter()
         .copied()
-        .find(|guarantee| *guarantee != EffectGuarantee::ExactlyOnceIdempotent)
+        .find(|guarantee| *guarantee == EffectGuarantee::AtMostOnce)
 }
 
 fn destination_refusals(
@@ -340,14 +386,16 @@ fn destination_refusals(
                 DestinationRefusal::Unrecorded
             } else if declared.is_empty() {
                 DestinationRefusal::UndeclaredGuarantee
-            } else if let Some(guarantee) = not_idempotent(&declared) {
+            } else if let Some(guarantee) = forbids_repeat(&declared) {
                 DestinationRefusal::Declares { guarantee }
             } else if recorded.is_empty() {
                 DestinationRefusal::UnrecordedGuarantee
+            } else if let Some(guarantee) = forbids_repeat(&recorded) {
+                DestinationRefusal::Recorded { guarantee }
+            } else if flow.rebuild_permission(stage) == RebuildPermission::Refused {
+                DestinationRefusal::NotAllowed
             } else {
-                DestinationRefusal::Recorded {
-                    guarantee: not_idempotent(&recorded)?,
-                }
+                return None;
             };
             Some((stage.clone(), refusal))
         })
@@ -363,30 +411,9 @@ fn quoted_list(names: &[String]) -> String {
     }
 }
 
-const REBUILD_RULE: &str = "A rebuild calls again only an exactly_once port method that \
-                            takes no idempotency key. ObzenFlow checks the method in this build \
-                            and in the history of the run.";
-
-fn declared_cause(guarantee: EffectGuarantee) -> String {
-    match guarantee {
-        EffectGuarantee::ExactlyOnceKeyed => "its port method takes an idempotency key".into(),
-        EffectGuarantee::ExactlyOnceTransactional => "its port method takes a commit handle".into(),
-        other => format!("its port method declares {other}"),
-    }
-}
-
-fn recorded_cause(run: &Path, guarantee: EffectGuarantee) -> String {
-    let history = format!("the history of {} recorded its calls", run.display());
-    match guarantee {
-        EffectGuarantee::ExactlyOnceKeyed => {
-            format!("{history} through a port method that takes an idempotency key")
-        }
-        EffectGuarantee::ExactlyOnceTransactional => {
-            format!("{history} through a port method that takes a commit handle")
-        }
-        other => format!("{history} with the guarantee {other}"),
-    }
-}
+const REBUILD_RULE: &str = "A rebuild calls the port method again, so its guarantee must allow \
+                            a second call. The guarantee at_most_once does not. ObzenFlow checks \
+                            the method in this build and in the history of the run.";
 
 fn destinations_refusal(
     run: &Path,
@@ -409,15 +436,27 @@ fn destinations_refusal(
                         run.display()
                     )
                 }
+                DestinationRefusal::NotAllowed => {
+                    return format!(
+                        "ObzenFlow cannot rebuild '{stage}' from {}, because the configuration \
+                         of the flow does not allow a rebuild of '{stage}'.",
+                        run.display()
+                    )
+                }
                 DestinationRefusal::UndeclaredGuarantee => {
                     "no port method of the stage declares a guarantee in this build".to_string()
                 }
-                DestinationRefusal::Declares { guarantee } => declared_cause(*guarantee),
+                DestinationRefusal::Declares { guarantee } => {
+                    format!("its port method declares {guarantee}")
+                }
                 DestinationRefusal::UnrecordedGuarantee => format!(
                     "the history of {} recorded no guarantee for the stage",
                     run.display()
                 ),
-                DestinationRefusal::Recorded { guarantee } => recorded_cause(run, *guarantee),
+                DestinationRefusal::Recorded { guarantee } => format!(
+                    "the history of {} recorded its calls with the guarantee {guarantee}",
+                    run.display()
+                ),
             };
             format!(
                 "ObzenFlow cannot rebuild '{stage}' from {}, because {cause}. {REBUILD_RULE}",
@@ -526,6 +565,10 @@ mod tests {
                     "totals_report".to_string(),
                     vec![EffectGuarantee::AtLeastOnce],
                 ),
+            ],
+            rebuild_permissions: vec![
+                ("case_register".to_string(), RebuildPermission::Allowed),
+                ("totals_report".to_string(), RebuildPermission::Allowed),
             ],
         }
     }
@@ -885,39 +928,23 @@ mod tests {
                 "case_register".to_string(),
                 vec![EffectGuarantee::AtMostOnce],
             )],
+            rebuild_permissions: Vec::new(),
             ..safe_flow()
         };
         let refusal = rebuilt(&done, &flow, &["case_register"]).unwrap_err();
         assert_eq!(
             refusal.to_string(),
             "ObzenFlow cannot rebuild 'case_register' from /runs/r1, because its port method \
-             declares at_most_once. A rebuild calls again only an exactly_once port method \
-             that takes no idempotency key. ObzenFlow checks the method in this build and in the \
-             history of the run."
+             declares at_most_once. A rebuild calls the port method again, so its guarantee must \
+             allow a second call. The guarantee at_most_once does not. ObzenFlow checks the \
+             method in this build and in the history of the run."
         );
     }
 
     #[test]
-    fn rebuild_declared_at_least_once_refused() {
+    fn rebuild_allowed_at_least_once_admitted() {
         let done = archive(ArchiveStatus::Completed, finished());
-        let refusal = rebuilt(&done, &safe_flow(), &["totals_report"]).unwrap_err();
-        assert!(matches!(
-            refusal,
-            ArchiveRefusal::Destinations { ref refusals, .. }
-                if refusals == &[(
-                    "totals_report".to_string(),
-                    DestinationRefusal::Declares {
-                        guarantee: EffectGuarantee::AtLeastOnce,
-                    },
-                )]
-        ));
-        assert_eq!(
-            refusal.to_string(),
-            "ObzenFlow cannot rebuild 'totals_report' from /runs/r1, because its port method \
-             declares at_least_once. A rebuild calls again only an exactly_once port method \
-             that takes no idempotency key. ObzenFlow checks the method in this build and in the \
-             history of the run."
-        );
+        assert_eq!(rebuilt(&done, &safe_flow(), &["totals_report"]), Ok(None));
     }
 
     #[test]
@@ -931,86 +958,50 @@ mod tests {
         assert_eq!(
             refusal.to_string(),
             "ObzenFlow cannot rebuild 'case_register' from /runs/r1, because the history of \
-             /runs/r1 recorded its calls with the guarantee at_most_once. A rebuild calls again only \
-             an exactly_once port method that takes no idempotency key. ObzenFlow checks the \
-             method in this build and in the history of the run."
+             /runs/r1 recorded its calls with the guarantee at_most_once. A rebuild calls the \
+             port method again, so its guarantee must allow a second call. The guarantee \
+             at_most_once does not. ObzenFlow checks the method in this build and in the history \
+             of the run."
         );
     }
 
     #[test]
-    fn rebuild_declared_keyed_refused() {
+    fn rebuild_allowed_exactly_once_forms_admitted() {
+        for guarantee in [
+            EffectGuarantee::ExactlyOnceKeyed,
+            EffectGuarantee::ExactlyOnceTransactional,
+        ] {
+            let mut done = archive(ArchiveStatus::Completed, finished());
+            done.guarantees = vec![("case_register".to_string(), vec![guarantee])];
+            let flow = FlowEvidence {
+                guarantees: done.guarantees.clone(),
+                ..safe_flow()
+            };
+            assert_eq!(
+                rebuilt(&done, &flow, &["case_register"]),
+                Ok(None),
+                "{guarantee}"
+            );
+        }
+    }
+
+    #[test]
+    fn rebuild_stage_not_allowed_refused() {
         let done = archive(ArchiveStatus::Completed, finished());
         let flow = FlowEvidence {
-            guarantees: vec![(
-                "case_register".to_string(),
-                vec![EffectGuarantee::ExactlyOnceKeyed],
-            )],
+            rebuild_permissions: vec![("totals_report".to_string(), RebuildPermission::Refused)],
             ..safe_flow()
         };
-        let refusal = rebuilt(&done, &flow, &["case_register"]).unwrap_err();
+        let refusal = rebuilt(&done, &flow, &["totals_report"]).unwrap_err();
         assert!(matches!(
             refusal,
             ArchiveRefusal::Destinations { ref refusals, .. }
-                if refusals == &[(
-                    "case_register".to_string(),
-                    DestinationRefusal::Declares {
-                        guarantee: EffectGuarantee::ExactlyOnceKeyed,
-                    },
-                )]
+                if refusals == &[("totals_report".to_string(), DestinationRefusal::NotAllowed)]
         ));
         assert_eq!(
             refusal.to_string(),
-            "ObzenFlow cannot rebuild 'case_register' from /runs/r1, because its port method \
-             takes an idempotency key. A rebuild calls again only an exactly_once port method \
-             that takes no idempotency key. ObzenFlow checks the method in this build and in the \
-             history of the run."
-        );
-    }
-
-    #[test]
-    fn rebuild_recorded_keyed_refused() {
-        let mut done = archive(ArchiveStatus::Completed, finished());
-        done.guarantees = vec![(
-            "case_register".to_string(),
-            vec![EffectGuarantee::ExactlyOnceKeyed],
-        )];
-        let refusal = rebuilt(&done, &safe_flow(), &["case_register"]).unwrap_err();
-        assert!(matches!(
-            refusal,
-            ArchiveRefusal::Destinations { ref refusals, .. }
-                if refusals == &[(
-                    "case_register".to_string(),
-                    DestinationRefusal::Recorded {
-                        guarantee: EffectGuarantee::ExactlyOnceKeyed,
-                    },
-                )]
-        ));
-        assert_eq!(
-            refusal.to_string(),
-            "ObzenFlow cannot rebuild 'case_register' from /runs/r1, because the history of \
-             /runs/r1 recorded its calls through a port method that takes an idempotency key. A \
-             rebuild calls again only an exactly_once port method that takes no idempotency key. \
-             ObzenFlow checks the method in this build and in the history of the run."
-        );
-    }
-
-    #[test]
-    fn rebuild_declared_transactional_refused() {
-        let done = archive(ArchiveStatus::Completed, finished());
-        let flow = FlowEvidence {
-            guarantees: vec![(
-                "case_register".to_string(),
-                vec![EffectGuarantee::ExactlyOnceTransactional],
-            )],
-            ..safe_flow()
-        };
-        let refusal = rebuilt(&done, &flow, &["case_register"]).unwrap_err();
-        assert_eq!(
-            refusal.to_string(),
-            "ObzenFlow cannot rebuild 'case_register' from /runs/r1, because its port method \
-             takes a commit handle. A rebuild calls again only an exactly_once port method that \
-             takes no idempotency key. ObzenFlow checks the method in this build and in the \
-             history of the run."
+            "ObzenFlow cannot rebuild 'totals_report' from /runs/r1, because the configuration of \
+             the flow does not allow a rebuild of 'totals_report'."
         );
     }
 
@@ -1036,9 +1027,9 @@ mod tests {
         assert_eq!(
             refusal.to_string(),
             "ObzenFlow cannot rebuild 'case_register' from /runs/r1, because no port method of \
-             the stage declares a guarantee in this build. A rebuild calls again only an \
-             exactly_once port method that takes no idempotency key. ObzenFlow checks the method \
-             in this build and in the history of the run."
+             the stage declares a guarantee in this build. A rebuild calls the port method again, \
+             so its guarantee must allow a second call. The guarantee at_most_once does not. \
+             ObzenFlow checks the method in this build and in the history of the run."
         );
     }
 
@@ -1061,9 +1052,9 @@ mod tests {
         assert_eq!(
             refusal.to_string(),
             "ObzenFlow cannot rebuild 'case_register' from /runs/r1, because the history of \
-             /runs/r1 recorded no guarantee for the stage. A rebuild calls again only an \
-             exactly_once port method that takes no idempotency key. ObzenFlow checks the method \
-             in this build and in the history of the run."
+             /runs/r1 recorded no guarantee for the stage. A rebuild calls the port method again, \
+             so its guarantee must allow a second call. The guarantee at_most_once does not. \
+             ObzenFlow checks the method in this build and in the history of the run."
         );
     }
 

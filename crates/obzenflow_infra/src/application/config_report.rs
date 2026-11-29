@@ -281,6 +281,7 @@ fn footer_lines(changes: &[RunConfigChanges], logic: &[LogicVersionChange]) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+    use obzenflow_core::journal::archive_actions::RebuildPermission;
     use obzenflow_runtime::runtime_config::ConfigDifference;
     use serde_json::json;
 
@@ -463,6 +464,11 @@ mod tests {
         };
         let flow = FlowEvidence {
             guarantees,
+            rebuild_permissions: vec![
+                ("case_register".to_string(), RebuildPermission::Allowed),
+                ("totals_report".to_string(), RebuildPermission::Refused),
+                ("unopened_alerts".to_string(), RebuildPermission::Allowed),
+            ],
             ..FlowEvidence::default()
         };
         (evidence, flow)
@@ -496,13 +502,13 @@ mod tests {
                                           /runs/killed. Then add --resume-from runs/refused.";
 
     #[test]
-    fn remedy_keyed_stage_omits_rebuild() {
+    fn remedy_at_most_once_stage_omits_rebuild() {
         use obzenflow_core::event::EffectGuarantee;
         let (mut evidence, mut flow) = departed_register_run();
         for guarantees in [&mut evidence.guarantees, &mut flow.guarantees] {
             for (stage, listed) in guarantees.iter_mut() {
                 if stage == "case_register" {
-                    *listed = vec![EffectGuarantee::ExactlyOnceKeyed];
+                    *listed = vec![EffectGuarantee::AtMostOnce];
                 }
             }
         }
@@ -553,7 +559,7 @@ mod tests {
     }
 
     #[test]
-    fn remedy_at_least_once_stage_omits_rebuild() {
+    fn remedy_stage_not_allowed_omits_rebuild() {
         assert_eq!(
             departed_line(&[("totals_report", StageFatalReason::DestinationChanged)]).as_deref(),
             Some(

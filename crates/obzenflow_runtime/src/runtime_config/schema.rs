@@ -959,6 +959,22 @@ pub fn knob_registry() -> &'static [KnobSpec] {
                 env: EnvBinding::Canonical,
             },
             KnobSpec {
+                key_path: super::REBUILD_KEY,
+                value_type: KnobType::Token {
+                    allowed: obzenflow_core::journal::archive_actions::RebuildPermission::TOKENS,
+                },
+                target: KnobTarget::StageConsumer,
+                default: KnobDefault::Value(ConfigValue::Text(
+                    obzenflow_core::journal::archive_actions::RebuildPermission::Refused
+                        .as_token()
+                        .into(),
+                )),
+                mutability: Mutability::Restartful,
+                role: KnobRole::Invocation,
+                redaction: Redaction::Plain,
+                env: EnvBinding::None,
+            },
+            KnobSpec {
                 key_path: super::SINK_BATCH_MAX_WAIT_MS,
                 value_type: KnobType::U64 {
                     min: 0,
@@ -1151,6 +1167,7 @@ mod tests {
                 "archive.resume_from",
                 "archive.verify",
                 "journal.root",
+                "runtime.rebuild",
             ]
         );
     }

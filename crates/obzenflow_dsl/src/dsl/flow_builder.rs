@@ -438,57 +438,6 @@ where
             &lowering_artifacts.internal_feeds,
         );
 
-        let __archive_flow_evidence = crate::dsl::typing::archive_flow_evidence(&topology, &descriptors);
-        if let Some(replay) = obzenflow_runtime::bootstrap::replay_bootstrap() {
-            if replay.verb == obzenflow_runtime::bootstrap::ReplayVerb::Rebuild {
-                let mut sinks: Vec<String> = descriptors
-                    .values()
-                    .filter(|descriptor| {
-                        descriptor.stage_type() == obzenflow_core::event::context::StageType::Sink
-                    })
-                    .map(|descriptor| descriptor.name().to_string())
-                    .collect();
-                sinks.sort();
-                let mut keys: Vec<String> = replay
-                    .stages
-                    .iter()
-                    .filter(|key| !sinks.contains(key))
-                    .cloned()
-                    .collect();
-                keys.sort();
-                keys.dedup();
-                if !keys.is_empty() {
-                    return Err(FlowBuildError::UnknownSinks {
-                        run: replay.archive_path.clone(),
-                        keys,
-                        sinks,
-                    });
-                }
-            }
-            let evidence = obzenflow_runtime::bootstrap::archive_evidence().ok_or_else(|| {
-                FlowBuildError::StageResourcesFailed(format!(
-                    "replay/resume bootstrap is installed (verb {:?}) but no opened archive \
-                     was provided, so admission has no archive evidence (FLOWIP-134k B4); \
-                     refusing to run live",
-                    replay.verb
-                ))
-            })?;
-            obzenflow_core::journal::archive_actions::decide(
-                replay.verb,
-                &replay.archive_path,
-                &evidence,
-                &__archive_flow_evidence,
-                obzenflow_core::journal::archive_actions::ArchiveOverrides {
-                    allow_incomplete_archive: replay.allow_incomplete_archive,
-                },
-                &replay.stages,
-            )
-            .map_err(|refusal| FlowBuildError::ArchiveVerbRefused {
-                refusal,
-                flow: Box::new(__archive_flow_evidence.clone()),
-            })?;
-        }
-
         // FLOWIP-051l (P0): backflow cycles are currently only supported for transform stages.
         // Reject any topology where a cycle-member stage is not a transform so we do not silently
         // drop cycle protection for other stage types when the middleware-based guard is removed.
@@ -611,6 +560,12 @@ where
                         }
                     }
                 }
+                if descriptor.stage_type() == obzenflow_core::event::context::StageType::Sink {
+                    __dsl_candidates.declare_stage_consumption(
+                        obzenflow_runtime::runtime_config::REBUILD_KEY,
+                        obzenflow_core::StageKey::from(descriptor.name()),
+                    );
+                }
                 if descriptor.max_open_keys().is_some() {
                     __dsl_candidates.declare_stage_consumption(
                         obzenflow_runtime::runtime_config::MAX_OPEN_KEYS_KEY,
@@ -701,6 +656,60 @@ where
                 .with_app_settings(__app_settings.clone()),
             )
         };
+
+        let __archive_flow_evidence =
+            crate::dsl::typing::archive_flow_evidence(&topology, &descriptors, |stage| {
+                __flow_effective.rebuild_permission_for(stage)
+            });
+        if let Some(replay) = obzenflow_runtime::bootstrap::replay_bootstrap() {
+            if replay.verb == obzenflow_runtime::bootstrap::ReplayVerb::Rebuild {
+                let mut sinks: Vec<String> = descriptors
+                    .values()
+                    .filter(|descriptor| {
+                        descriptor.stage_type() == obzenflow_core::event::context::StageType::Sink
+                    })
+                    .map(|descriptor| descriptor.name().to_string())
+                    .collect();
+                sinks.sort();
+                let mut keys: Vec<String> = replay
+                    .stages
+                    .iter()
+                    .filter(|key| !sinks.contains(key))
+                    .cloned()
+                    .collect();
+                keys.sort();
+                keys.dedup();
+                if !keys.is_empty() {
+                    return Err(FlowBuildError::UnknownSinks {
+                        run: replay.archive_path.clone(),
+                        keys,
+                        sinks,
+                    });
+                }
+            }
+            let evidence = obzenflow_runtime::bootstrap::archive_evidence().ok_or_else(|| {
+                FlowBuildError::StageResourcesFailed(format!(
+                    "replay/resume bootstrap is installed (verb {:?}) but no opened archive \
+                     was provided, so admission has no archive evidence (FLOWIP-134k B4); \
+                     refusing to run live",
+                    replay.verb
+                ))
+            })?;
+            obzenflow_core::journal::archive_actions::decide(
+                replay.verb,
+                &replay.archive_path,
+                &evidence,
+                &__archive_flow_evidence,
+                obzenflow_core::journal::archive_actions::ArchiveOverrides {
+                    allow_incomplete_archive: replay.allow_incomplete_archive,
+                },
+                &replay.stages,
+            )
+            .map_err(|refusal| FlowBuildError::ArchiveVerbRefused {
+                refusal,
+                flow: Box::new(__archive_flow_evidence.clone()),
+            })?;
+        }
 
         {
             use crate::dsl::backpressure_edges::{resolve_edge_backpressure, EdgeBackpressure};

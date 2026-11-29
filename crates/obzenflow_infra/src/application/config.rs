@@ -81,7 +81,8 @@ ObzenFlow refuses all three verbs for a run that still has a live writer.
 ObzenFlow refuses all three verbs for a flow with a cycle.
 ObzenFlow refuses a resume when the connector of a source cannot continue its recorded input.
 ObzenFlow refuses a rebuild of a sink stage that the run did not record.
-ObzenFlow refuses a rebuild of a sink stage if its port method is not exactly_once or takes an idempotency key. ObzenFlow checks the method in this build and in the history of the run.";
+ObzenFlow refuses a rebuild of a sink stage if its port method declares at_most_once or declares no guarantee. ObzenFlow checks the method in this build and in the history of the run.
+ObzenFlow refuses a rebuild of a sink stage unless the configuration of the flow sets rebuild = \"allowed\" under [runtime.stages.<stage>].";
 
 #[derive(Parser, Debug, Clone)]
 #[command(about = "ObzenFlow Application", after_long_help = ADMISSION_TABLE)]
@@ -743,6 +744,7 @@ pub(crate) struct RawRuntimeFlowScope {
 pub(crate) struct RawRuntimeStageScope {
     pub(crate) max_lineage_depth: Option<i64>,
     pub(crate) heartbeat_interval: Option<i64>,
+    pub(crate) rebuild: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -2776,7 +2778,7 @@ resume_from = "/tmp/recorded"
         use obzenflow_core::event::EffectGuarantee;
         use obzenflow_core::journal::archive_actions::{
             decide, ArchiveEvidence, ArchiveOverrides, FailureEvidence, FlowEvidence,
-            SourceEvidence,
+            RebuildPermission, SourceEvidence,
         };
         use obzenflow_core::journal::ArchiveStatus;
 
@@ -2786,6 +2788,7 @@ resume_from = "/tmp/recorded"
         )];
         let flow = FlowEvidence {
             guarantees: guarantees.clone(),
+            rebuild_permissions: vec![("register".to_string(), RebuildPermission::Allowed)],
             ..FlowEvidence::default()
         };
         let admission_groups = |verb: ReplayVerb| {
@@ -3308,7 +3311,8 @@ port = "abc"
         use obzenflow_core::event::EffectGuarantee;
         use obzenflow_core::journal::archive_actions::{
             decide, ArchiveEvidence, ArchiveOverrides, ArchiveRefusal, ArchiveWarning,
-            DestinationRefusal, FailureEvidence, FlowEvidence, ReplayVerb, SourceEvidence,
+            DestinationRefusal, FailureEvidence, FlowEvidence, RebuildPermission, ReplayVerb,
+            SourceEvidence,
         };
         use obzenflow_core::journal::ArchiveStatus;
         use obzenflow_core::source::SourceContinuation;
@@ -3382,6 +3386,10 @@ port = "abc"
                         "totals_report".to_string(),
                         vec![EffectGuarantee::AtLeastOnce],
                     ),
+                ],
+                rebuild_permissions: vec![
+                    ("case_register".to_string(), RebuildPermission::Allowed),
+                    ("totals_report".to_string(), RebuildPermission::Allowed),
                 ],
             }
         }
@@ -3637,24 +3645,30 @@ port = "abc"
                 guarantees: without(&continuing.guarantees),
                 ..continuing.clone()
             };
-            let keyed = ArchiveEvidence {
-                guarantees: vec![(
-                    "case_register".to_string(),
-                    vec![EffectGuarantee::ExactlyOnceKeyed],
-                )],
+            let at_most_once = vec![(
+                "case_register".to_string(),
+                vec![EffectGuarantee::AtMostOnce],
+            )];
+            let recorded_at_most_once = ArchiveEvidence {
+                guarantees: at_most_once.clone(),
                 ..cancelled.clone()
             };
+            let declared_at_most_once = FlowEvidence {
+                guarantees: at_most_once,
+                ..continuing.clone()
+            };
             let mut guarantee_lines: Vec<String> = [
-                (&cancelled, &continuing, "totals_report"),
+                (&cancelled, &declared_at_most_once, "case_register"),
+                (&recorded_at_most_once, &continuing, "case_register"),
                 (&cancelled, &undeclared, "case_register"),
                 (&unrecorded, &continuing, "case_register"),
-                (&keyed, &continuing, "case_register"),
             ]
             .into_iter()
             .map(|(evidence, flow, stage)| {
                 check_line(
-                    "a sink stage if its port method is not exactly_once or takes an idempotency \
-                     key. ObzenFlow checks the method in this build and in the history of the run",
+                    "a sink stage if its port method declares at_most_once or declares no \
+                     guarantee. ObzenFlow checks the method in this build and in the history of \
+                     the run",
                     evidence,
                     flow,
                     stage,
@@ -3663,7 +3677,11 @@ port = "abc"
                             refusal,
                             ArchiveRefusal::Destinations { refusals, .. }
                                 if refusals.iter().all(|(_, refusal)| {
-                                    *refusal != DestinationRefusal::Unrecorded
+                                    !matches!(
+                                        refusal,
+                                        DestinationRefusal::Unrecorded
+                                            | DestinationRefusal::NotAllowed
+                                    )
                                 })
                         )
                     },
@@ -3673,6 +3691,26 @@ port = "abc"
             guarantee_lines.dedup();
             assert_eq!(guarantee_lines.len(), 1, "{guarantee_lines:?}");
             lines.append(&mut guarantee_lines);
+            let unallowed = FlowEvidence {
+                rebuild_permissions: Vec::new(),
+                ..continuing.clone()
+            };
+            lines.push(check_line(
+                "a sink stage unless the configuration of the flow sets rebuild = \"allowed\" \
+                 under [runtime.stages.<stage>]",
+                &cancelled,
+                &unallowed,
+                "totals_report",
+                |refusal| {
+                    matches!(
+                        refusal,
+                        ArchiveRefusal::Destinations { refusals, .. }
+                            if refusals.iter().all(|(_, refusal)| {
+                                *refusal == DestinationRefusal::NotAllowed
+                            })
+                    )
+                },
+            ));
 
             assert_eq!(lines.join("\n"), ADMISSION_TABLE);
         }

@@ -324,13 +324,15 @@ fn refusal_text(refusal: &ArchiveRefusal) -> String {
                             .to_string()
                     }
                     DestinationRefusal::UndeclaredGuarantee => {
-                        "Select a sink stage whose port method declares exactly_once and takes no \
-                         idempotency key."
-                            .to_string()
+                        "Select a sink stage whose port method declares a guarantee.".to_string()
                     }
                     DestinationRefusal::Declares { .. } | DestinationRefusal::Recorded { .. } => {
                         format!("Restore the destination of '{stage}' from a copy.")
                     }
+                    DestinationRefusal::NotAllowed => format!(
+                        "Set rebuild = \"allowed\" under [runtime.stages.{stage}] only if the \
+                         journal can rebuild its destination."
+                    ),
                 };
                 format!("{cause}\n{remedy}")
             })
@@ -614,6 +616,7 @@ mod tests {
                 ("web_orders".to_string(), SourceContinuation::Refuse),
             ],
             guarantees: Vec::new(),
+            rebuild_permissions: Vec::new(),
         };
         Ok(ResumeAdvice::judge(
             &ResumeEvidence {
@@ -1054,12 +1057,11 @@ mod tests {
             (DestinationRefusal::UnrecordedGuarantee, new_run),
             (
                 DestinationRefusal::UndeclaredGuarantee,
-                "Select a sink stage whose port method declares exactly_once and takes no \
-                 idempotency key.",
+                "Select a sink stage whose port method declares a guarantee.",
             ),
             (
                 DestinationRefusal::Declares {
-                    guarantee: EffectGuarantee::ExactlyOnceKeyed,
+                    guarantee: EffectGuarantee::AtMostOnce,
                 },
                 restore,
             ),
@@ -1068,6 +1070,11 @@ mod tests {
                     guarantee: EffectGuarantee::AtMostOnce,
                 },
                 restore,
+            ),
+            (
+                DestinationRefusal::NotAllowed,
+                "Set rebuild = \"allowed\" under [runtime.stages.case_register] only if the \
+                 journal can rebuild its destination.",
             ),
         ] {
             let refusal = ArchiveRefusal::Destinations {

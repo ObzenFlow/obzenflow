@@ -1152,10 +1152,16 @@ async fn rebuild_per_input(
     Ok(results)
 }
 
+#[derive(Clone, Copy)]
+enum SinkSelection {
+    Named,
+    Unnamed,
+}
+
 async fn rebuild_rows(
     stage: StageId,
     history: Arc<EffectHistory>,
-    named: bool,
+    selection: SinkSelection,
     register: (u64, bool),
     rows: u64,
     request: fn(&LedgerWritten) -> RebuildRow,
@@ -1168,12 +1174,13 @@ async fn rebuild_rows(
         role: perform(request).through(port),
         calls,
     };
-    rebuild_role(stage, history, named, rows, sink, dispatch).await
+    rebuild_role(stage, history, selection, rows, sink, dispatch).await
 }
 
 async fn rebuild_writes(
     stage: StageId,
     history: Arc<EffectHistory>,
+    selection: SinkSelection,
     rows: u64,
     request: fn(&LedgerWritten) -> SinkWrite,
     dispatch: Dispatch,
@@ -1185,7 +1192,7 @@ async fn rebuild_writes(
         role: perform(request).through(port),
         calls,
     };
-    rebuild_role(stage, history, false, rows, sink, dispatch).await
+    rebuild_role(stage, history, selection, rows, sink, dispatch).await
 }
 
 struct RebuildSink<C> {
@@ -1197,7 +1204,7 @@ struct RebuildSink<C> {
 async fn rebuild_role<C>(
     stage: StageId,
     history: Arc<EffectHistory>,
-    named: bool,
+    selection: SinkSelection,
     rows: u64,
     sink: RebuildSink<C>,
     dispatch: Dispatch,
@@ -1222,7 +1229,10 @@ where
         Some(history),
     );
     let stage_id = ctx.stage.stage_id;
-    let stages = if named { vec![stage_id] } else { Vec::new() };
+    let stages = match selection {
+        SinkSelection::Named => vec![stage_id],
+        SinkSelection::Unnamed => Vec::new(),
+    };
     stage_mut(&mut ctx).flow_context = Some(
         crate::stages::common::supervision::flow_context_factory::make_flow_context(
             "ledger_flow",
@@ -1303,7 +1313,16 @@ fn fatal_reason(rebuilt: &Rebuilt) -> Option<obzenflow_core::event::StageFatalRe
 async fn rebuild_unnamed_sink_reaches_no_port() {
     let stage = StageId::new();
     let history = recorded_register(stage, 3).await;
-    let rebuilt = rebuild_rows(stage, history, false, (0, false), 3, same_row, grouped()).await;
+    let rebuilt = rebuild_rows(
+        stage,
+        history,
+        SinkSelection::Unnamed,
+        (0, false),
+        3,
+        same_row,
+        grouped(),
+    )
+    .await;
     assert_eq!(rebuilt.calls.load(Ordering::SeqCst), 0);
     assert!(rebuilt.outcome.unwrap().iter().all(Result::is_ok));
 }
@@ -1330,7 +1349,7 @@ fn assert_fourth_input_holds(rebuilt: &Rebuilt) {
     assert!(replay_rejections(&rebuilt.journal).is_empty());
 }
 
-async fn in_doubt_writes(stage: StageId, settled: u64) -> Arc<EffectHistory> {
+async fn recorded_writes(stage: StageId, settled: u64, in_doubt: u64) -> Arc<EffectHistory> {
     let journal = Arc::new(MemoryJournal::new(JournalOwner::stage(stage)));
     let calls = Arc::new(AtomicUsize::new(0));
     let port = Port::to(CountWrites(calls.clone()));
@@ -1352,31 +1371,35 @@ async fn in_doubt_writes(stage: StageId, settled: u64) -> Arc<EffectHistory> {
     ));
     admit_ledger_rows(group.as_mut(), &ctx, stage, settled).await;
     assert!(group.finish().await.unwrap().iter().all(Result::is_ok));
-    journal
-        .fail_group_prefixes
-        .lock()
-        .unwrap()
-        .push(super::super::history::SINK_OUTCOME_PREFIX.to_string());
-    let mut doubt = Box::new(super::super::runtime::SinkGroup::new(
-        Arc::new(role),
-        test_allow_all_effect_boundary(),
-    ));
-    doubt
-        .admit(EffectInvocationContext {
-            stage: ctx.stage.clone(),
-            input_seq: StageInputPosition(settled + 1),
-            parent: ledger_row(stage, settled + 1).into(),
-            backpressure_writer: ctx.backpressure_writer.clone(),
-            emit_enabled: false,
-            effect_boundary: None,
-        })
-        .await
-        .unwrap();
-    assert!(doubt.finish().await.is_err(), "the outcome group fails");
+    if in_doubt > 0 {
+        journal
+            .fail_group_prefixes
+            .lock()
+            .unwrap()
+            .push(super::super::history::SINK_OUTCOME_PREFIX.to_string());
+        let mut doubt = Box::new(super::super::runtime::SinkGroup::new(
+            Arc::new(role),
+            test_allow_all_effect_boundary(),
+        ));
+        for n in settled + 1..=settled + in_doubt {
+            doubt
+                .admit(EffectInvocationContext {
+                    stage: ctx.stage.clone(),
+                    input_seq: StageInputPosition(n),
+                    parent: ledger_row(stage, n).into(),
+                    backpressure_writer: ctx.backpressure_writer.clone(),
+                    emit_enabled: false,
+                    effect_boundary: None,
+                })
+                .await
+                .unwrap();
+        }
+        assert!(doubt.finish().await.is_err(), "the outcome group fails");
+    }
     let first = effect_records(&journal)[0].cursor.clone();
     let erased: Arc<dyn Journal<ChainEvent>> = journal.clone();
     let mut histories = Vec::new();
-    for n in 1..=settled + 1 {
+    for n in 1..=settled + in_doubt {
         let cursor = EffectCursor::new(
             first.recorded_flow_id.clone(),
             first.stage_key.clone(),
@@ -1399,7 +1422,16 @@ async fn rebuild_unnamed_sink_miss_holds() {
     for dispatch in dispatch_paths() {
         let stage = StageId::new();
         let history = recorded_register(stage, 3).await;
-        let rebuilt = rebuild_rows(stage, history, false, (0, false), 4, same_row, dispatch).await;
+        let rebuilt = rebuild_rows(
+            stage,
+            history,
+            SinkSelection::Unnamed,
+            (0, false),
+            4,
+            same_row,
+            dispatch,
+        )
+        .await;
         assert_fourth_input_holds(&rebuilt);
     }
 }
@@ -1408,10 +1440,11 @@ async fn rebuild_unnamed_sink_miss_holds() {
 async fn rebuild_unnamed_sink_in_doubt_holds() {
     for dispatch in dispatch_paths() {
         let stage = StageId::new();
-        let history = in_doubt_writes(stage, 3).await;
+        let history = recorded_writes(stage, 3, 1).await;
         let rebuilt = rebuild_writes(
             stage,
             history,
+            SinkSelection::Unnamed,
             4,
             |row| SinkWrite { value: row.value },
             dispatch,
@@ -1429,7 +1462,7 @@ async fn rebuild_unnamed_sink_changed_request_rejected() {
         let settled = rebuild_rows(
             stage,
             history,
-            false,
+            SinkSelection::Unnamed,
             (0, false),
             3,
             |row| RebuildRow {
@@ -1446,10 +1479,11 @@ async fn rebuild_unnamed_sink_changed_request_rejected() {
         );
 
         let stage = StageId::new();
-        let history = in_doubt_writes(stage, 3).await;
+        let history = recorded_writes(stage, 3, 1).await;
         let in_doubt = rebuild_writes(
             stage,
             history,
+            SinkSelection::Unnamed,
             4,
             |row| SinkWrite {
                 value: row.value + 100,
@@ -1471,7 +1505,16 @@ async fn rebuild_named_sink_repeats_recorded_successes() {
     for dispatch in dispatch_paths() {
         let stage = StageId::new();
         let history = recorded_register(stage, 3).await;
-        let rebuilt = rebuild_rows(stage, history, true, (0, false), 3, same_row, dispatch).await;
+        let rebuilt = rebuild_rows(
+            stage,
+            history,
+            SinkSelection::Named,
+            (0, false),
+            3,
+            same_row,
+            dispatch,
+        )
+        .await;
         assert_eq!(rebuilt.calls.load(Ordering::SeqCst), 3);
         assert!(rebuilt.outcome.unwrap().iter().all(Result::is_ok));
         let records = effect_records(&rebuilt.journal);
@@ -1485,6 +1528,33 @@ async fn rebuild_named_sink_repeats_recorded_successes() {
 }
 
 #[tokio::test]
+async fn rebuild_at_least_once_sink_repeats_successes() {
+    for dispatch in dispatch_paths() {
+        let stage = StageId::new();
+        let history = recorded_writes(stage, 3, 0).await;
+        let rebuilt = rebuild_writes(
+            stage,
+            history,
+            SinkSelection::Named,
+            3,
+            |row| SinkWrite { value: row.value },
+            dispatch,
+        )
+        .await;
+        assert!(
+            rebuilt
+                .outcome
+                .as_ref()
+                .is_ok_and(|results| results.iter().all(Result::is_ok)),
+            "{:?}",
+            rebuilt.outcome
+        );
+        assert_eq!(rebuilt.calls.load(Ordering::SeqCst), 3);
+        assert_eq!(effect_records(&rebuilt.journal).len(), 3);
+    }
+}
+
+#[tokio::test]
 async fn rebuild_changed_request_refused() {
     for dispatch in dispatch_paths() {
         let stage = StageId::new();
@@ -1492,7 +1562,7 @@ async fn rebuild_changed_request_refused() {
         let rebuilt = rebuild_rows(
             stage,
             history,
-            true,
+            SinkSelection::Named,
             (0, false),
             3,
             |row| RebuildRow {
@@ -1514,7 +1584,16 @@ async fn rebuild_changed_reply_fails() {
     for dispatch in dispatch_paths() {
         let stage = StageId::new();
         let history = recorded_register(stage, 2).await;
-        let rebuilt = rebuild_rows(stage, history, true, (1, false), 2, same_row, dispatch).await;
+        let rebuilt = rebuild_rows(
+            stage,
+            history,
+            SinkSelection::Named,
+            (1, false),
+            2,
+            same_row,
+            dispatch,
+        )
+        .await;
         assert_eq!(
             rebuilt.calls.load(Ordering::SeqCst),
             1,
@@ -1545,7 +1624,16 @@ async fn rebuild_failed_call_fails() {
     for dispatch in dispatch_paths() {
         let stage = StageId::new();
         let history = recorded_register(stage, 2).await;
-        let rebuilt = rebuild_rows(stage, history, true, (0, true), 2, same_row, dispatch).await;
+        let rebuilt = rebuild_rows(
+            stage,
+            history,
+            SinkSelection::Named,
+            (0, true),
+            2,
+            same_row,
+            dispatch,
+        )
+        .await;
         assert_eq!(rebuilt.calls.load(Ordering::SeqCst), 1);
         assert_eq!(
             fatal_reason(&rebuilt),
@@ -1638,7 +1726,7 @@ async fn rebuild_refused_call_fails() {
     let rebuilt = rebuild_rows(
         stage,
         history,
-        true,
+        SinkSelection::Named,
         (0, false),
         1,
         same_row,
@@ -1668,7 +1756,7 @@ async fn rebuild_aborted_call_fails() {
     let rebuilt = rebuild_rows(
         stage,
         history,
-        true,
+        SinkSelection::Named,
         (0, false),
         1,
         same_row,
@@ -1721,7 +1809,16 @@ async fn live_refused_call_returns_rejection() {
 async fn rebuild_unsettled_call_reaches_no_port() {
     let stage = StageId::new();
     let history = recorded_register(stage, 2).await;
-    let rebuilt = rebuild_rows(stage, history, true, (0, false), 3, same_row, grouped()).await;
+    let rebuilt = rebuild_rows(
+        stage,
+        history,
+        SinkSelection::Named,
+        (0, false),
+        3,
+        same_row,
+        grouped(),
+    )
+    .await;
     let Err((index, error)) = &rebuilt.outcome else {
         panic!(
             "the recording contains no outcome for the third input: {:?}",

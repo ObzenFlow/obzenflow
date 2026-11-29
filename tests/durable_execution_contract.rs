@@ -6239,6 +6239,7 @@ mod ai_digest {
         Partials,
     };
     use obzenflow::flow::ai;
+    use obzenflow::stages::sinks::{CsvProjection, CsvSink};
     use obzenflow::stages::sources::{SourceRead, TypedFiniteSourceHandler};
     use obzenflow_core::ai::{
         AiMapReduceGroupingEnded, AiMapReduceMapInput, AiMapReduceTaggedPartial,
@@ -6249,6 +6250,7 @@ mod ai_digest {
     const HELD: &str = "sum [5, 7]";
     const MODEL_A: &str = "[ai.models]\nmodel = \"model-a\"\n";
     const MODEL_B: &str = "[ai.models]\nmodel = \"model-b\"\n";
+    const ALLOW_TOTALS_REBUILD: &str = "[runtime.stages.totals]\nrebuild = \"allowed\"\n";
     const EAST: &str = "[ai.endpoints.east]\nprovider = \"openai_compatible\"\n\
                         base_url = \"https://east.example/v1\"\n\n\
                         [ai.models]\nendpoint = \"east\"\nmodel = \"model-a\"\n";
@@ -6279,6 +6281,17 @@ mod ai_digest {
     }
     impl TypedPayload for KeyTotal {
         const EVENT_TYPE: &'static str = "durable_contract.ai.key_total";
+    }
+
+    #[derive(Clone, Debug)]
+    struct TotalRow;
+
+    impl CsvProjection for TotalRow {
+        type Input = KeyTotal;
+        type Row = KeyTotal;
+        fn project(&self, total: KeyTotal) -> Result<KeyTotal, HandlerError> {
+            Ok(total)
+        }
     }
 
     fn parity(item: &Item) -> u64 {
@@ -6401,13 +6414,17 @@ mod ai_digest {
             release: scenario.release(),
         }));
         let journals = scenario.journals();
+        let totals_file = scenario.root.join("totals.csv");
         FlowDefinition::materialize(move |_| {
             let digest = ai::map(SumMap)
                 .key_by(parity)
                 .chunks(2)
                 .reduce(SumReduce)
                 .on_eof();
-            let totals = DiscardSink::<KeyTotal>::new();
+            let totals = CsvSink::builder(TotalRow)
+                .path(totals_file.clone())
+                .build()
+                .expect("the totals file is configured");
             Ok(flow! {
                 name: "durable_execution_contract_ai_digest",
                 journals: disk_journals(journals),
@@ -6523,6 +6540,23 @@ mod ai_digest {
         );
         let (code, report) = verify_exit(archive, &replayed);
         assert_eq!(code, Some(0), "{name}: {report}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rebuild_without_model_config_completes() {
+        let scenario = Scenario::for_graph("rebuild_without_model_config", Graph::AiDigest);
+        configure(&scenario, MODEL_A);
+        let recorded = Child::spawn(&scenario, Vec::new(), None).completed().await;
+        configure(&scenario, ALLOW_TOTALS_REBUILD);
+        let before = calls(&scenario);
+        let rebuilt = Child::spawn(&scenario, rebuild(&recorded, &["totals"]), None)
+            .completed()
+            .await;
+        assert_eq!(calls(&scenario), before, "a rebuild calls no model");
+        assert_eq!(
+            totals(&Archive::read(&rebuilt).await),
+            totals(&Archive::read(&recorded).await)
+        );
     }
 
     async fn open_groups_survive(name: &str, signal: Signal) {
@@ -6945,7 +6979,13 @@ mod at_most_once {
         let run = Child::spawn(&scenario, Vec::new(), None).completed().await;
         let acted = read_lines::<String>(&partner_log(&scenario));
         let runs = scenario.runs();
-        let child = Child::spawn(&scenario, rebuild(&run, &["partner"]), None);
+        let config = scenario.root.join("allowed-partner.toml");
+        std::fs::write(&config, "[runtime.stages.partner]\nrebuild = \"allowed\"\n").unwrap();
+        let child = Child::spawn(
+            &scenario,
+            [rebuild(&run, &["partner"]), config_args(&config)].concat(),
+            None,
+        );
         let log = child.log.clone();
         assert!(!child.exit().await.success());
         assert_eq!(
@@ -7425,8 +7465,25 @@ mod csv_register {
         let path = scenario.root.join("held-resume.toml");
         std::fs::write(
             &path,
-            "[runtime]\nshutdown_timeout_secs = 1\n\n[runtime.sink_batches.flow]\nsize = 1\n\
-             max_wait_ms = 30000\n",
+            format!(
+                "[runtime]\nshutdown_timeout_secs = 1\n\n[runtime.sink_batches.flow]\nsize = 1\n\
+                 max_wait_ms = 30000\n\n{ALLOW_REGISTER_REBUILD}"
+            ),
+        )
+        .unwrap();
+        vec!["--config".into(), path.display().to_string()]
+    }
+
+    const ALLOW_REGISTER_REBUILD: &str = "[runtime.stages.register]\nrebuild = \"allowed\"\n";
+
+    fn allowed_register_config(scenario: &Scenario, size: usize) -> Vec<String> {
+        let path = scenario.root.join(format!("allowed-register-{size}.toml"));
+        std::fs::write(
+            &path,
+            format!(
+                "[runtime.sink_batches.flow]\nsize = {size}\nmax_wait_ms = 30000\n\n\
+                 {ALLOW_REGISTER_REBUILD}"
+            ),
         )
         .unwrap();
         vec!["--config".into(), path.display().to_string()]
@@ -7768,7 +7825,7 @@ mod csv_register {
         std::fs::remove_file(&file).unwrap();
         let child = Child::spawn(
             scenario,
-            [resume(&killed), sink_group_config(scenario, 4)].concat(),
+            [resume(&killed), allowed_register_config(scenario, 4)].concat(),
             None,
         );
         let refused = child.run().await;
@@ -7833,7 +7890,7 @@ mod csv_register {
             &scenario,
             [
                 rebuild(&refused, &["register"]),
-                sink_group_config(&scenario, 4),
+                allowed_register_config(&scenario, 4),
             ]
             .concat(),
             None,
@@ -7951,9 +8008,17 @@ mod csv_register {
             "the resume stops during its catch-up"
         );
         std::fs::remove_file(&file).unwrap();
-        let rebuilt = Child::spawn(&scenario, rebuild(&torn, &["register"]), None)
-            .completed()
-            .await;
+        let rebuilt = Child::spawn(
+            &scenario,
+            [
+                rebuild(&torn, &["register"]),
+                allowed_register_config(&scenario, 1),
+            ]
+            .concat(),
+            None,
+        )
+        .completed()
+        .await;
         assert_eq!(
             std::fs::read(&file).unwrap(),
             recorded,
@@ -7987,7 +8052,7 @@ mod csv_register {
             &scenario,
             [
                 rebuild(&killed, &["register"]),
-                sink_group_config(&scenario, 1),
+                allowed_register_config(&scenario, 1),
             ]
             .concat(),
             None,
@@ -8053,7 +8118,7 @@ mod csv_register {
             scenario,
             [
                 rebuild(killed, &["register"]),
-                sink_group_config(scenario, 1),
+                allowed_register_config(scenario, 1),
             ]
             .concat(),
             Some(Hold::RegisterWrite(1)),
@@ -8136,9 +8201,11 @@ mod csv_register {
         let config = scenario.root.join("held-register.toml");
         std::fs::write(
             &config,
-            "[runtime.sink_batches.flow]\nsize = 1\nmax_wait_ms = 30000\n\n\
-             [runtime.backpressure.flow]\nmode = \"enforce\"\nwindow = 1\n\
-             stall_timeout_ms = 120000\n",
+            format!(
+                "[runtime.sink_batches.flow]\nsize = 1\nmax_wait_ms = 30000\n\n\
+                 [runtime.backpressure.flow]\nmode = \"enforce\"\nwindow = 1\n\
+                 stall_timeout_ms = 120000\n\n{ALLOW_REGISTER_REBUILD}"
+            ),
         )
         .unwrap();
         let recorded = Child::spawn(&scenario, config_args(&config), None)
@@ -8188,7 +8255,7 @@ mod csv_register {
             &scenario,
             [
                 rebuild(&refused, &["register"]),
-                sink_group_config(&scenario, 4),
+                allowed_register_config(&scenario, 4),
             ]
             .concat(),
             None,
@@ -8222,7 +8289,7 @@ mod csv_register {
             &scenario,
             [
                 rebuild(&refused, &["register"]),
-                sink_group_config(&scenario, 4),
+                allowed_register_config(&scenario, 4),
             ]
             .concat(),
             None,
@@ -8255,9 +8322,18 @@ mod csv_register {
     async fn replayed_rebuild_rejection_verifies_matched() {
         let scenario = fresh_payment_graph("replayed_rebuild_rejection", Graph::PaymentReceipts);
         let recorded = Child::spawn(&scenario, Vec::new(), None).completed().await;
-        let rebuilt = Child::spawn_with(&scenario, rebuild(&recorded, &["register"]), None, true)
-            .completed()
-            .await;
+        let rebuilt = Child::spawn_with(
+            &scenario,
+            [
+                rebuild(&recorded, &["register"]),
+                allowed_register_config(&scenario, 1),
+            ]
+            .concat(),
+            None,
+            true,
+        )
+        .completed()
+        .await;
         let rejections = Archive::read(&rebuilt)
             .await
             .rows("receipts", RunJournalKind::Data)
@@ -8291,7 +8367,7 @@ mod csv_register {
             &scenario,
             [
                 rebuild(&refused, &["register"]),
-                sink_group_config(&scenario, 1),
+                allowed_register_config(&scenario, 1),
             ]
             .concat(),
             Some(Hold::RegisterWrite(1)),
@@ -8363,7 +8439,7 @@ mod csv_register {
             &scenario,
             [
                 rebuild(&killed, &["register"]),
-                sink_group_config(&scenario, 4),
+                allowed_register_config(&scenario, 4),
             ]
             .concat(),
             None,
@@ -8407,7 +8483,7 @@ mod csv_register {
             &scenario,
             [
                 rebuild(&head, &["register"]),
-                sink_group_config(&scenario, 4),
+                allowed_register_config(&scenario, 4),
             ]
             .concat(),
             None,

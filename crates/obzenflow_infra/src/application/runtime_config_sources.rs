@@ -280,9 +280,16 @@ fn admit_file_candidates(
         file_u64!(
             set,
             "runtime.heartbeat_interval",
-            scope,
+            scope.clone(),
             entry.heartbeat_interval,
             &format!("runtime.stages.{stage}.heartbeat_interval")
+        );
+        file_text!(
+            set,
+            obzenflow_runtime::runtime_config::REBUILD_KEY,
+            scope,
+            &entry.rebuild,
+            &format!("runtime.stages.{stage}.rebuild")
         );
     }
 

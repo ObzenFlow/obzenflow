@@ -574,29 +574,25 @@ impl StageResourcesBuilder {
         // bootstrap fields, so an installed verb without an archive must fail
         // loud here rather than silently selecting Live.
         let replay = crate::bootstrap::bootstrap_config().replay;
-        let runtime_mode = match (&self.replay_archive, replay.as_ref().map(|r| r.verb)) {
-            (None, Some(verb)) => {
-                return Err(format!(
-                    "replay/resume bootstrap is installed (verb {verb:?}) but no opened archive \
-                     was provided; the host opens the archive into \
-                     BootstrapConfig::replay_archive (FLOWIP-120u); refusing to run live"
-                ));
-            }
-            (None, None) => RuntimeMode::Live,
-            (Some(_), Some(crate::bootstrap::ReplayVerb::Resume)) => RuntimeMode::Resume,
-            (Some(_), Some(crate::bootstrap::ReplayVerb::Rebuild)) => {
+        let runtime_mode = RuntimeMode::selected(
+            replay.as_ref().map(|replay| replay.verb),
+            self.replay_archive.as_ref(),
+            || {
                 let named = replay.map(|replay| replay.stages).unwrap_or_default();
-                RuntimeMode::Rebuild {
-                    stages: self
-                        .topology
-                        .stages()
-                        .filter(|stage| named.iter().any(|key| key == stage.name.as_str()))
-                        .map(|stage| StageId::from_topology_id(stage.id))
-                        .collect(),
-                }
-            }
-            (Some(_), _) => RuntimeMode::Replay,
-        };
+                self.topology
+                    .stages()
+                    .filter(|stage| named.iter().any(|key| key == stage.name.as_str()))
+                    .map(|stage| StageId::from_topology_id(stage.id))
+                    .collect()
+            },
+        )
+        .map_err(|verb| {
+            format!(
+                "replay/resume bootstrap is installed (verb {verb:?}) but no opened archive \
+                 was provided; the host opens the archive into \
+                 BootstrapConfig::replay_archive (FLOWIP-120u); refusing to run live"
+            )
+        })?;
         let flow_runtime_execution =
             RuntimeExecution::new(runtime_mode, self.replay_archive.clone());
 

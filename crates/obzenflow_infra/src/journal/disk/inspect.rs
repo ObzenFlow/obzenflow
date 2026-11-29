@@ -22,7 +22,7 @@ use obzenflow_core::journal::archive::manifest::{
 use obzenflow_core::journal::archive::ReplayError;
 use obzenflow_core::journal::archive_actions::{
     decide, ArchiveEvidence, ArchiveOverrides, ArchiveRefusal, FailureEvidence, FlowEvidence,
-    ReplayVerb,
+    RebuildPermission, ReplayVerb,
 };
 use obzenflow_core::journal::ArchiveStatus;
 use thiserror::Error;
@@ -288,15 +288,24 @@ fn rebuild_verdict(
 ) -> String {
     let admitted = |sinks: &[String]| {
         format!(
-            "admitted: {command} --stage <stage>\nsink stages: {}",
+            "admitted: {command} --stage <stage>\nsink stages: {}\nEach stage also needs \
+             rebuild = \"allowed\" under [runtime.stages.<stage>] in the configuration of the flow.",
             sinks.join(", ")
         )
+    };
+    let flow = FlowEvidence {
+        rebuild_permissions: evidence
+            .sinks
+            .iter()
+            .map(|sink| (sink.clone(), RebuildPermission::Allowed))
+            .collect(),
+        ..flow.clone()
     };
     let refusal = match decide(
         ReplayVerb::Rebuild,
         run,
         evidence,
-        flow,
+        &flow,
         ArchiveOverrides::default(),
         &evidence.sinks,
     ) {
@@ -355,6 +364,7 @@ fn recorded_flow_evidence(
         cycle_members,
         sources,
         guarantees,
+        rebuild_permissions: Vec::new(),
     })
 }
 
@@ -1286,49 +1296,54 @@ mod tests {
         );
         assert_eq!(
             rebuild_line(&evidence),
-            "admitted: --rebuild-from /runs/r1 --stage <stage>\nsink stages: case_register"
+            "admitted: --rebuild-from /runs/r1 --stage <stage>\nsink stages: case_register, \
+             totals_report\nEach stage also needs rebuild = \"allowed\" under \
+             [runtime.stages.<stage>] in the configuration of the flow."
         );
     }
 
     #[test]
-    fn rebuild_sink_list_omits_keyed_stage() {
+    fn rebuild_sink_list_omits_at_most_once_stage() {
         let evidence = sink_evidence(
-            &["case_register", "postings"],
+            &["case_register", "notices"],
             vec![
                 (
                     "case_register",
                     vec![EffectGuarantee::ExactlyOnceIdempotent],
                 ),
-                ("postings", vec![EffectGuarantee::ExactlyOnceKeyed]),
+                ("notices", vec![EffectGuarantee::AtMostOnce]),
             ],
         );
         assert_eq!(
             rebuild_line(&evidence),
-            "admitted: --rebuild-from /runs/r1 --stage <stage>\nsink stages: case_register"
+            "admitted: --rebuild-from /runs/r1 --stage <stage>\nsink stages: case_register\nEach \
+             stage also needs rebuild = \"allowed\" under [runtime.stages.<stage>] in the \
+             configuration of the flow."
         );
     }
 
     #[test]
     fn rebuild_verdict_without_admitted_sink_refused() {
         let declared = sink_evidence(
-            &["digest_summary"],
-            vec![("digest_summary", vec![EffectGuarantee::AtLeastOnce])],
+            &["notices"],
+            vec![("notices", vec![EffectGuarantee::AtMostOnce])],
         );
         assert_eq!(
             rebuild_line(&declared),
-            "ObzenFlow cannot rebuild 'digest_summary' from /runs/r1, because its port method \
-             declares at_least_once. A rebuild calls again only an exactly_once port method that \
-             takes no idempotency key. ObzenFlow checks the method in this build and in the \
-             history of the run.\nRestore the destination of 'digest_summary' from a copy."
+            "ObzenFlow cannot rebuild 'notices' from /runs/r1, because its port method declares \
+             at_most_once. A rebuild calls the port method again, so its guarantee must allow a \
+             second call. The guarantee at_most_once does not. ObzenFlow checks the method in \
+             this build and in the history of the run.\nRestore the destination of 'notices' \
+             from a copy."
         );
         let undeclared = sink_evidence(&["output"], Vec::new());
         assert_eq!(
             rebuild_line(&undeclared),
             "ObzenFlow cannot rebuild 'output' from /runs/r1, because no port method of the \
-             stage declares a guarantee in this build. A rebuild calls again only an exactly_once \
-             port method that takes no idempotency key. ObzenFlow checks the method in this \
-             build and in the history of the run.\nSelect a sink stage whose port method \
-             declares exactly_once and takes no idempotency key."
+             stage declares a guarantee in this build. A rebuild calls the port method again, so \
+             its guarantee must allow a second call. The guarantee at_most_once does not. \
+             ObzenFlow checks the method in this build and in the history of the run.\nSelect a \
+             sink stage whose port method declares a guarantee."
         );
         let sinkless = sink_evidence(&[], Vec::new());
         assert_eq!(

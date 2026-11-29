@@ -1214,6 +1214,7 @@ async fn torn_resume_evidence_merges_ancestor() {
             obzenflow_core::source::SourceContinuation::Refuse,
         )],
         guarantees: Vec::new(),
+        rebuild_permissions: Vec::new(),
     };
 
     let evidence = DiskReplayArchive::open(torn.clone(), false)
