@@ -5,7 +5,7 @@
 //! Operations selected on transition edges. Every publication result returns
 //! to the FSM; child observations never read a journal.
 
-use super::{PipelineContext, PipelineFsmEvent as E, PublicationStep, Shares};
+use super::{PipelineContext, PipelineFsmEvent as E, PublicationStep, SinkCatchUp};
 use crate::pipeline::resources::StageCommand;
 use crate::pipeline::termination::{ExecutionOutcome, PublishedTermination};
 use crate::stages::common::stage_handle::{StageFailure, StageMilestone};
@@ -155,10 +155,10 @@ impl PipelineAction {
                                 .boxed(),
                         );
                 }
-                if let Some(Shares::Pending { pending, .. }) = &ctx.shares {
-                    let shares = ctx
+                if let Some(SinkCatchUp::Pending { pending, .. }) = &ctx.catch_up {
+                    let reports = ctx
                         .resources
-                        .shares
+                        .catch_up_reports
                         .get_mut()
                         .unwrap_or_else(|e| e.into_inner());
                     for handle in ctx
@@ -167,7 +167,7 @@ impl PipelineAction {
                         .chain(ctx.source_supervisors.values())
                     {
                         let child = handle.clone();
-                        shares.push(
+                        reports.push(
                             async move {
                                 match child.wait_for_milestone(StageMilestone::Held).await {
                                     Ok(ack) => E::ChildHeld(ack),
@@ -178,11 +178,10 @@ impl PipelineAction {
                         );
                         if pending.contains(&handle.stage_id()) {
                             let child = handle.clone();
-                            shares.push(
+                            reports.push(
                                 async move {
-                                    match child.wait_for_milestone(StageMilestone::ShareEnded).await
-                                    {
-                                        Ok(ack) => E::ChildShareEnded(ack),
+                                    match child.wait_for_milestone(StageMilestone::CaughtUp).await {
+                                        Ok(ack) => E::ChildCaughtUp(ack),
                                         Err(_) => E::ObservationEnded,
                                     }
                                 }

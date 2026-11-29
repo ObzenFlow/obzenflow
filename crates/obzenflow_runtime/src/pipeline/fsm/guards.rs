@@ -20,7 +20,7 @@ impl PipelineFsmState {
                 ctx.outstanding_children.is_empty()
                     && ctx
                         .resources
-                        .shares
+                        .catch_up_reports
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .is_empty()

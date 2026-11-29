@@ -129,10 +129,10 @@ impl SystemEventFactory {
         )
     }
 
-    pub fn pipeline_shares_reached(&self, stages: Vec<crate::id::StageKey>) -> SystemEvent {
+    pub fn pipeline_sinks_caught_up(&self, stages: Vec<crate::id::StageKey>) -> SystemEvent {
         SystemEvent::new(
             self.writer_id,
-            SystemPayload::PipelineLifecycle(PipelineLifecycleEvent::SharesReached { stages }),
+            SystemPayload::PipelineLifecycle(PipelineLifecycleEvent::SinksCaughtUp { stages }),
         )
     }
 

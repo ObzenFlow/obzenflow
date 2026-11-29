@@ -160,7 +160,7 @@ impl PipelineSupervisor {
                     },
                     None => Poll::Pending,
                 },
-                8 => Self::poll_observation(&mut ctx.resources.shares, cx),
+                8 => Self::poll_observation(&mut ctx.resources.catch_up_reports, cx),
                 _ => Poll::Pending,
             };
             if result.is_ready() {

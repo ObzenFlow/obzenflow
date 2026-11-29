@@ -173,7 +173,7 @@ fn system_frame(envelope: &SystemJournalRecord) -> Option<SseFrame> {
         // flow lifecycle type as `Unknown`.
         SystemPayload::PipelineLifecycle(
             PipelineLifecycleEvent::ReconstructionCompleted { .. }
-            | PipelineLifecycleEvent::SharesReached { .. },
+            | PipelineLifecycleEvent::SinksCaughtUp { .. },
         ) => return None,
         SystemPayload::PipelineLifecycle(event) => StudioMessage::FlowLifecycle { event, at },
         SystemPayload::MetricsCoordination(MetricsCoordinationEvent::Exported { watermark }) => {

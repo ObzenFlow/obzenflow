@@ -30,7 +30,7 @@ pub(crate) enum CatchUpDisposition {
 pub(crate) enum CatchUpState {
     Reconstructing { crossed: ReaderGeneration },
     Live { crossed: ReaderGeneration },
-    ShareEnded { crossed: ReaderGeneration },
+    CaughtUp { crossed: ReaderGeneration },
     Refused { fatal: StageFatal },
     Failed { fatal: StageFatal },
 }
@@ -48,7 +48,7 @@ impl CatchUpState {
         match self {
             Self::Reconstructing { crossed }
             | Self::Live { crossed }
-            | Self::ShareEnded { crossed } => Some(*crossed),
+            | Self::CaughtUp { crossed } => Some(*crossed),
             Self::Refused { .. } | Self::Failed { .. } => None,
         }
     }
@@ -79,7 +79,7 @@ pub(crate) enum CatchUpAction {
     RecordBoundary {
         generation: ReaderGeneration,
     },
-    RetainShareEnd,
+    RetainCaughtUp,
 }
 
 pub(crate) struct MarkerWriter {
@@ -209,7 +209,7 @@ impl CatchUpContext {
         Some(ActionDeparture::skipped(self.stage_key.clone(), None, expected).stage_fatal())
     }
 
-    fn checks_share(&self) -> bool {
+    fn checks_settled(&self) -> bool {
         self.execution.input_end_check(self.stage_id) == InputEndCheck::Settled
     }
 
@@ -373,12 +373,12 @@ fn step(
             }
         }
         (CatchUpState::Reconstructing { crossed }, CatchUpEvent::InputsEnded { cause, .. })
-            if ctx.checks_share() =>
+            if ctx.checks_settled() =>
         {
             match ctx.unreproduced_settled() {
                 None => Transition {
-                    next_state: CatchUpState::ShareEnded { crossed: *crossed },
-                    actions: vec![CatchUpAction::RetainShareEnd],
+                    next_state: CatchUpState::CaughtUp { crossed: *crossed },
+                    actions: vec![CatchUpAction::RetainCaughtUp],
                 },
                 Some(fatal) if *cause == EofCause::Input => to(CatchUpState::Refused { fatal }),
                 Some(_) => to(state.clone()),
@@ -459,8 +459,8 @@ impl FsmAction for CatchUpAction {
                 }
                 Ok(())
             }
-            Self::RetainShareEnd => {
-                crate::stages::common::stage_lifecycle::LifecycleResults::retain_share_end(
+            Self::RetainCaughtUp => {
+                crate::stages::common::stage_lifecycle::LifecycleResults::retain_caught_up(
                     crate::metrics::instrumentation::snapshot_stage_accounting(
                         &ctx.instrumentation,
                     ),
@@ -492,7 +492,7 @@ fn machine(initial: CatchUpState) -> CatchUpMachine {
             on CatchUpEvent::InputsEnded => transition;
             on CatchUpEvent::RecordedActionsExhausted => transition;
         }
-        state CatchUpState::ShareEnded {
+        state CatchUpState::CaughtUp {
             on CatchUpEvent::FrontierReached => transition;
             on CatchUpEvent::InputsEnded => transition;
             on CatchUpEvent::RecordedCrossingReached => transition;
@@ -1170,7 +1170,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rebuild_sink_stopped_full_share_ends() {
+    async fn rebuild_sink_stopped_full_catches_up() {
         for kind in KINDS {
             let stage = rebuild(true);
             with_actions(&stage, Vec::new()).await;
@@ -1180,7 +1180,7 @@ mod tests {
             ));
             assert_eq!(
                 stage.catch_up.state().await,
-                CatchUpState::ShareEnded {
+                CatchUpState::CaughtUp {
                     crossed: ReaderGeneration(0)
                 },
                 "{kind:?}"
@@ -1189,7 +1189,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn share_end_after_commit_captures_snapshot() {
+    async fn catch_up_after_commit_captures_snapshot() {
         use crate::metrics::instrumentation::snapshot_stage_accounting;
         use crate::stages::common::stage_lifecycle::{
             LifecyclePhase, LifecycleResults, StageMilestone,
@@ -1243,8 +1243,8 @@ mod tests {
             .await;
         let retained = results
             .current()
-            .milestone(StageMilestone::ShareEnded)
-            .expect("the share end is retained");
+            .milestone(StageMilestone::CaughtUp)
+            .expect("the catch-up is retained");
         let written = CausalFrontier::from_record(&record).expect("an admitted record");
         assert!(!written.clock().is_empty());
         for (coordinate, counter) in &written.clock().clocks {
@@ -1263,7 +1263,7 @@ mod tests {
         ));
         assert_eq!(
             stage.catch_up.state().await,
-            CatchUpState::ShareEnded {
+            CatchUpState::CaughtUp {
                 crossed: ReaderGeneration(0)
             }
         );

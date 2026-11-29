@@ -17,7 +17,7 @@ pub enum StageMilestone {
     Ready,
     Started,
     Held,
-    ShareEnded,
+    CaughtUp,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -99,7 +99,7 @@ pub(crate) struct Results {
     pub(crate) ready: Option<MilestoneAck>,
     pub(crate) started: Option<MilestoneAck>,
     pub(crate) held: Option<MilestoneAck>,
-    pub(crate) share_ended: Option<MilestoneAck>,
+    pub(crate) caught_up: Option<MilestoneAck>,
     pub(crate) failure: Option<LifecycleFailure>,
     pub(crate) outcome: Option<LifecycleExit>,
     pub(crate) snapshot: StageSnapshot,
@@ -112,7 +112,7 @@ impl Results {
             StageMilestone::Ready => self.ready.clone(),
             StageMilestone::Started => self.started.clone(),
             StageMilestone::Held => self.held.clone(),
-            StageMilestone::ShareEnded => self.share_ended.clone(),
+            StageMilestone::CaughtUp => self.caught_up.clone(),
         }
     }
 }
@@ -239,18 +239,18 @@ impl LifecycleResults {
         }
     }
 
-    pub(crate) fn retain_share_end(accounting: ExecutionAccounting) {
+    pub(crate) fn retain_caught_up(accounting: ExecutionAccounting) {
         let snapshot = StageSnapshot::current(accounting);
         let retained = CURRENT.try_with(|owner| {
             owner.tx.send_modify(|results| {
-                results.share_ended.get_or_insert(MilestoneAck {
-                    milestone: StageMilestone::ShareEnded,
+                results.caught_up.get_or_insert(MilestoneAck {
+                    milestone: StageMilestone::CaughtUp,
                     snapshot,
                 });
             })
         });
         if retained.is_err() {
-            tracing::debug!("stage share end retained outside its owner");
+            tracing::debug!("stage catch-up retained outside its owner");
         }
     }
 

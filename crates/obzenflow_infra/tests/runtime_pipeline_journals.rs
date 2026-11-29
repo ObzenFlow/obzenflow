@@ -93,23 +93,23 @@ async fn pipeline_hold_before_running_records_cancelled() {
 }
 
 #[tokio::test]
-async fn share_end_after_stop_publishes_evidence() {
-    pipeline::share_end_after_stop_publishes_evidence(journals).await;
+async fn catch_up_after_stop_publishes_evidence() {
+    pipeline::catch_up_after_stop_publishes_evidence(journals).await;
 }
 
 #[tokio::test]
-async fn share_report_after_exit_publishes_evidence() {
-    pipeline::share_report_after_exit_publishes_evidence(journals).await;
+async fn catch_up_after_exit_publishes_evidence() {
+    pipeline::catch_up_after_exit_publishes_evidence(journals).await;
 }
 
 #[tokio::test]
-async fn share_report_after_exit_keeps_accounting() {
-    pipeline::share_report_after_exit_keeps_accounting(journals).await;
+async fn catch_up_after_exit_keeps_accounting() {
+    pipeline::catch_up_after_exit_keeps_accounting(journals).await;
 }
 
 #[tokio::test]
-async fn pipeline_completed_rebuild_records_shares_reached() {
-    pipeline::pipeline_completed_rebuild_records_shares_reached(journals).await;
+async fn pipeline_completed_rebuild_records_sinks_caught_up() {
+    pipeline::pipeline_completed_rebuild_records_sinks_caught_up(journals).await;
 }
 
 #[tokio::test]

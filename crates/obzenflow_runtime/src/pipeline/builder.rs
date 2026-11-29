@@ -349,7 +349,7 @@ impl PipelineBuilder {
                     crossings,
                 }
             });
-        let shares = self.runtime_execution.as_ref().and_then(|execution| {
+        let catch_up = self.runtime_execution.as_ref().and_then(|execution| {
             let mut checked: Vec<_> = stage_map
                 .iter()
                 .chain(source_map.iter())
@@ -364,7 +364,7 @@ impl PipelineBuilder {
                 })
                 .collect();
             checked.sort();
-            (!checked.is_empty()).then(|| super::fsm::Shares::Pending {
+            (!checked.is_empty()).then(|| super::fsm::SinkCatchUp::Pending {
                 pending: checked.iter().map(|(_, stage)| *stage).collect(),
                 stages: checked.into_iter().map(|(key, _)| key).collect(),
                 held: Default::default(),
@@ -380,7 +380,7 @@ impl PipelineBuilder {
             source_supervisors: source_map,
             completed_stages: Default::default(),
             reconstruction,
-            shares,
+            catch_up,
             outstanding_milestones: Default::default(),
             outstanding_children: Default::default(),
             cleanup_deadline: None,

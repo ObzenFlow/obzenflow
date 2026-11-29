@@ -330,7 +330,7 @@ impl StudioProjection {
         self.flow_state = match event {
             PipelineLifecycleEvent::Running { .. }
             | PipelineLifecycleEvent::ReconstructionCompleted { .. }
-            | PipelineLifecycleEvent::SharesReached { .. }
+            | PipelineLifecycleEvent::SinksCaughtUp { .. }
             | PipelineLifecycleEvent::Draining { .. }
             | PipelineLifecycleEvent::AllStagesCompleted { .. } => ObservedFlowState::Active,
             PipelineLifecycleEvent::Drained

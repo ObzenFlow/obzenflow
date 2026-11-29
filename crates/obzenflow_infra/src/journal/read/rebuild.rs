@@ -18,19 +18,19 @@ use std::str::FromStr;
 pub(crate) type SelectedEventTypes = HashMap<StageId, HashSet<EventDescriptor>>;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum ShareReach {
-    Reached,
+pub(crate) enum CatchUp {
+    CaughtUp,
     #[default]
     Short,
 }
 
-impl ShareReach {
-    fn of(named: &[String], reached: &[StageKey]) -> Self {
+impl CatchUp {
+    fn of(named: &[String], caught_up: &[StageKey]) -> Self {
         if named
             .iter()
-            .all(|stage| reached.iter().any(|key| key.as_str() == stage))
+            .all(|stage| caught_up.iter().any(|key| key.as_str() == stage))
         {
-            Self::Reached
+            Self::CaughtUp
         } else {
             Self::Short
         }
@@ -39,7 +39,7 @@ impl ShareReach {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct RebuildTally {
-    pub(crate) reach: ShareReach,
+    pub(crate) catch_up: CatchUp,
     pub(crate) sinks: Vec<SinkTally>,
 }
 
@@ -104,16 +104,16 @@ pub(crate) async fn read_rebuild_tally(
         .iter()
         .map(|stage| (stage.clone(), Observed::default()))
         .collect();
-    let mut reach = ShareReach::Short;
+    let mut catch_up = CatchUp::Short;
     while let Some(record) = snapshot.next().await? {
         let row = match &record.record {
             RunRecordData::Chain(row) => row,
             RunRecordData::System(row) => {
-                if let SystemPayload::PipelineLifecycle(PipelineLifecycleEvent::SharesReached {
-                    stages: reached,
+                if let SystemPayload::PipelineLifecycle(PipelineLifecycleEvent::SinksCaughtUp {
+                    stages: caught_up,
                 }) = &row.payload
                 {
-                    reach = ShareReach::of(stages, reached);
+                    catch_up = CatchUp::of(stages, caught_up);
                 }
                 continue;
             }
@@ -173,5 +173,5 @@ pub(crate) async fn read_rebuild_tally(
             }
         })
         .collect();
-    Ok(RebuildTally { reach, sinks })
+    Ok(RebuildTally { catch_up, sinks })
 }

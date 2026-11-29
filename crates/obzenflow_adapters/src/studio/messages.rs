@@ -321,8 +321,8 @@ enum FlowUpdate {
     },
     #[serde(rename = "flow_reconstruction_completed")]
     ReconstructionCompleted { generation: u64 },
-    #[serde(rename = "flow_shares_reached")]
-    SharesReached { stages: Vec<StageKey> },
+    #[serde(rename = "flow_sinks_caught_up")]
+    SinksCaughtUp { stages: Vec<StageKey> },
     #[serde(rename = "flow_stop_admitted")]
     StopAdmitted { admission: PipelineStopAdmission },
     #[serde(rename = "flow_not_started")]

@@ -10,7 +10,7 @@ mod guards;
 mod model;
 mod transitions;
 pub(crate) use actions::PipelineAction;
-pub(crate) use context::{PipelineContext, ReconstructionProgress, Shares};
+pub(crate) use context::{PipelineContext, ReconstructionProgress, SinkCatchUp};
 pub(crate) use model::{PipelineDeadline, PipelineFsmEvent, PipelineFsmState, PublicationStep};
 use obzenflow_fsm::{fsm, StateMachine};
 pub(crate) type PipelineFsm =
@@ -41,7 +41,7 @@ pub(crate) fn build_pipeline_fsm_with_initial(initial: PipelineFsmState) -> Pipe
             on PipelineFsmEvent::PhaseSatisfied => transitions::initialized;
             on PipelineFsmEvent::ChildExited => transitions::child_exited;
             on PipelineFsmEvent::ChildHeld => transitions::child_held;
-            on PipelineFsmEvent::ChildShareEnded => transitions::child_share_ended;
+            on PipelineFsmEvent::ChildCaughtUp => transitions::child_caught_up;
             on PipelineFsmEvent::ChildFailed => transitions::failure;
             on PipelineFsmEvent::OperationalFailure => transitions::failure;
             on PipelineFsmEvent::Abort => transitions::failure;
@@ -54,7 +54,7 @@ pub(crate) fn build_pipeline_fsm_with_initial(initial: PipelineFsmState) -> Pipe
             on PipelineFsmEvent::PhaseSatisfied => transitions::consumers_started;
             on PipelineFsmEvent::ChildExited => transitions::child_exited;
             on PipelineFsmEvent::ChildHeld => transitions::child_held;
-            on PipelineFsmEvent::ChildShareEnded => transitions::child_share_ended;
+            on PipelineFsmEvent::ChildCaughtUp => transitions::child_caught_up;
             on PipelineFsmEvent::ChildFailed => transitions::failure;
             on PipelineFsmEvent::OperationalFailure => transitions::failure;
             on PipelineFsmEvent::Abort => transitions::failure;
@@ -65,7 +65,7 @@ pub(crate) fn build_pipeline_fsm_with_initial(initial: PipelineFsmState) -> Pipe
             on PipelineFsmEvent::ReadyPublished => transitions::ready_published;
             on PipelineFsmEvent::ChildExited => transitions::child_exited;
             on PipelineFsmEvent::ChildHeld => transitions::child_held;
-            on PipelineFsmEvent::ChildShareEnded => transitions::child_share_ended;
+            on PipelineFsmEvent::ChildCaughtUp => transitions::child_caught_up;
             on PipelineFsmEvent::ChildFailed => transitions::failure;
             on PipelineFsmEvent::OperationalFailure => transitions::failure;
             on PipelineFsmEvent::Abort => transitions::failure;
@@ -76,7 +76,7 @@ pub(crate) fn build_pipeline_fsm_with_initial(initial: PipelineFsmState) -> Pipe
             on PipelineFsmEvent::Start => transitions::start;
             on PipelineFsmEvent::ChildExited => transitions::child_exited;
             on PipelineFsmEvent::ChildHeld => transitions::child_held;
-            on PipelineFsmEvent::ChildShareEnded => transitions::child_share_ended;
+            on PipelineFsmEvent::ChildCaughtUp => transitions::child_caught_up;
             on PipelineFsmEvent::ChildFailed => transitions::failure;
             on PipelineFsmEvent::OperationalFailure => transitions::failure;
             on PipelineFsmEvent::Abort => transitions::failure;
@@ -87,7 +87,7 @@ pub(crate) fn build_pipeline_fsm_with_initial(initial: PipelineFsmState) -> Pipe
             on PipelineFsmEvent::StartPublished => transitions::start_published;
             on PipelineFsmEvent::ChildExited => transitions::child_exited;
             on PipelineFsmEvent::ChildHeld => transitions::child_held;
-            on PipelineFsmEvent::ChildShareEnded => transitions::child_share_ended;
+            on PipelineFsmEvent::ChildCaughtUp => transitions::child_caught_up;
             on PipelineFsmEvent::ChildFailed => transitions::failure;
             on PipelineFsmEvent::OperationalFailure => transitions::failure;
             on PipelineFsmEvent::Abort => transitions::failure;
@@ -99,7 +99,7 @@ pub(crate) fn build_pipeline_fsm_with_initial(initial: PipelineFsmState) -> Pipe
             on PipelineFsmEvent::PhaseSatisfied => transitions::sources_started;
             on PipelineFsmEvent::ChildExited => transitions::child_exited;
             on PipelineFsmEvent::ChildHeld => transitions::child_held;
-            on PipelineFsmEvent::ChildShareEnded => transitions::child_share_ended;
+            on PipelineFsmEvent::ChildCaughtUp => transitions::child_caught_up;
             on PipelineFsmEvent::ChildFailed => transitions::failure;
             on PipelineFsmEvent::OperationalFailure => transitions::failure;
             on PipelineFsmEvent::Abort => transitions::failure;
@@ -110,7 +110,7 @@ pub(crate) fn build_pipeline_fsm_with_initial(initial: PipelineFsmState) -> Pipe
             on PipelineFsmEvent::RunningPublished => transitions::running_published;
             on PipelineFsmEvent::ChildExited => transitions::child_exited;
             on PipelineFsmEvent::ChildHeld => transitions::child_held;
-            on PipelineFsmEvent::ChildShareEnded => transitions::child_share_ended;
+            on PipelineFsmEvent::ChildCaughtUp => transitions::child_caught_up;
             on PipelineFsmEvent::ChildFailed => transitions::failure;
             on PipelineFsmEvent::OperationalFailure => transitions::failure;
             on PipelineFsmEvent::Abort => transitions::failure;
@@ -123,7 +123,7 @@ pub(crate) fn build_pipeline_fsm_with_initial(initial: PipelineFsmState) -> Pipe
             on PipelineFsmEvent::RecordingEnded => transitions::stop;
             on PipelineFsmEvent::ChildExited => transitions::child_exited;
             on PipelineFsmEvent::ChildHeld => transitions::child_held;
-            on PipelineFsmEvent::ChildShareEnded => transitions::child_share_ended;
+            on PipelineFsmEvent::ChildCaughtUp => transitions::child_caught_up;
             on PipelineFsmEvent::ChildFailed => transitions::failure;
             on PipelineFsmEvent::OperationalFailure => transitions::failure;
             on PipelineFsmEvent::Abort => transitions::failure;
@@ -137,7 +137,7 @@ pub(crate) fn build_pipeline_fsm_with_initial(initial: PipelineFsmState) -> Pipe
             on PipelineFsmEvent::GracefulStopExpired => transitions::stop;
             on PipelineFsmEvent::ChildExited => transitions::child_exited;
             on PipelineFsmEvent::ChildHeld => transitions::child_held;
-            on PipelineFsmEvent::ChildShareEnded => transitions::child_share_ended;
+            on PipelineFsmEvent::ChildCaughtUp => transitions::child_caught_up;
             on PipelineFsmEvent::ChildFailed => transitions::failure;
             on PipelineFsmEvent::OperationalFailure => transitions::failure;
             on PipelineFsmEvent::Abort => transitions::failure;
@@ -150,7 +150,7 @@ pub(crate) fn build_pipeline_fsm_with_initial(initial: PipelineFsmState) -> Pipe
             on PipelineFsmEvent::StageCleanupExpired => transitions::expire_children;
             on PipelineFsmEvent::ChildExited => transitions::child_exited;
             on PipelineFsmEvent::ChildHeld => transitions::child_held;
-            on PipelineFsmEvent::ChildShareEnded => transitions::child_share_ended;
+            on PipelineFsmEvent::ChildCaughtUp => transitions::child_caught_up;
             on PipelineFsmEvent::ChildFailed => transitions::failure;
             on PipelineFsmEvent::OperationalFailure => transitions::failure;
             on PipelineFsmEvent::Abort => transitions::failure;
@@ -162,7 +162,7 @@ pub(crate) fn build_pipeline_fsm_with_initial(initial: PipelineFsmState) -> Pipe
             on PipelineFsmEvent::StageCleanupExpired => transitions::expire_children;
             on PipelineFsmEvent::ChildExited => transitions::child_exited;
             on PipelineFsmEvent::ChildHeld => transitions::child_held;
-            on PipelineFsmEvent::ChildShareEnded => transitions::child_share_ended;
+            on PipelineFsmEvent::ChildCaughtUp => transitions::child_caught_up;
             on PipelineFsmEvent::ChildFailed => transitions::failure;
             on PipelineFsmEvent::OperationalFailure => transitions::failure;
             on PipelineFsmEvent::Abort => transitions::failure;

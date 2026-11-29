@@ -160,9 +160,9 @@ pub enum EndOfRecording {
 /// before the input ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputEndCheck {
-    /// The run gives the stage no share of recorded actions to reach.
-    NoShare,
-    /// The input must reach each settled action of the share of the stage.
+    /// The run gives the stage no recorded actions to reach.
+    Unchecked,
+    /// The input must reach each settled action of the stage.
     Settled,
 }
 
@@ -238,7 +238,7 @@ pub trait ExecutionStrategy: std::fmt::Debug + Send + Sync {
     /// `input_end_check` tells which recorded actions the input of a stage must
     /// reach before the input ends.
     fn input_end_check(&self, _stage: StageId) -> InputEndCheck {
-        InputEndCheck::NoShare
+        InputEndCheck::Unchecked
     }
     /// `after_recorded_fan_in` tells what a recorded fan-in does after it follows
     /// each archived row.
@@ -404,7 +404,7 @@ impl ExecutionStrategy for Rebuild {
         if self.named.contains(&stage) {
             InputEndCheck::Settled
         } else {
-            InputEndCheck::NoShare
+            InputEndCheck::Unchecked
         }
     }
     fn after_recorded_fan_in(&self) -> AfterRecord {
@@ -1281,7 +1281,7 @@ mod tests {
     }
 
     #[test]
-    fn settled_share_check_requires_named_stage() {
+    fn settled_check_requires_named_stage() {
         let (named, other) = (StageId::new(), StageId::new());
         let rebuild = RuntimeExecution::new(
             RuntimeMode::Rebuild {
@@ -1290,13 +1290,13 @@ mod tests {
             None,
         );
         assert_eq!(rebuild.input_end_check(named), InputEndCheck::Settled);
-        assert_eq!(rebuild.input_end_check(other), InputEndCheck::NoShare);
+        assert_eq!(rebuild.input_end_check(other), InputEndCheck::Unchecked);
         for execution in [
             RuntimeExecution::new(RuntimeMode::Live, None),
             RuntimeExecution::new(RuntimeMode::Replay, None),
             RuntimeExecution::resume_for_test(ReaderGeneration(1)),
         ] {
-            assert_eq!(execution.input_end_check(named), InputEndCheck::NoShare);
+            assert_eq!(execution.input_end_check(named), InputEndCheck::Unchecked);
         }
     }
 }

@@ -98,37 +98,37 @@ pub(crate) struct ReconstructionProgress {
 }
 
 #[derive(Debug)]
-pub(crate) enum Shares {
+pub(crate) enum SinkCatchUp {
     Pending {
         stages: Vec<StageKey>,
         pending: HashSet<StageId>,
         held: HashSet<StageId>,
     },
-    Reached {
+    CaughtUp {
         held: HashSet<StageId>,
     },
 }
 
-impl Shares {
+impl SinkCatchUp {
     pub(crate) fn hold(&mut self, stage: StageId) {
         match self {
             Self::Pending { pending, held, .. } => {
                 pending.remove(&stage);
                 held.insert(stage);
             }
-            Self::Reached { held } => {
+            Self::CaughtUp { held } => {
                 held.insert(stage);
             }
         }
     }
 
-    pub(crate) fn end_share(&mut self, stage: StageId) {
+    pub(crate) fn catch_up(&mut self, stage: StageId) {
         if let Self::Pending { pending, .. } = self {
             pending.remove(&stage);
         }
     }
 
-    pub(crate) fn reach(&mut self) -> Option<Vec<StageKey>> {
+    pub(crate) fn take_caught_up(&mut self) -> Option<Vec<StageKey>> {
         let Self::Pending {
             stages,
             pending,
@@ -142,12 +142,12 @@ impl Shares {
         }
         let stages = std::mem::take(stages);
         let held = std::mem::take(held);
-        *self = Self::Reached { held };
+        *self = Self::CaughtUp { held };
         Some(stages)
     }
 
     pub(crate) fn ends_run(&self) -> bool {
-        matches!(self, Self::Reached { held } if !held.is_empty())
+        matches!(self, Self::CaughtUp { held } if !held.is_empty())
     }
 }
 
@@ -168,7 +168,7 @@ pub(crate) struct PipelineContext {
     pub(crate) completed_stages: HashSet<StageId>,
     /// `None` outside resume and once completion is published.
     pub(crate) reconstruction: Option<ReconstructionProgress>,
-    pub(crate) shares: Option<Shares>,
+    pub(crate) catch_up: Option<SinkCatchUp>,
     pub(crate) metrics_journals: Option<crate::metrics::builder::MetricsJournals>,
     pub(crate) metrics_exporter: Option<Arc<dyn obzenflow_core::metrics::MetricsSnapshotExporter>>,
     pub(crate) stage_data_journals: Vec<(StageId, Arc<dyn Journal<ChainEvent>>)>,

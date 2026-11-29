@@ -4,7 +4,7 @@
 
 //! Control reduction and explicit lifecycle admission.
 use crate::pipeline::fsm::context::{StopIntent, StopRequestOutcome};
-use crate::pipeline::fsm::Shares;
+use crate::pipeline::fsm::SinkCatchUp;
 use crate::pipeline::FlowStopMode;
 use crate::stages::common::stage_handle::{STOP_REASON_TIMEOUT, STOP_REASON_USER_STOP};
 use obzenflow_core::id::StageKey;
@@ -207,8 +207,8 @@ fn timeout_cancel_requires_an_expired_graceful_stop() {
     assert!(matches!(intent.mode, Some(FlowStopMode::Graceful { .. })));
 }
 
-fn named_share(sink: StageId) -> Shares {
-    Shares::Pending {
+fn pending_catch_up(sink: StageId) -> SinkCatchUp {
+    SinkCatchUp::Pending {
         stages: vec![StageKey::from("sink")],
         pending: HashSet::from([sink]),
         held: HashSet::new(),
@@ -218,23 +218,23 @@ fn named_share(sink: StageId) -> Shares {
 #[test]
 fn rebuild_held_stage_requests_cancel() {
     let (sink, transform) = (StageId::new(), StageId::new());
-    let mut shares = named_share(sink);
-    shares.hold(transform);
-    assert_eq!(shares.reach(), None);
-    assert!(!shares.ends_run());
-    shares.end_share(sink);
-    assert_eq!(shares.reach(), Some(vec![StageKey::from("sink")]));
-    assert!(shares.ends_run());
-    assert_eq!(shares.reach(), None);
+    let mut sinks = pending_catch_up(sink);
+    sinks.hold(transform);
+    assert_eq!(sinks.take_caught_up(), None);
+    assert!(!sinks.ends_run());
+    sinks.catch_up(sink);
+    assert_eq!(sinks.take_caught_up(), Some(vec![StageKey::from("sink")]));
+    assert!(sinks.ends_run());
+    assert_eq!(sinks.take_caught_up(), None);
 }
 
 #[test]
 fn rebuild_unheld_omits_cancel() {
     let sink = StageId::new();
-    let mut shares = named_share(sink);
-    shares.end_share(sink);
-    assert_eq!(shares.reach(), Some(vec![StageKey::from("sink")]));
-    assert!(!shares.ends_run());
-    shares.hold(StageId::new());
-    assert!(shares.ends_run());
+    let mut sinks = pending_catch_up(sink);
+    sinks.catch_up(sink);
+    assert_eq!(sinks.take_caught_up(), Some(vec![StageKey::from("sink")]));
+    assert!(!sinks.ends_run());
+    sinks.hold(StageId::new());
+    assert!(sinks.ends_run());
 }

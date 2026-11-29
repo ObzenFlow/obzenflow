@@ -1616,7 +1616,7 @@ impl Archive {
         })
     }
 
-    fn shares_reached_follows(&self, stage: &str) -> bool {
+    fn sinks_caught_up_follows(&self, stage: &str) -> bool {
         let Some(write) = self
             .rows(stage, RunJournalKind::Data)
             .filter(|row| {
@@ -1633,7 +1633,7 @@ impl Archive {
             RunRecordData::System(row) => {
                 matches!(
                     row.payload,
-                    SystemPayload::PipelineLifecycle(PipelineLifecycleEvent::SharesReached { .. })
+                    SystemPayload::PipelineLifecycle(PipelineLifecycleEvent::SinksCaughtUp { .. })
                 ) && CausalOrderingService::happened_before(
                     &write.envelope.provenance.journal.vector_clock,
                     &row.envelope.provenance.journal.vector_clock,
@@ -7934,8 +7934,8 @@ mod csv_register {
         let archive = Archive::read(&rebuilt).await;
         assert_eq!(archive.status(), "cancelled (recording_ended)");
         assert!(
-            archive.shares_reached_follows("register"),
-            "shares_reached follows the last register write that the held register made"
+            archive.sinks_caught_up_follows("register"),
+            "sinks_caught_up follows the last register write that the held register made"
         );
         assert_eq!(
             archive
@@ -8203,8 +8203,8 @@ mod csv_register {
         let archive = Archive::read(&rebuilt).await;
         assert_eq!(archive.status(), "cancelled (recording_ended)");
         assert!(
-            archive.shares_reached_follows("register"),
-            "shares_reached follows the last register write before the share end"
+            archive.sinks_caught_up_follows("register"),
+            "sinks_caught_up follows the last register write before the register caught up"
         );
         let output = read_log(&log);
         assert!(

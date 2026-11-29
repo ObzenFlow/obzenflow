@@ -748,7 +748,7 @@ pub async fn pipeline_recording_ended_records_cancelled(
     let journal = new_system_journal(&mut *journals, system_id);
     let (topology, source, sink) = source_sink_topology_with_source();
     let mut ctx = test_context(topology, system_id, journal.clone());
-    ctx.shares = Some(named_share(sink));
+    ctx.catch_up = Some(pending_catch_up(sink));
     ctx.source_supervisors.insert(
         source,
         Arc::new(owned_test_stage(source, StageType::FiniteSource, None)),
@@ -786,8 +786,8 @@ pub async fn pipeline_recording_ended_records_cancelled(
     )));
 }
 
-fn named_share(sink: obzenflow_core::StageId) -> crate::pipeline::fsm::Shares {
-    crate::pipeline::fsm::Shares::Pending {
+fn pending_catch_up(sink: obzenflow_core::StageId) -> crate::pipeline::fsm::SinkCatchUp {
+    crate::pipeline::fsm::SinkCatchUp::Pending {
         stages: vec![obzenflow_core::id::StageKey::from("sink")],
         pending: std::collections::HashSet::from([sink]),
         held: Default::default(),
@@ -833,7 +833,7 @@ pub async fn pipeline_hold_before_running_records_cancelled(
         let journal = Arc::new(journal);
         let (topology, source, sink) = source_sink_topology_with_source();
         let mut ctx = test_context(topology, system_id, journal.clone());
-        ctx.shares = Some(named_share(sink));
+        ctx.catch_up = Some(pending_catch_up(sink));
         let mut source_stage = owned_test_stage(source, StageType::FiniteSource, None);
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
@@ -904,7 +904,7 @@ pub async fn pipeline_hold_before_running_records_cancelled(
     }
 }
 
-pub async fn share_end_after_stop_publishes_evidence(
+pub async fn catch_up_after_stop_publishes_evidence(
     make_journals: fn() -> Box<dyn FlowJournalFactory>,
 ) {
     use crate::id_conversions::StageIdExt;
@@ -925,7 +925,7 @@ pub async fn share_end_after_stop_publishes_evidence(
     let [source, transform, sink] = ids;
     let topology = Arc::new(builder.build_unchecked().expect("three-stage topology"));
     let mut ctx = test_context(topology, system_id, journal.clone());
-    ctx.shares = Some(named_share(sink));
+    ctx.catch_up = Some(pending_catch_up(sink));
     ctx.source_supervisors.insert(
         source,
         Arc::new(owned_test_stage(source, StageType::FiniteSource, None)),
@@ -950,7 +950,7 @@ pub async fn share_end_after_stop_publishes_evidence(
         .await
         .unwrap();
     wait_for_state(&mut states, "Draining", |s| matches!(s, S::Draining)).await;
-    sink_signals.acknowledge(StageMilestone::ShareEnded);
+    sink_signals.acknowledge(StageMilestone::CaughtUp);
     tokio::time::timeout(Duration::from_secs(2), task)
         .await
         .unwrap()
@@ -960,10 +960,10 @@ pub async fn share_end_after_stop_publishes_evidence(
         matches!(&*states.borrow(), S::Cancelled { reason } if reason == STOP_REASON_RECORDING_ENDED)
     );
     let rows = journal.read_all_unordered().await.unwrap();
-    let reached = row_position(&rows, |fact| {
+    let caught_up = row_position(&rows, |fact| {
         matches!(
             fact,
-            SystemFact::PipelineLifecycle(PipelineFact::SharesReached { stages })
+            SystemFact::PipelineLifecycle(PipelineFact::SinksCaughtUp { stages })
                 if stages == &[obzenflow_core::id::StageKey::from("sink")]
         )
     });
@@ -973,11 +973,11 @@ pub async fn share_end_after_stop_publishes_evidence(
             SystemFact::PipelineLifecycle(PipelineFact::StopAdmitted {
                 admission: PipelineStopAdmission::Graceful { .. }
             })
-        )) < reached
+        )) < caught_up
     );
 }
 
-async fn exit_before_share_report(
+async fn exit_before_catch_up_report(
     make_journals: fn() -> Box<dyn FlowJournalFactory>,
     exit_errors: u64,
 ) -> (S, Vec<obzenflow_core::JournalRecord<SystemFact>>) {
@@ -995,7 +995,7 @@ async fn exit_before_share_report(
     let journal = new_system_journal(&mut *journals, system_id);
     let (topology, source, sink) = source_sink_topology_with_source();
     let mut ctx = test_context(topology, system_id, journal.clone());
-    ctx.shares = Some(named_share(sink));
+    ctx.catch_up = Some(pending_catch_up(sink));
     let source_stage = owned_test_stage(source, StageType::FiniteSource, None);
     let source_signals = source_stage.signals.clone();
     ctx.source_supervisors
@@ -1024,12 +1024,12 @@ async fn exit_before_share_report(
         }
         .boxed(),
     );
-    ctx.resources.shares.get_mut().unwrap().push(
+    ctx.resources.catch_up_reports.get_mut().unwrap().push(
         async move {
             report_rx.await.unwrap();
-            E::ChildShareEnded(StageAck {
+            E::ChildCaughtUp(StageAck {
                 stage_id: sink,
-                milestone: StageMilestone::ShareEnded,
+                milestone: StageMilestone::CaughtUp,
                 snapshot: Default::default(),
             })
         }
@@ -1054,15 +1054,15 @@ async fn exit_before_share_report(
     (state, journal.read_all_unordered().await.unwrap())
 }
 
-pub async fn share_report_after_exit_publishes_evidence(
+pub async fn catch_up_after_exit_publishes_evidence(
     make_journals: fn() -> Box<dyn FlowJournalFactory>,
 ) {
-    let (state, rows) = exit_before_share_report(make_journals, 0).await;
+    let (state, rows) = exit_before_catch_up_report(make_journals, 0).await;
     assert_eq!(state, S::Drained);
     assert!(
         row_position(&rows, |fact| matches!(
             fact,
-            SystemFact::PipelineLifecycle(PipelineFact::SharesReached { .. })
+            SystemFact::PipelineLifecycle(PipelineFact::SinksCaughtUp { .. })
         )) < row_position(&rows, |fact| matches!(
             fact,
             SystemFact::PipelineLifecycle(PipelineFact::Completed { .. })
@@ -1070,10 +1070,10 @@ pub async fn share_report_after_exit_publishes_evidence(
     );
 }
 
-pub async fn share_report_after_exit_keeps_accounting(
+pub async fn catch_up_after_exit_keeps_accounting(
     make_journals: fn() -> Box<dyn FlowJournalFactory>,
 ) {
-    let (state, rows) = exit_before_share_report(make_journals, 2).await;
+    let (state, rows) = exit_before_catch_up_report(make_journals, 2).await;
     assert_eq!(state, S::Drained);
     let errors = rows.iter().find_map(|row| match &row.payload {
         SystemFact::PipelineLifecycle(PipelineFact::Completed { metrics, .. }) => {
@@ -1088,7 +1088,7 @@ pub async fn share_report_after_exit_keeps_accounting(
     );
 }
 
-pub async fn pipeline_completed_rebuild_records_shares_reached(
+pub async fn pipeline_completed_rebuild_records_sinks_caught_up(
     make_journals: fn() -> Box<dyn FlowJournalFactory>,
 ) {
     let _lock = bootstrap_test_lock_async().await;
@@ -1102,7 +1102,7 @@ pub async fn pipeline_completed_rebuild_records_shares_reached(
         let journal = new_system_journal(&mut *journals, system_id);
         let (topology, source, sink) = source_sink_topology_with_source();
         let mut ctx = test_context(topology, system_id, journal.clone());
-        ctx.shares = Some(named_share(sink));
+        ctx.catch_up = Some(pending_catch_up(sink));
         let source_stage = owned_test_stage(source, StageType::FiniteSource, None);
         let source_signals = source_stage.signals.clone();
         ctx.source_supervisors
@@ -1125,7 +1125,7 @@ pub async fn pipeline_completed_rebuild_records_shares_reached(
             source_signals.complete();
         }
         wait_for_state(&mut states, "Draining", |s| matches!(s, S::Draining)).await;
-        sink_signals.acknowledge(StageMilestone::ShareEnded);
+        sink_signals.acknowledge(StageMilestone::CaughtUp);
         sink_signals.complete();
         tokio::time::timeout(Duration::from_secs(2), task)
             .await
@@ -1134,14 +1134,14 @@ pub async fn pipeline_completed_rebuild_records_shares_reached(
             .unwrap();
         assert_eq!(*states.borrow(), S::Drained, "stopped {stopped}");
         let rows = journal.read_all_unordered().await.unwrap();
-        let reached = row_position(&rows, |fact| {
+        let caught_up = row_position(&rows, |fact| {
             matches!(
                 fact,
-                SystemFact::PipelineLifecycle(PipelineFact::SharesReached { .. })
+                SystemFact::PipelineLifecycle(PipelineFact::SinksCaughtUp { .. })
             )
         });
         assert!(
-            reached
+            caught_up
                 < row_position(&rows, |fact| matches!(
                     fact,
                     SystemFact::PipelineLifecycle(PipelineFact::Completed { .. })
@@ -1155,7 +1155,7 @@ pub async fn pipeline_completed_rebuild_records_shares_reached(
                     SystemFact::PipelineLifecycle(PipelineFact::StopAdmitted {
                         admission: PipelineStopAdmission::Graceful { .. }
                     })
-                )) < reached
+                )) < caught_up
             );
         }
     }

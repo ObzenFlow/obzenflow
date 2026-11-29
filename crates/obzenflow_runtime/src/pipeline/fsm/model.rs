@@ -64,7 +64,7 @@ pub(crate) enum PipelineFsmEvent {
     ChildFailed(StageFailure),
     ChildExited(StageExit),
     ChildHeld(StageAck),
-    ChildShareEnded(StageAck),
+    ChildCaughtUp(StageAck),
     /// A stage of a resumed run crossed into the resume generation.
     StagesCrossed,
     RecordingEnded,

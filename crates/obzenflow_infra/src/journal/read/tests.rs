@@ -1080,33 +1080,33 @@ async fn tally_untyped_upstream_returns_every_fact() {
     );
 }
 
-async fn alert_reach(run: &Run) -> rebuild::ShareReach {
+async fn alert_catch_up(run: &Run) -> rebuild::CatchUp {
     read_rebuild_tally(run.dir.path(), &["unopened_alerts".to_string()], &|_| {
         std::collections::HashMap::new()
     })
     .await
     .unwrap()
-    .reach
+    .catch_up
 }
 
 #[tokio::test]
-async fn tally_without_shares_reached_returns_unreached() {
+async fn tally_without_sinks_caught_up_returns_short() {
     let mut run = Run::new();
     with_alert_sink(&mut run);
     case_facts(&run, 2, 0).await;
     end_run(&run, false).await;
-    assert_eq!(alert_reach(&run).await, rebuild::ShareReach::Short);
+    assert_eq!(alert_catch_up(&run).await, rebuild::CatchUp::Short);
 }
 
 #[tokio::test]
-async fn tally_shares_reached_returns_reached() {
+async fn tally_sinks_caught_up_returns_caught_up() {
     use obzenflow_core::event::types::DurationMs;
     let mut run = Run::new();
     with_alert_sink(&mut run);
     case_facts(&run, 2, 0).await;
     run.system(
         run.factory
-            .pipeline_shares_reached(vec![obzenflow_core::StageKey::from("unopened_alerts")]),
+            .pipeline_sinks_caught_up(vec![obzenflow_core::StageKey::from("unopened_alerts")]),
     )
     .await;
     run.system(run.factory.pipeline_cancelled(
@@ -1117,7 +1117,7 @@ async fn tally_shares_reached_returns_reached() {
     ))
     .await;
     run.system(run.factory.pipeline_drained()).await;
-    assert_eq!(alert_reach(&run).await, rebuild::ShareReach::Reached);
+    assert_eq!(alert_catch_up(&run).await, rebuild::CatchUp::CaughtUp);
 }
 
 #[tokio::test]
