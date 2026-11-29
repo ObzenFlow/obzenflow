@@ -349,6 +349,27 @@ impl PipelineBuilder {
                     crossings,
                 }
             });
+        let catch_up = self.runtime_execution.as_ref().and_then(|execution| {
+            let mut checked: Vec<_> = stage_map
+                .iter()
+                .chain(source_map.iter())
+                .filter(|(stage, _)| {
+                    execution.input_end_check(**stage) == crate::execution::InputEndCheck::Settled
+                })
+                .map(|(stage, handle)| {
+                    (
+                        obzenflow_core::id::StageKey::from(handle.stage_name()),
+                        *stage,
+                    )
+                })
+                .collect();
+            checked.sort();
+            (!checked.is_empty()).then(|| super::fsm::SinkCatchUp::Pending {
+                pending: checked.iter().map(|(_, stage)| *stage).collect(),
+                stages: checked.into_iter().map(|(key, _)| key).collect(),
+                held: Default::default(),
+            })
+        });
         let mut pipeline_context = PipelineContext {
             system_id,
             topology: self.topology.clone(),
@@ -359,6 +380,7 @@ impl PipelineBuilder {
             source_supervisors: source_map,
             completed_stages: Default::default(),
             reconstruction,
+            catch_up,
             outstanding_milestones: Default::default(),
             outstanding_children: Default::default(),
             cleanup_deadline: None,
@@ -488,6 +510,7 @@ impl PipelineBuilder {
                     .unwrap_or(RunSubstrateState::Ephemeral),
                 flow_effective_config: self.flow_effective_config.clone(),
                 archive_flow_evidence: self.archive_flow_evidence.clone(),
+                feed_plan: self.feed_plan.clone(),
             },
         ))
     }

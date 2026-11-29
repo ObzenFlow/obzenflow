@@ -566,6 +566,7 @@ impl<H: Send + Sync + 'static> InfiniteSourceAction<H> {
                 let mut eof_event = ChainEventFactory::eof_event_with_kind(writer_id, eof_kind);
                 if let ChainPayload::FlowControl(FlowControlPayload::Eof {
                     writer_id: writer_id_field,
+                    cause: eof_cause,
                     writer_seq,
                     writer_seq_by_event_type: eof_writer_seq_by_event_type,
                     writer_seq_by_event_type_complete,
@@ -574,6 +575,7 @@ impl<H: Send + Sync + 'static> InfiniteSourceAction<H> {
                 }) = &mut eof_event.payload
                 {
                     *writer_id_field = Some(writer_id);
+                    *eof_cause = cause.eof_cause();
                     *writer_seq = Some(authored_writer_seq);
                     *eof_writer_seq_by_event_type = writer_seq_by_event_type.clone();
                     *writer_seq_by_event_type_complete = true;

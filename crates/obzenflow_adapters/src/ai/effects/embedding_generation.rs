@@ -17,8 +17,8 @@ use obzenflow_core::BoundedBindingEvidence;
 use obzenflow_runtime::ai::{AiBinding, AiBindingError, AiEffect, AiModelSource, AiRequestError};
 use obzenflow_runtime::effects::{
     BoundEffect, Configured, Effect, EffectBindingEvidence, EffectBindingUse, EffectContext,
-    EffectError, EffectName, EffectPortMetadataContext, EffectPortResolverWithMetadata,
-    EffectPortSlot, EffectPortSlotSet, EffectRegistrationBuilder, EffectSafety,
+    EffectError, EffectGuarantee, EffectName, EffectPortMetadataContext,
+    EffectPortResolverWithMetadata, EffectPortSlot, EffectPortSlotSet, EffectRegistrationBuilder,
     LogicalEffectBindingName, RecordedReply, ResolvedEffectPort,
 };
 use std::ops::Range;
@@ -158,7 +158,7 @@ impl EmbeddingGeneration {
 impl Effect for EmbeddingGeneration {
     const EFFECT_TYPE: &'static str = "obzenflow.ai.embedding_generation";
     const SCHEMA_VERSION: u32 = 1;
-    const SAFETY: EffectSafety = EffectSafety::NonIdempotentAtLeastOnce;
+    const GUARANTEE: EffectGuarantee = EffectGuarantee::AtLeastOnce;
     type BindingMode = Configured<EmbeddingBindingEvidence>;
 
     type Outcome = EmbeddingGenerationOutcome;
@@ -516,8 +516,8 @@ mod tests {
         );
         assert_eq!(EmbeddingGeneration::SCHEMA_VERSION, 1);
         assert_eq!(
-            EmbeddingGeneration::SAFETY,
-            obzenflow_runtime::effects::EffectSafety::NonIdempotentAtLeastOnce
+            EmbeddingGeneration::GUARANTEE,
+            obzenflow_runtime::effects::EffectGuarantee::AtLeastOnce
         );
         assert_eq!(
             declaration.outcome_kind(),

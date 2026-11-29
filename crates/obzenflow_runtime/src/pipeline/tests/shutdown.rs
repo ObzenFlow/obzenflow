@@ -9,10 +9,12 @@ use crate::bootstrap::{
 };
 use crate::pipeline::fsm::PipelineFsmEvent as E;
 use crate::pipeline::PipelineState as S;
+use crate::stages::common::stage_handle::StageMilestone;
 use crate::supervised_base::ChannelBuilder;
 use obzenflow_core::event::context::StageType;
 use obzenflow_core::event::payloads::system_payload::{
-    PipelineLifecycleEvent as PipelineFact, SystemPayload as SystemFact,
+    PipelineCancellationCause, PipelineLifecycleEvent as PipelineFact, PipelineStopAdmission,
+    SystemPayload as SystemFact,
 };
 use obzenflow_core::journal::factory::FlowJournalFactory;
 use obzenflow_core::{Journal, SystemId};
@@ -157,6 +159,7 @@ pub async fn application_abort_does_not_turn_owned_child_cancellation_into_failu
             run_substrate: obzenflow_core::journal::factory::RunSubstrateState::Ephemeral,
             flow_effective_config: None,
             archive_flow_evidence: Default::default(),
+            feed_plan: Default::default(),
         };
         let initial = if publish_after_abort {
             S::ReadyForRun
@@ -729,4 +732,431 @@ pub async fn failure_during_graceful_stop_aborts_by_the_graceful_deadline(
         .unwrap_err();
     assert!(error.to_string().contains("failure during graceful stop"));
     assert!(probe.request_abort_count.load(Ordering::Relaxed) > 0);
+}
+
+pub async fn pipeline_recording_ended_records_cancelled(
+    make_journals: fn() -> Box<dyn FlowJournalFactory>,
+) {
+    use crate::stages::common::stage_handle::STOP_REASON_RECORDING_ENDED;
+    let _lock = bootstrap_test_lock_async().await;
+    let _guard = install_bootstrap_config(BootstrapConfig {
+        startup_mode: StartupMode::Auto,
+        ..Default::default()
+    });
+    let mut journals = make_journals();
+    let system_id = SystemId::new();
+    let journal = new_system_journal(&mut *journals, system_id);
+    let (topology, source, sink) = source_sink_topology_with_source();
+    let mut ctx = test_context(topology, system_id, journal.clone());
+    ctx.catch_up = Some(pending_catch_up(sink));
+    ctx.source_supervisors.insert(
+        source,
+        Arc::new(owned_test_stage(source, StageType::FiniteSource, None)),
+    );
+    let sink_stage = owned_test_stage(sink, StageType::Sink, None);
+    let sink_signals = sink_stage.signals.clone();
+    ctx.stage_supervisors.insert(sink, Arc::new(sink_stage));
+    let (_sender, receiver, watcher) = ChannelBuilder::new().build(S::Created);
+    let mut states = watcher.subscribe();
+    let task = spawn_supervisor_loop(S::Created, system_id, ctx, receiver, watcher);
+    wait_for_state(&mut states, "Running", |s| matches!(s, S::Running)).await;
+
+    sink_signals.acknowledge(StageMilestone::Held);
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(&*states.borrow(), S::Cancelled { reason } if reason == STOP_REASON_RECORDING_ENDED)
+    );
+    let rows = journal.read_all_unordered().await.unwrap();
+    assert!(rows.iter().any(|row| matches!(
+        &row.payload,
+        SystemFact::PipelineLifecycle(PipelineFact::StopAdmitted {
+            admission: PipelineStopAdmission::Cancel {
+                cause: PipelineCancellationCause::Requested
+            }
+        })
+    )));
+    assert!(rows.iter().any(|row| matches!(
+        &row.payload,
+        SystemFact::PipelineLifecycle(PipelineFact::Cancelled { reason, .. })
+            if reason == STOP_REASON_RECORDING_ENDED
+    )));
+}
+
+fn pending_catch_up(sink: obzenflow_core::StageId) -> crate::pipeline::fsm::SinkCatchUp {
+    crate::pipeline::fsm::SinkCatchUp::Pending {
+        stages: vec![obzenflow_core::id::StageKey::from("sink")],
+        pending: std::collections::HashSet::from([sink]),
+        held: Default::default(),
+    }
+}
+
+fn row_position(
+    rows: &[obzenflow_core::JournalRecord<SystemFact>],
+    fact: fn(&SystemFact) -> bool,
+) -> usize {
+    rows.iter()
+        .position(|row| fact(&row.payload))
+        .expect("the system journal holds the row")
+}
+
+pub async fn pipeline_hold_before_running_records_cancelled(
+    make_journals: fn() -> Box<dyn FlowJournalFactory>,
+) {
+    use crate::stages::common::stage_handle::STOP_REASON_RECORDING_ENDED;
+    let _lock = bootstrap_test_lock_async().await;
+    let _guard = install_bootstrap_config(BootstrapConfig {
+        startup_mode: StartupMode::Auto,
+        ..Default::default()
+    });
+    for during_start in [true, false] {
+        let mut journals = make_journals();
+        let system_id = SystemId::new();
+        let gate = Arc::new(TerminalAppendGate {
+            entered: Default::default(),
+            release: Default::default(),
+            fail: false,
+        });
+        let mut journal = ControlledJournal::new(new_system_journal(&mut *journals, system_id));
+        if !during_start {
+            journal.gate_event = Some(|event| {
+                matches!(
+                    &event.payload,
+                    SystemFact::PipelineLifecycle(PipelineFact::Running { .. })
+                )
+            });
+            journal.gate = Some(gate.clone());
+        }
+        let journal = Arc::new(journal);
+        let (topology, source, sink) = source_sink_topology_with_source();
+        let mut ctx = test_context(topology, system_id, journal.clone());
+        ctx.catch_up = Some(pending_catch_up(sink));
+        let mut source_stage = owned_test_stage(source, StageType::FiniteSource, None);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        if during_start {
+            source_stage.start_gate = Some(StartGate {
+                entered: std::sync::Mutex::new(Some(entered_tx)),
+                release: tokio::sync::Mutex::new(Some(release_rx)),
+                count: Default::default(),
+            });
+        }
+        ctx.source_supervisors
+            .insert(source, Arc::new(source_stage));
+        let sink_stage = owned_test_stage(sink, StageType::Sink, None);
+        let sink_signals = sink_stage.signals.clone();
+        ctx.stage_supervisors.insert(sink, Arc::new(sink_stage));
+        let (_sender, receiver, watcher) = ChannelBuilder::new().build(S::Created);
+        let states = watcher.subscribe();
+        let task = spawn_supervisor_loop(S::Created, system_id, ctx, receiver, watcher);
+        if during_start {
+            tokio::time::timeout(Duration::from_secs(2), entered_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(*states.borrow(), S::StartingSources);
+        } else {
+            tokio::time::timeout(Duration::from_secs(2), gate.entered.notified())
+                .await
+                .unwrap();
+            assert_eq!(*states.borrow(), S::PublishingRunning);
+        }
+        sink_signals.acknowledge(StageMilestone::Held);
+        tokio::task::yield_now().await;
+        if during_start {
+            release_tx.send(()).unwrap();
+        } else {
+            gate.release.notify_one();
+        }
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(&*states.borrow(), S::Cancelled { reason } if reason == STOP_REASON_RECORDING_ENDED),
+            "the hold during start {during_start} ends the run"
+        );
+        let rows = journal.read_all_unordered().await.unwrap();
+        assert!(
+            row_position(&rows, |fact| matches!(
+                fact,
+                SystemFact::PipelineLifecycle(PipelineFact::Running { .. })
+            )) < row_position(&rows, |fact| matches!(
+                fact,
+                SystemFact::PipelineLifecycle(PipelineFact::StopAdmitted {
+                    admission: PipelineStopAdmission::Cancel {
+                        cause: PipelineCancellationCause::Requested
+                    }
+                })
+            ))
+        );
+        row_position(&rows, |fact| {
+            matches!(
+                fact,
+                SystemFact::PipelineLifecycle(PipelineFact::Cancelled { reason, .. })
+                    if reason == STOP_REASON_RECORDING_ENDED
+            )
+        });
+    }
+}
+
+pub async fn catch_up_after_stop_publishes_evidence(
+    make_journals: fn() -> Box<dyn FlowJournalFactory>,
+) {
+    use crate::id_conversions::StageIdExt;
+    use crate::stages::common::stage_handle::STOP_REASON_RECORDING_ENDED;
+    use obzenflow_topology::TopologyBuilder;
+    let _lock = bootstrap_test_lock_async().await;
+    let _guard = install_bootstrap_config(BootstrapConfig {
+        startup_mode: StartupMode::Auto,
+        ..Default::default()
+    });
+    let mut journals = make_journals();
+    let system_id = SystemId::new();
+    let journal = new_system_journal(&mut *journals, system_id);
+    let mut builder = TopologyBuilder::new();
+    let ids = ["source", "transform", "sink"].map(|name| {
+        obzenflow_core::StageId::from_topology_id(builder.add_stage(Some(name.into())))
+    });
+    let [source, transform, sink] = ids;
+    let topology = Arc::new(builder.build_unchecked().expect("three-stage topology"));
+    let mut ctx = test_context(topology, system_id, journal.clone());
+    ctx.catch_up = Some(pending_catch_up(sink));
+    ctx.source_supervisors.insert(
+        source,
+        Arc::new(owned_test_stage(source, StageType::FiniteSource, None)),
+    );
+    let transform_stage = owned_test_stage(transform, StageType::Transform, None);
+    let transform_signals = transform_stage.signals.clone();
+    ctx.stage_supervisors
+        .insert(transform, Arc::new(transform_stage));
+    let sink_stage = owned_test_stage(sink, StageType::Sink, None);
+    let sink_signals = sink_stage.signals.clone();
+    ctx.stage_supervisors.insert(sink, Arc::new(sink_stage));
+    let (sender, receiver, watcher) = ChannelBuilder::new().build(S::Created);
+    let mut states = watcher.subscribe();
+    let task = spawn_supervisor_loop(S::Created, system_id, ctx, receiver, watcher);
+    wait_for_state(&mut states, "Running", |s| matches!(s, S::Running)).await;
+
+    transform_signals.acknowledge(StageMilestone::Held);
+    sender
+        .send(E::GracefulStop {
+            timeout: Duration::from_secs(30),
+        })
+        .await
+        .unwrap();
+    wait_for_state(&mut states, "Draining", |s| matches!(s, S::Draining)).await;
+    sink_signals.acknowledge(StageMilestone::CaughtUp);
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(&*states.borrow(), S::Cancelled { reason } if reason == STOP_REASON_RECORDING_ENDED)
+    );
+    let rows = journal.read_all_unordered().await.unwrap();
+    let caught_up = row_position(&rows, |fact| {
+        matches!(
+            fact,
+            SystemFact::PipelineLifecycle(PipelineFact::SinksCaughtUp { stages })
+                if stages == &[obzenflow_core::id::StageKey::from("sink")]
+        )
+    });
+    assert!(
+        row_position(&rows, |fact| matches!(
+            fact,
+            SystemFact::PipelineLifecycle(PipelineFact::StopAdmitted {
+                admission: PipelineStopAdmission::Graceful { .. }
+            })
+        )) < caught_up
+    );
+}
+
+async fn exit_before_catch_up_report(
+    make_journals: fn() -> Box<dyn FlowJournalFactory>,
+    exit_errors: u64,
+) -> (S, Vec<obzenflow_core::JournalRecord<SystemFact>>) {
+    use crate::stages::common::stage_handle::{StageAck, StageExit};
+    use crate::stages::common::stage_lifecycle::{LifecycleExit, StageSnapshot};
+    use futures::FutureExt;
+    use obzenflow_core::event::provenance::ExecutionAccounting;
+    let _lock = bootstrap_test_lock_async().await;
+    let _guard = install_bootstrap_config(BootstrapConfig {
+        startup_mode: StartupMode::Auto,
+        ..Default::default()
+    });
+    let mut journals = make_journals();
+    let system_id = SystemId::new();
+    let journal = new_system_journal(&mut *journals, system_id);
+    let (topology, source, sink) = source_sink_topology_with_source();
+    let mut ctx = test_context(topology, system_id, journal.clone());
+    ctx.catch_up = Some(pending_catch_up(sink));
+    let source_stage = owned_test_stage(source, StageType::FiniteSource, None);
+    let source_signals = source_stage.signals.clone();
+    ctx.source_supervisors
+        .insert(source, Arc::new(source_stage));
+    let sink_stage = owned_test_stage(sink, StageType::Sink, None);
+    let sink_signals = sink_stage.signals.clone();
+    ctx.stage_supervisors.insert(sink, Arc::new(sink_stage));
+    let exited = LifecycleExit::Completed(StageSnapshot {
+        accounting: Box::new(ExecutionAccounting {
+            errors_total: exit_errors,
+            ..Default::default()
+        }),
+        causal_context: Default::default(),
+    });
+    let (exit_tx, exit_rx) = tokio::sync::oneshot::channel::<()>();
+    let (report_tx, report_rx) = tokio::sync::oneshot::channel::<()>();
+    let outcome = exited.clone();
+    ctx.resources.exits.get_mut().unwrap().push(
+        async move {
+            exit_rx.await.unwrap();
+            report_tx.send(()).unwrap();
+            E::ChildExited(StageExit {
+                stage_id: sink,
+                outcome,
+            })
+        }
+        .boxed(),
+    );
+    ctx.resources.catch_up_reports.get_mut().unwrap().push(
+        async move {
+            report_rx.await.unwrap();
+            E::ChildCaughtUp(StageAck {
+                stage_id: sink,
+                milestone: StageMilestone::CaughtUp,
+                snapshot: Default::default(),
+            })
+        }
+        .boxed(),
+    );
+    let (_sender, receiver, watcher) = ChannelBuilder::new().build(S::Created);
+    let mut states = watcher.subscribe();
+    let task = spawn_supervisor_loop(S::Created, system_id, ctx, receiver, watcher);
+    wait_for_state(&mut states, "Running", |s| matches!(s, S::Running)).await;
+    source_signals.complete();
+    wait_for_state(&mut states, "Draining", |s| matches!(s, S::Draining)).await;
+    exit_tx.send(()).unwrap();
+    sink_signals
+        .0
+        .send_modify(|results| results.exit = Some(exited));
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let state = states.borrow().clone();
+    (state, journal.read_all_unordered().await.unwrap())
+}
+
+pub async fn catch_up_after_exit_publishes_evidence(
+    make_journals: fn() -> Box<dyn FlowJournalFactory>,
+) {
+    let (state, rows) = exit_before_catch_up_report(make_journals, 0).await;
+    assert_eq!(state, S::Drained);
+    assert!(
+        row_position(&rows, |fact| matches!(
+            fact,
+            SystemFact::PipelineLifecycle(PipelineFact::SinksCaughtUp { .. })
+        )) < row_position(&rows, |fact| matches!(
+            fact,
+            SystemFact::PipelineLifecycle(PipelineFact::Completed { .. })
+        ))
+    );
+}
+
+pub async fn catch_up_after_exit_keeps_accounting(
+    make_journals: fn() -> Box<dyn FlowJournalFactory>,
+) {
+    let (state, rows) = exit_before_catch_up_report(make_journals, 2).await;
+    assert_eq!(state, S::Drained);
+    let errors = rows.iter().find_map(|row| match &row.payload {
+        SystemFact::PipelineLifecycle(PipelineFact::Completed { metrics, .. }) => {
+            Some(metrics.errors_total)
+        }
+        _ => None,
+    });
+    assert_eq!(
+        errors,
+        Some(2),
+        "the completed row keeps the accounting of the exit"
+    );
+}
+
+pub async fn pipeline_completed_rebuild_records_sinks_caught_up(
+    make_journals: fn() -> Box<dyn FlowJournalFactory>,
+) {
+    let _lock = bootstrap_test_lock_async().await;
+    let _guard = install_bootstrap_config(BootstrapConfig {
+        startup_mode: StartupMode::Auto,
+        ..Default::default()
+    });
+    for stopped in [false, true] {
+        let mut journals = make_journals();
+        let system_id = SystemId::new();
+        let journal = new_system_journal(&mut *journals, system_id);
+        let (topology, source, sink) = source_sink_topology_with_source();
+        let mut ctx = test_context(topology, system_id, journal.clone());
+        ctx.catch_up = Some(pending_catch_up(sink));
+        let source_stage = owned_test_stage(source, StageType::FiniteSource, None);
+        let source_signals = source_stage.signals.clone();
+        ctx.source_supervisors
+            .insert(source, Arc::new(source_stage));
+        let sink_stage = owned_test_stage(sink, StageType::Sink, None);
+        let sink_signals = sink_stage.signals.clone();
+        ctx.stage_supervisors.insert(sink, Arc::new(sink_stage));
+        let (sender, receiver, watcher) = ChannelBuilder::new().build(S::Created);
+        let mut states = watcher.subscribe();
+        let task = spawn_supervisor_loop(S::Created, system_id, ctx, receiver, watcher);
+        wait_for_state(&mut states, "Running", |s| matches!(s, S::Running)).await;
+        if stopped {
+            sender
+                .send(E::GracefulStop {
+                    timeout: Duration::from_secs(30),
+                })
+                .await
+                .unwrap();
+        } else {
+            source_signals.complete();
+        }
+        wait_for_state(&mut states, "Draining", |s| matches!(s, S::Draining)).await;
+        sink_signals.acknowledge(StageMilestone::CaughtUp);
+        sink_signals.complete();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(*states.borrow(), S::Drained, "stopped {stopped}");
+        let rows = journal.read_all_unordered().await.unwrap();
+        let caught_up = row_position(&rows, |fact| {
+            matches!(
+                fact,
+                SystemFact::PipelineLifecycle(PipelineFact::SinksCaughtUp { .. })
+            )
+        });
+        assert!(
+            caught_up
+                < row_position(&rows, |fact| matches!(
+                    fact,
+                    SystemFact::PipelineLifecycle(PipelineFact::Completed { .. })
+                )),
+            "stopped {stopped}"
+        );
+        if stopped {
+            assert!(
+                row_position(&rows, |fact| matches!(
+                    fact,
+                    SystemFact::PipelineLifecycle(PipelineFact::StopAdmitted {
+                        admission: PipelineStopAdmission::Graceful { .. }
+                    })
+                )) < caught_up
+            );
+        }
+    }
 }

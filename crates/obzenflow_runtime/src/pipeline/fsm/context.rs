@@ -11,7 +11,7 @@ use crate::pipeline::FlowStopMode;
 use crate::stages::common::stage_handle::{STOP_REASON_TIMEOUT, STOP_REASON_USER_STOP};
 use obzenflow_core::event::provenance::ExecutionAccounting;
 use obzenflow_core::event::{ChainEvent, SystemEvent, WriterId};
-use obzenflow_core::id::{FlowId, SystemId};
+use obzenflow_core::id::{FlowId, StageKey, SystemId};
 use obzenflow_core::journal::Journal;
 use obzenflow_core::StageId;
 use obzenflow_fsm::FsmContext;
@@ -97,6 +97,60 @@ pub(crate) struct ReconstructionProgress {
     pub(crate) crossings: tokio::sync::mpsc::UnboundedReceiver<()>,
 }
 
+#[derive(Debug)]
+pub(crate) enum SinkCatchUp {
+    Pending {
+        stages: Vec<StageKey>,
+        pending: HashSet<StageId>,
+        held: HashSet<StageId>,
+    },
+    CaughtUp {
+        held: HashSet<StageId>,
+    },
+}
+
+impl SinkCatchUp {
+    pub(crate) fn hold(&mut self, stage: StageId) {
+        match self {
+            Self::Pending { pending, held, .. } => {
+                pending.remove(&stage);
+                held.insert(stage);
+            }
+            Self::CaughtUp { held } => {
+                held.insert(stage);
+            }
+        }
+    }
+
+    pub(crate) fn catch_up(&mut self, stage: StageId) {
+        if let Self::Pending { pending, .. } = self {
+            pending.remove(&stage);
+        }
+    }
+
+    pub(crate) fn take_caught_up(&mut self) -> Option<Vec<StageKey>> {
+        let Self::Pending {
+            stages,
+            pending,
+            held,
+        } = self
+        else {
+            return None;
+        };
+        if !pending.is_empty() {
+            return None;
+        }
+        let stages = std::mem::take(stages);
+        let held = std::mem::take(held);
+        *self = Self::CaughtUp { held };
+        Some(stages)
+    }
+
+    pub(crate) fn ends_run(&self) -> bool {
+        matches!(self, Self::CaughtUp { held } if !held.is_empty())
+    }
+}
+
 pub(crate) struct PipelineContext {
     pub(crate) system_id: SystemId,
     pub(crate) topology: Arc<obzenflow_topology::Topology>,
@@ -114,6 +168,7 @@ pub(crate) struct PipelineContext {
     pub(crate) completed_stages: HashSet<StageId>,
     /// `None` outside resume and once completion is published.
     pub(crate) reconstruction: Option<ReconstructionProgress>,
+    pub(crate) catch_up: Option<SinkCatchUp>,
     pub(crate) metrics_journals: Option<crate::metrics::builder::MetricsJournals>,
     pub(crate) metrics_exporter: Option<Arc<dyn obzenflow_core::metrics::MetricsSnapshotExporter>>,
     pub(crate) stage_data_journals: Vec<(StageId, Arc<dyn Journal<ChainEvent>>)>,

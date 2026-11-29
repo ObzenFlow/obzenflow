@@ -4,8 +4,8 @@
 
 use super::SystemPortEvidence;
 use super::{
-    BoundEffect, Effect, EffectBindingUse, EffectContext, EffectError, EffectPortSlot,
-    EffectPortSlotSet, EffectSafety, IdempotencyKey, Named,
+    BoundEffect, Effect, EffectBindingUse, EffectContext, EffectError, EffectGuarantee,
+    EffectPortSlot, EffectPortSlotSet, IdempotencyKey, Named,
 };
 use crate::commands::CallRequest;
 use async_trait::async_trait;
@@ -74,41 +74,38 @@ pub trait Keyed {
 
 mod sealed {
     #[diagnostic::on_unimplemented(
-        message = "`{Self}` is not a request safety class",
-        note = "a request's `Safety` is `Idempotent`, `RequiresKey`, `AtLeastOnce`, `AtMostOnce` or `Transactional`"
+        message = "`{Self}` is not a guarantee of a request",
+        note = "the `Guarantee` of a request is `ExactlyOnceIdempotent`, `ExactlyOnceKeyed`, `ExactlyOnceTransactional`, `AtLeastOnce` or `AtMostOnce`"
     )]
-    pub trait CallSafety {}
+    pub trait CallGuarantee {}
 }
 
-/// A request's safety class, which `#[effect]` selects from the method's
-/// guarantee and parameters. No other class can be declared:
-///
 /// ```compile_fail,E0277
-/// # use obzenflow_runtime::effects::{CallSafety, EffectSafety};
+/// # use obzenflow_runtime::effects::{CallGuarantee, EffectGuarantee};
 /// struct Batched;
 ///
-/// impl CallSafety for Batched {
-///     # const SAFETY: EffectSafety = EffectSafety::Idempotent;
+/// impl CallGuarantee for Batched {
+///     # const GUARANTEE: EffectGuarantee = EffectGuarantee::ExactlyOnceIdempotent;
 /// }
 /// ```
 #[doc(hidden)]
 #[diagnostic::on_unimplemented(
-    message = "`{Self}` is not a request safety class",
-    note = "a request's `Safety` is `Idempotent`, `RequiresKey`, `AtLeastOnce`, `AtMostOnce` or `Transactional`"
+    message = "`{Self}` is not a guarantee of a request",
+    note = "the `Guarantee` of a request is `ExactlyOnceIdempotent`, `ExactlyOnceKeyed`, `ExactlyOnceTransactional`, `AtLeastOnce` or `AtMostOnce`"
 )]
-pub trait CallSafety: sealed::CallSafety {
+pub trait CallGuarantee: sealed::CallGuarantee {
     #[doc(hidden)]
-    const SAFETY: EffectSafety;
+    const GUARANTEE: EffectGuarantee;
 }
 
 /// An `exactly_once` request whose operation is idempotent.
 #[doc(hidden)]
-pub struct Idempotent;
+pub struct ExactlyOnceIdempotent;
 
 /// An `exactly_once` request whose system deduplicates by the key its `Keyed`
 /// impl derives.
 #[doc(hidden)]
-pub struct RequiresKey;
+pub struct ExactlyOnceKeyed;
 
 /// An `at_least_once` request whose destination may act again on resume.
 #[doc(hidden)]
@@ -122,43 +119,40 @@ pub struct AtMostOnce;
 /// An `exactly_once` request whose port commits its outcome through its
 /// `EffectCommitHandle`. The committed record is the outcome.
 #[doc(hidden)]
-pub struct Transactional;
+pub struct ExactlyOnceTransactional;
 
-impl sealed::CallSafety for Idempotent {}
-impl sealed::CallSafety for RequiresKey {}
-impl sealed::CallSafety for AtLeastOnce {}
-impl sealed::CallSafety for AtMostOnce {}
-impl sealed::CallSafety for Transactional {}
+impl sealed::CallGuarantee for ExactlyOnceIdempotent {}
+impl sealed::CallGuarantee for ExactlyOnceKeyed {}
+impl sealed::CallGuarantee for AtLeastOnce {}
+impl sealed::CallGuarantee for AtMostOnce {}
+impl sealed::CallGuarantee for ExactlyOnceTransactional {}
 
-impl CallSafety for Idempotent {
-    const SAFETY: EffectSafety = EffectSafety::Idempotent;
+impl CallGuarantee for ExactlyOnceIdempotent {
+    const GUARANTEE: EffectGuarantee = EffectGuarantee::ExactlyOnceIdempotent;
 }
 
-impl CallSafety for RequiresKey {
-    const SAFETY: EffectSafety = EffectSafety::NonIdempotentRequiresKey;
+impl CallGuarantee for ExactlyOnceKeyed {
+    const GUARANTEE: EffectGuarantee = EffectGuarantee::ExactlyOnceKeyed;
 }
 
-impl CallSafety for AtLeastOnce {
-    const SAFETY: EffectSafety = EffectSafety::NonIdempotentAtLeastOnce;
+impl CallGuarantee for AtLeastOnce {
+    const GUARANTEE: EffectGuarantee = EffectGuarantee::AtLeastOnce;
 }
 
-impl CallSafety for AtMostOnce {
-    const SAFETY: EffectSafety = EffectSafety::NonIdempotentAtMostOnce;
+impl CallGuarantee for AtMostOnce {
+    const GUARANTEE: EffectGuarantee = EffectGuarantee::AtMostOnce;
 }
 
-impl CallSafety for Transactional {
-    const SAFETY: EffectSafety = EffectSafety::Transactional;
+impl CallGuarantee for ExactlyOnceTransactional {
+    const GUARANTEE: EffectGuarantee = EffectGuarantee::ExactlyOnceTransactional;
 }
 
-/// The key a request of each class sends. `#[effect]` implements it for
-/// `RequiresKey` per request, through the request's `Keyed` impl, so a
-/// missing key is reported at the method that takes one.
 #[doc(hidden)]
 pub trait KeyRule<R> {
     fn key(request: &R) -> Option<IdempotencyKey>;
 }
 
-impl<R> KeyRule<R> for Idempotent {
+impl<R> KeyRule<R> for ExactlyOnceIdempotent {
     fn key(_: &R) -> Option<IdempotencyKey> {
         None
     }
@@ -176,7 +170,7 @@ impl<R> KeyRule<R> for AtMostOnce {
     }
 }
 
-impl<R> KeyRule<R> for Transactional {
+impl<R> KeyRule<R> for ExactlyOnceTransactional {
     fn key(_: &R) -> Option<IdempotencyKey> {
         None
     }
@@ -226,7 +220,7 @@ impl<R: CallRequest> std::fmt::Debug for Call<R> {
 impl<R: CallRequest> Effect for Call<R> {
     const EFFECT_TYPE: &'static str = R::EFFECT_TYPE;
     const SCHEMA_VERSION: u32 = R::SCHEMA_VERSION;
-    const SAFETY: EffectSafety = <R::Safety as CallSafety>::SAFETY;
+    const GUARANTEE: EffectGuarantee = <R::Guarantee as CallGuarantee>::GUARANTEE;
     type BindingMode = Named<SystemPortEvidence>;
     type Outcome = R::Outcome;
     type OutcomeSemantics = R::Records;
@@ -245,7 +239,7 @@ impl<R: CallRequest> Effect for Call<R> {
     }
 
     fn idempotency_key(&self) -> Option<IdempotencyKey> {
-        <R::Safety as KeyRule<R>>::key(&self.request)
+        <R::Guarantee as KeyRule<R>>::key(&self.request)
     }
 }
 

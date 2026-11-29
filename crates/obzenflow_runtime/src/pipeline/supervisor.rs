@@ -105,7 +105,7 @@ impl PipelineSupervisor {
         }
         // Fair polling prevents a busy command producer from starving physical
         // termination or acknowledgements. Empty observation sets stay pending.
-        const INPUTS: usize = 8;
+        const INPUTS: usize = 9;
         for offset in 0..INPUTS {
             let input = (self.next_input + offset) % INPUTS;
             let result = match input {
@@ -160,6 +160,7 @@ impl PipelineSupervisor {
                     },
                     None => Poll::Pending,
                 },
+                8 => Self::poll_observation(&mut ctx.resources.catch_up_reports, cx),
                 _ => Poll::Pending,
             };
             if result.is_ready() {

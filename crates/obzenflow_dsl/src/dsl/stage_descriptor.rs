@@ -1808,7 +1808,9 @@ fn check_transform_state<H>(state: &TransformState<H>) -> crate::stage_handle_ad
         TransformState::Cancelling(_) => StageStatus::Cancelling,
         TransformState::Cancelled(_) => StageStatus::Cancelled,
         TransformState::Initialized => StageStatus::Ready,
-        TransformState::Running => StageStatus::Running,
+        TransformState::Running | TransformState::Holding | TransformState::Held => {
+            StageStatus::Running
+        }
         TransformState::Draining | TransformState::ClosingCycle => StageStatus::Draining,
         TransformState::Drained => StageStatus::Drained,
         TransformState::Failed(_) => StageStatus::Failed,
@@ -2217,7 +2219,10 @@ fn check_stateful_state<H>(state: &StatefulState<H>) -> crate::stage_handle_adap
         StatefulState::Cancelling(_) => StageStatus::Cancelling,
         StatefulState::Cancelled(_) => StageStatus::Cancelled,
         StatefulState::Initialized => StageStatus::Ready,
-        StatefulState::Accumulating | StatefulState::Emitting => StageStatus::Running,
+        StatefulState::Accumulating
+        | StatefulState::Emitting
+        | StatefulState::Holding
+        | StatefulState::Held => StageStatus::Running,
         StatefulState::Draining | StatefulState::EmittingDuringDrain => StageStatus::Draining,
         StatefulState::Drained => StageStatus::Drained,
         StatefulState::Failed(_) => StageStatus::Failed,
@@ -2599,8 +2604,8 @@ mod tests {
     use obzenflow_runtime::control_plane::ControlPlaneProvider;
     use obzenflow_runtime::effects::{
         BoundEffect, Effect, EffectBinding, EffectBindingEvidence, EffectBindingUse, EffectContext,
-        EffectError, EffectPortSlotSet, EffectRegistrationBuilder, EffectSafety,
-        IdempotencyKeyPolicy, LogicalEffectBindingName, Named,
+        EffectError, EffectGuarantee, EffectPortSlotSet, EffectRegistrationBuilder,
+        LogicalEffectBindingName, Named,
     };
     use obzenflow_runtime::message_bus::FsmMessageBus;
     use obzenflow_runtime::stages::resources_builder::SubscriptionFactory;
@@ -2661,7 +2666,7 @@ mod tests {
     macro_rules! zero_slot_fixture {
         ($effect:ty) => {
             impl BoundEffect for $effect {
-                type BindingEvidence = SafetyBindingEvidence;
+                type BindingEvidence = FixtureBindingEvidence;
 
                 fn binding_use(&self) -> &EffectBindingUse<Self> {
                     &self.binding
@@ -2676,11 +2681,11 @@ mod tests {
 
     fn zero_slot_binding<E>(name: &str) -> EffectBinding<E>
     where
-        E: BoundEffect<BindingEvidence = SafetyBindingEvidence>,
+        E: BoundEffect<BindingEvidence = FixtureBindingEvidence>,
     {
         EffectRegistrationBuilder::<E>::new(
             LogicalEffectBindingName::new(name).unwrap(),
-            SafetyBindingEvidence,
+            FixtureBindingEvidence,
         )
         .finish()
         .unwrap()
@@ -2697,8 +2702,8 @@ mod tests {
     impl Effect for MissingKeyEffect {
         const EFFECT_TYPE: &'static str = "test.non_idempotent";
         const SCHEMA_VERSION: u32 = 1;
-        const SAFETY: EffectSafety = EffectSafety::NonIdempotentRequiresKey;
-        type BindingMode = Named<SafetyBindingEvidence>;
+        const GUARANTEE: EffectGuarantee = EffectGuarantee::ExactlyOnceKeyed;
+        type BindingMode = Named<FixtureBindingEvidence>;
 
         type Outcome = DemoTransactionalOutput;
         type OutcomeSemantics = obzenflow_runtime::effects::DomainFacts;
@@ -2717,46 +2722,46 @@ mod tests {
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
-    pub(super) struct SafetyBindingEvidence;
+    pub(super) struct FixtureBindingEvidence;
 
-    impl EffectBindingEvidence for SafetyBindingEvidence {
+    impl EffectBindingEvidence for FixtureBindingEvidence {
         const SCHEMA_VERSION: u32 = 1;
 
         fn canonical_bytes(&self) -> BoundedBindingEvidence {
-            BoundedBindingEvidence::try_new(b"safety-wrapper-fixture".to_vec()).unwrap()
+            BoundedBindingEvidence::try_new(b"fixture-binding".to_vec()).unwrap()
         }
     }
 
     #[derive(Clone, Debug)]
-    struct NamedSafetyEffect<const CLASS: u8> {
+    struct GuaranteeEffect<const VARIANT: u8> {
         binding: EffectBindingUse<Self>,
     }
 
     #[async_trait]
-    impl<const CLASS: u8> Effect for NamedSafetyEffect<CLASS> {
-        const EFFECT_TYPE: &'static str = match CLASS {
-            0 => "test.safety.idempotent",
-            1 => "test.safety.requires_key",
-            2 => "test.safety.at_least_once",
-            3 => "test.safety.transactional",
-            4 => "test.safety.at_most_once",
-            _ => panic!("unknown test safety class"),
+    impl<const VARIANT: u8> Effect for GuaranteeEffect<VARIANT> {
+        const EFFECT_TYPE: &'static str = match VARIANT {
+            0 => "test.guarantee.exactly_once_idempotent",
+            1 => "test.guarantee.exactly_once_keyed",
+            2 => "test.guarantee.at_least_once",
+            3 => "test.guarantee.exactly_once_transactional",
+            4 => "test.guarantee.at_most_once",
+            _ => panic!("unknown test guarantee"),
         };
         const SCHEMA_VERSION: u32 = 1;
-        const SAFETY: EffectSafety = match CLASS {
-            0 => EffectSafety::Idempotent,
-            1 => EffectSafety::NonIdempotentRequiresKey,
-            2 => EffectSafety::NonIdempotentAtLeastOnce,
-            3 => EffectSafety::Transactional,
-            4 => EffectSafety::NonIdempotentAtMostOnce,
-            _ => panic!("unknown test safety class"),
+        const GUARANTEE: EffectGuarantee = match VARIANT {
+            0 => EffectGuarantee::ExactlyOnceIdempotent,
+            1 => EffectGuarantee::ExactlyOnceKeyed,
+            2 => EffectGuarantee::AtLeastOnce,
+            3 => EffectGuarantee::ExactlyOnceTransactional,
+            4 => EffectGuarantee::AtMostOnce,
+            _ => panic!("unknown test guarantee"),
         };
-        type BindingMode = Named<SafetyBindingEvidence>;
+        type BindingMode = Named<FixtureBindingEvidence>;
         type Outcome = ();
         type OutcomeSemantics = obzenflow_runtime::effects::RecordedReply;
 
         fn label(&self) -> &str {
-            "named_safety"
+            "guarantee"
         }
 
         fn canonical_input(&self) -> serde_json::Value {
@@ -2768,8 +2773,8 @@ mod tests {
         }
     }
 
-    impl<const CLASS: u8> BoundEffect for NamedSafetyEffect<CLASS> {
-        type BindingEvidence = SafetyBindingEvidence;
+    impl<const VARIANT: u8> BoundEffect for GuaranteeEffect<VARIANT> {
+        type BindingEvidence = FixtureBindingEvidence;
 
         fn binding_use(&self) -> &EffectBindingUse<Self> {
             &self.binding
@@ -2780,8 +2785,8 @@ mod tests {
         }
     }
 
-    fn safety_binding<const CLASS: u8>() -> EffectBinding<NamedSafetyEffect<CLASS>> {
-        zero_slot_binding(&format!("safety_{CLASS}"))
+    fn guarantee_binding<const VARIANT: u8>() -> EffectBinding<GuaranteeEffect<VARIANT>> {
+        zero_slot_binding(&format!("guarantee_{VARIANT}"))
     }
 
     #[test]
@@ -2800,10 +2805,7 @@ mod tests {
     fn effect_declaration_constructor_closes_missing_key_strategy() {
         let declaration =
             EffectDeclaration::named(&zero_slot_binding::<MissingKeyEffect>("missing_key"));
-        assert_eq!(
-            declaration.idempotency_key_policy(),
-            IdempotencyKeyPolicy::Required
-        );
+        assert_eq!(declaration.guarantee(), EffectGuarantee::ExactlyOnceKeyed);
         let registry = EffectPortRegistry::collect_from_declarations([&declaration]).unwrap();
 
         validate_effect_declarations(
@@ -2837,35 +2839,35 @@ mod tests {
     fn declarations_bare_preserve_port_guarantees() {
         let declarations = [
             (
-                EffectDeclaration::named(&safety_binding::<0>()),
-                EffectSafety::Idempotent,
+                EffectDeclaration::named(&guarantee_binding::<0>()),
+                EffectGuarantee::ExactlyOnceIdempotent,
             ),
             (
-                EffectDeclaration::named(&safety_binding::<1>()),
-                EffectSafety::NonIdempotentRequiresKey,
+                EffectDeclaration::named(&guarantee_binding::<1>()),
+                EffectGuarantee::ExactlyOnceKeyed,
             ),
             (
-                EffectDeclaration::named(&safety_binding::<2>()),
-                EffectSafety::NonIdempotentAtLeastOnce,
+                EffectDeclaration::named(&guarantee_binding::<2>()),
+                EffectGuarantee::AtLeastOnce,
             ),
             (
-                EffectDeclaration::named(&safety_binding::<3>()),
-                EffectSafety::Transactional,
+                EffectDeclaration::named(&guarantee_binding::<3>()),
+                EffectGuarantee::ExactlyOnceTransactional,
             ),
             (
-                EffectDeclaration::named(&safety_binding::<4>()),
-                EffectSafety::NonIdempotentAtMostOnce,
+                EffectDeclaration::named(&guarantee_binding::<4>()),
+                EffectGuarantee::AtMostOnce,
             ),
         ];
-        for (declaration, safety) in declarations {
-            assert_eq!(declaration.safety(), safety);
+        for (declaration, guarantee) in declarations {
+            assert_eq!(declaration.guarantee(), guarantee);
             validate_effect_declarations(
                 "declared_guarantee",
                 &[declaration],
                 &EffectPortRegistry::new(),
                 obzenflow_runtime::execution::EffectPortRegistrationPolicy::OptionalStrictReplay,
             )
-            .expect("the effect type declares its safety");
+            .expect("the effect type declares its guarantee");
         }
     }
 
@@ -2880,8 +2882,8 @@ mod tests {
     impl Effect for DemoDuplicateEffect {
         const EFFECT_TYPE: &'static str = "test.duplicate";
         const SCHEMA_VERSION: u32 = 1;
-        const SAFETY: EffectSafety = EffectSafety::Idempotent;
-        type BindingMode = Named<SafetyBindingEvidence>;
+        const GUARANTEE: EffectGuarantee = EffectGuarantee::ExactlyOnceIdempotent;
+        type BindingMode = Named<FixtureBindingEvidence>;
 
         type Outcome = DemoTransactionalOutput;
         type OutcomeSemantics = obzenflow_runtime::effects::DomainFacts;
@@ -2905,7 +2907,7 @@ mod tests {
     }
 
     impl<const SECOND: bool> BoundEffect for ObserverFixtureEffect<SECOND> {
-        type BindingEvidence = SafetyBindingEvidence;
+        type BindingEvidence = FixtureBindingEvidence;
 
         fn binding_use(&self) -> &EffectBindingUse<Self> {
             &self.binding
@@ -2926,8 +2928,8 @@ mod tests {
     impl<const SECOND: bool> Effect for ObserverFixtureEffect<SECOND> {
         const EFFECT_TYPE: &'static str = if SECOND { "effect.b" } else { "effect.a" };
         const SCHEMA_VERSION: u32 = 1;
-        const SAFETY: EffectSafety = EffectSafety::Idempotent;
-        type BindingMode = Named<SafetyBindingEvidence>;
+        const GUARANTEE: EffectGuarantee = EffectGuarantee::ExactlyOnceIdempotent;
+        type BindingMode = Named<FixtureBindingEvidence>;
 
         type Outcome = ();
         type OutcomeSemantics = obzenflow_runtime::effects::RecordedReply;

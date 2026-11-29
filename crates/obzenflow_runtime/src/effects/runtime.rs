@@ -7,7 +7,7 @@ mod sink_group;
 use super::boundary::PhysicalCallOutcome;
 use super::history::{validate_affine_terminal_group, validate_invariant_settlement_evidence};
 use super::*;
-use crate::execution::{ExecutionPosition, StageRecording, UnrecordedEffect};
+use crate::execution::{ExecutionPosition, RecordedSuccess, StageRecording, UnrecordedEffect};
 use crate::stages::common::supervision::catch_up::{CatchUpDisposition, CatchUpEvent};
 use obzenflow_core::event::payloads::effect_payload::{
     CallKind, CAPTURE_EFFECT_TYPE, SETTLEMENT_EFFECT_TYPE,
@@ -54,10 +54,10 @@ fn last_query_attempt(history: &EffectCursorHistory) -> Result<Option<EffectReco
     Ok(None)
 }
 
-fn is_affine(safety: EffectSafety) -> bool {
+fn is_affine(guarantee: EffectGuarantee) -> bool {
     matches!(
-        safety,
-        EffectSafety::NonIdempotentAtLeastOnce | EffectSafety::NonIdempotentAtMostOnce
+        guarantee,
+        EffectGuarantee::AtLeastOnce | EffectGuarantee::AtMostOnce
     )
 }
 
@@ -173,8 +173,6 @@ impl AffineStart {
     }
 }
 
-/// Authority and durable identity prepared after history selection and live
-/// admission, then consumed by exactly one safety-specific execution path.
 struct PreparedLiveEffect {
     identity: EffectIdentity,
     cursor: EffectCursor,
@@ -182,6 +180,48 @@ struct PreparedLiveEffect {
     descriptor: EffectDescriptor,
     binding_context: EffectContext,
     committed_waits: u32,
+    expected_reply: Option<ExpectedReply>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ExpectedReply(Vec<(Option<obzenflow_core::EventType>, Value)>);
+
+impl ExpectedReply {
+    fn recorded(records: &[&EffectRecord]) -> Self {
+        Self(
+            records
+                .iter()
+                .filter_map(|record| match &record.outcome {
+                    EffectOutcomePayload::Succeeded { output } => Some((None, output.clone())),
+                    EffectOutcomePayload::SucceededFact {
+                        event_type, output, ..
+                    } => Some((Some(event_type.clone()), output.clone())),
+                    EffectOutcomePayload::Failed { .. } => None,
+                })
+                .collect(),
+        )
+    }
+
+    fn matches(&self, success: &PreparedEffectSuccess) -> bool {
+        match success {
+            PreparedEffectSuccess::RecordedReply(output) => {
+                matches!(self.0.as_slice(), [(None, recorded)] if recorded == output)
+            }
+            PreparedEffectSuccess::DomainFacts(facts) => {
+                facts.len() == self.0.len()
+                    && facts
+                        .iter()
+                        .zip(&self.0)
+                        .all(|(fact, (event_type, output))| {
+                            event_type.as_ref() == Some(&fact.event_type)
+                                && fact
+                                    .payload
+                                    .contract_body()
+                                    .is_ok_and(|body| &body == output)
+                        })
+            }
+        }
+    }
 }
 
 struct LiveCall {
@@ -373,6 +413,7 @@ enum AuthoringHalt {
     /// A replay reached a cursor its recording holds no outcome for
     /// (FLOWIP-134i B13).
     RecordingEnded(EffectCursor),
+    Held(EffectCursor),
     Reconstruction(ReconstructionRefusal),
     Crossing(crate::stages::common::handler_error::StageFatal),
 }
@@ -383,13 +424,21 @@ impl AuthoringHalt {
             Self::Binding(fault) => EffectError::BindingAuthority {
                 fault: fault.clone(),
             },
-            Self::RecordingEnded(cursor) => EffectError::RecordingEnded {
+            Self::RecordingEnded(cursor) | Self::Held(cursor) => EffectError::RecordingEnded {
                 cursor: cursor.clone(),
             },
             Self::Reconstruction(refusal) => refusal.error(),
             Self::Crossing(fatal) if fatal.reason.departs_from_archive() => {
                 EffectError::RecordingDeparture {
                     detail: fatal.detail.clone(),
+                }
+            }
+            Self::Crossing(fatal)
+                if fatal.reason
+                    == obzenflow_core::event::StageFatalReason::DestinationUnwritable =>
+            {
+                EffectError::DestinationUnwritable {
+                    message: fatal.detail.clone(),
                 }
             }
             Self::Crossing(fatal)
@@ -404,11 +453,13 @@ impl AuthoringHalt {
     fn stage_fatal(&self) -> crate::stages::common::handler_error::StageFatal {
         match self {
             Self::Binding(fault) => fault.stage_fatal(),
-            Self::RecordingEnded(_) => crate::stages::common::handler_error::StageFatal::new(
-                obzenflow_core::event::StageFatalCode::Replay,
-                obzenflow_core::event::StageFatalReason::RecordingEnded,
-                self.error().to_string(),
-            ),
+            Self::RecordingEnded(_) | Self::Held(_) => {
+                crate::stages::common::handler_error::StageFatal::new(
+                    obzenflow_core::event::StageFatalCode::Replay,
+                    obzenflow_core::event::StageFatalReason::RecordingEnded,
+                    self.error().to_string(),
+                )
+            }
             Self::Reconstruction(ReconstructionRefusal::Departed(departure)) => {
                 departure.stage_fatal()
             }
@@ -531,6 +582,21 @@ impl EffectsCore {
         self.halt.get_or_insert(halt).error()
     }
 
+    fn end_of_recording(&self) -> crate::execution::EndOfRecording {
+        self.ctx
+            .stage
+            .runtime_execution
+            .end_of_recording(self.ctx.stage.stage_id)
+    }
+
+    fn latch_recording_end(&mut self, cursor: EffectCursor) -> EffectError {
+        let halt = match self.end_of_recording() {
+            crate::execution::EndOfRecording::Stop => AuthoringHalt::RecordingEnded(cursor),
+            crate::execution::EndOfRecording::Hold => AuthoringHalt::Held(cursor),
+        };
+        self.latch(halt)
+    }
+
     fn latch_binding_fault(&mut self, fault: BindingAuthorityFault) -> EffectError {
         self.latch(AuthoringHalt::Binding(fault))
     }
@@ -599,7 +665,50 @@ impl EffectsCore {
             .as_ref()
             .is_some_and(|flow| flow.stage_type == obzenflow_core::event::context::StageType::Sink)
             && self.ctx.stage.runtime_execution.resume_control().is_none()
+            && !self.executes_recorded_success()
             && self.is_replaying()
+    }
+
+    fn executes_recorded_success(&self) -> bool {
+        self.ctx
+            .stage
+            .runtime_execution
+            .recorded_success(ExecutionPosition {
+                stage_id: self.ctx.stage.stage_id,
+                position: self.ctx.input_seq,
+                generation: None,
+            })
+            == RecordedSuccess::Execute
+    }
+
+    fn check_rebuilt_reply(
+        &mut self,
+        cursor: &EffectCursor,
+        expected: &ExpectedReply,
+        reply: Result<&PreparedEffectSuccess, &EffectError>,
+    ) {
+        use crate::stages::common::handler_error::StageFatal;
+        use obzenflow_core::event::{StageFatalCode, StageFatalReason};
+        let fatal = match reply {
+            Ok(success) if expected.matches(success) => return,
+            Ok(_) => StageFatal::new(
+                StageFatalCode::Replay,
+                StageFatalReason::DestinationChanged,
+                format!(
+                    "The reply of the destination for effect {}#{}/{} is different from the \
+                     recorded reply.",
+                    cursor.stage_key.as_str(),
+                    cursor.input_seq,
+                    cursor.effect_ordinal
+                ),
+            ),
+            Err(error) => StageFatal::new(
+                StageFatalCode::Resource,
+                StageFatalReason::DestinationUnwritable,
+                error.semantic_reason(),
+            ),
+        };
+        self.halt.get_or_insert(AuthoringHalt::Crossing(fatal));
     }
 
     async fn record_replay_rejection<T>(
@@ -638,9 +747,7 @@ impl EffectsCore {
             UnrecordedEffect::Corrupt => {
                 Some(self.refuse(ReconstructionRefusal::Unrecorded { cursor }))
             }
-            UnrecordedEffect::RecordingEnded => {
-                Some(self.latch(AuthoringHalt::RecordingEnded(cursor)))
-            }
+            UnrecordedEffect::RecordingEnded => Some(self.latch_recording_end(cursor)),
         }
     }
 
@@ -722,6 +829,22 @@ impl EffectsCore {
         self.halt.as_ref().map(AuthoringHalt::stage_fatal)
     }
 
+    pub(crate) fn authoring_halt_error(
+        &self,
+    ) -> Option<crate::stages::common::handler_error::HandlerError> {
+        use crate::stages::common::handler_error::HandlerError;
+        let halt = self.halt.as_ref()?;
+        let fatal = halt.stage_fatal();
+        Some(match halt {
+            AuthoringHalt::Held(_) => HandlerError::Held(fatal),
+            _ => HandlerError::Fatal(fatal),
+        })
+    }
+
+    fn halted(&self) -> bool {
+        self.halt.is_some()
+    }
+
     #[cfg(test)]
     pub(crate) fn next_effect_ordinal_for_test(&self) -> EffectOrdinal {
         self.next_effect_ordinal
@@ -791,6 +914,7 @@ impl EffectsCore {
             self.ctx.stage.runtime_execution.resume_control(),
             self.ctx.stage.effect_history.as_ref(),
         ) {
+            (None, Some(history)) if self.executes_recorded_success() => history.actions().clone(),
             (None, _) => return Ok(ActionPlan::Unchecked),
             (Some(control), Some(history)) if !control.stage_is_live(self.ctx.stage.stage_id) => {
                 history.actions().clone()
@@ -1342,12 +1466,23 @@ impl EffectsCore {
         result: Result<T, EffectError>,
     ) -> Result<T, EffectError> {
         if let Err(error) = &result {
-            if let EffectError::DestinationChanged { message } = error {
+            let stop = match error {
+                EffectError::DestinationChanged { message } => Some((
+                    obzenflow_core::event::StageFatalCode::Replay,
+                    obzenflow_core::event::StageFatalReason::DestinationChanged,
+                    message,
+                )),
+                EffectError::DestinationUnwritable { message } => Some((
+                    obzenflow_core::event::StageFatalCode::Resource,
+                    obzenflow_core::event::StageFatalReason::DestinationUnwritable,
+                    message,
+                )),
+                _ => None,
+            };
+            if let Some((code, reason, message)) = stop {
                 self.halt.get_or_insert_with(|| {
                     AuthoringHalt::Crossing(crate::stages::common::handler_error::StageFatal::new(
-                        obzenflow_core::event::StageFatalCode::Replay,
-                        obzenflow_core::event::StageFatalReason::DestinationChanged,
-                        message,
+                        code, reason, message,
                     ))
                 });
             }
@@ -1393,13 +1528,13 @@ impl EffectsCore {
     where
         E: Effect,
     {
-        let safety = declaration.safety();
+        let guarantee = declaration.guarantee();
         // FLOWIP-120c G10: the missing-key check is a deterministic
         // validation error, so it sits above the effect-history lookup and
         // the boundary consult. Live and replay recompute the same error,
         // nothing is recorded under the cursor, and admission is never
         // charged for a call that can never execute.
-        if matches!(safety, EffectSafety::NonIdempotentRequiresKey)
+        if matches!(guarantee, EffectGuarantee::ExactlyOnceKeyed)
             && effect.idempotency_key().is_none()
         {
             return Err(EffectError::MissingIdempotencyKey {
@@ -1450,7 +1585,7 @@ impl EffectsCore {
         let selected = self.history_shape(merge_cursor_histories(&cursor, archived, current))?;
         let incorporated = self.incorporate_history(&selected.causal);
         self.history_shape(incorporated)?;
-        if is_affine(safety) {
+        if is_affine(guarantee) {
             self.history_shape(validate_affine_terminal_group(&cursor, &selected))?;
         }
 
@@ -1480,6 +1615,7 @@ impl EffectsCore {
         if let Some(refusal) = action_plan_mismatch(plan, &selection, &cursor) {
             return Err(self.refuse(refusal));
         }
+        let mut expected_reply = None;
         match selection {
             EffectHistorySelection::Hit(records) => {
                 let differs = selected.attempts.iter().any(|started| {
@@ -1532,10 +1668,57 @@ impl EffectsCore {
                 {
                     return output_result.map(SelectedCall::Reproduced);
                 }
-                if let (ActionPlan::Reproduce, Err(error), [record]) =
-                    (plan, &output_result, records.as_slice())
-                {
-                    if self.query_request.is_some() && is_query_failure(error) {
+                let rebuilt = output_result.is_ok()
+                    && selected.abandonment.is_none()
+                    && self.executes_recorded_success();
+                if rebuilt {
+                    expected_reply = Some(ExpectedReply::recorded(&record_refs));
+                } else {
+                    if let (ActionPlan::Reproduce, Err(error), [record]) =
+                        (plan, &output_result, records.as_slice())
+                    {
+                        if self.query_request.is_some() && is_query_failure(error) {
+                            for (wait, rows) in &selected.progress_batches {
+                                self.commit_replayed_progress_group(
+                                    &cursor,
+                                    *wait,
+                                    rows.clone(),
+                                    &selected,
+                                )
+                                .await?;
+                            }
+                            let attempt =
+                                selected.terminal_attempt.flatten().unwrap_or_else(|| {
+                                    EffectAttemptOrdinal::new(
+                                        u32::try_from(selected.progress_batches.len())
+                                            .unwrap_or(u32::MAX)
+                                            .saturating_add(1),
+                                    )
+                                });
+                            self.reauthor_recorded_crossing(super::ActionRow::Effect {
+                                cursor: cursor.clone(),
+                                attempt: Some(attempt),
+                            })
+                            .await?;
+                            self.commit_query_attempt_group(
+                                record.clone(),
+                                attempt,
+                                Duration::ZERO,
+                                RowLineage::Reproduced(None),
+                            )
+                            .await?;
+                            return output_result.map(SelectedCall::Reproduced);
+                        }
+                    }
+                    let materialization =
+                        self.history_shape(effect_record_group_materialization(&record_refs))?;
+                    if selected.attempts.is_empty()
+                        && selected.abandonment.is_none()
+                        && selected.terminal_group_events.is_empty()
+                    {
+                        if let Some(key) = &selected.idempotency_key {
+                            self.call_keys.insert(cursor.clone(), key.clone());
+                        }
                         for (wait, rows) in &selected.progress_batches {
                             self.commit_replayed_progress_group(
                                 &cursor,
@@ -1545,80 +1728,37 @@ impl EffectsCore {
                             )
                             .await?;
                         }
-                        let attempt = selected.terminal_attempt.flatten().unwrap_or_else(|| {
-                            EffectAttemptOrdinal::new(
-                                u32::try_from(selected.progress_batches.len())
-                                    .unwrap_or(u32::MAX)
-                                    .saturating_add(1),
-                            )
-                        });
-                        self.reauthor_recorded_crossing(super::ActionRow::Effect {
-                            cursor: cursor.clone(),
-                            attempt: Some(attempt),
-                        })
-                        .await?;
-                        self.commit_query_attempt_group(
-                            record.clone(),
-                            attempt,
-                            Duration::ZERO,
-                            RowLineage::Reproduced(None),
+                        self.append_replayed_records(
+                            cursor.clone(),
+                            descriptor_hash,
+                            descriptor,
+                            materialization,
                         )
                         .await?;
-                        return output_result.map(SelectedCall::Reproduced);
-                    }
-                }
-                let materialization =
-                    self.history_shape(effect_record_group_materialization(&record_refs))?;
-                if selected.attempts.is_empty()
-                    && selected.abandonment.is_none()
-                    && selected.terminal_group_events.is_empty()
-                {
-                    // Records supplied through the legacy record-only history
-                    // API carry no physical-group envelope. Reconstruct them
-                    // through the existing per-record path rather than
-                    // inventing an atomic cut the archive never proved.
-                    if let Some(key) = &selected.idempotency_key {
-                        self.call_keys.insert(cursor.clone(), key.clone());
-                    }
-                    for (wait, rows) in &selected.progress_batches {
-                        self.commit_replayed_progress_group(
-                            &cursor,
-                            *wait,
-                            rows.clone(),
+                    } else {
+                        self.append_replayed_history(
                             &selected,
+                            cursor.clone(),
+                            descriptor_hash,
+                            descriptor,
+                            materialization,
                         )
                         .await?;
                     }
-                    self.append_replayed_records(
-                        cursor.clone(),
-                        descriptor_hash,
-                        descriptor,
-                        materialization,
-                    )
-                    .await?;
-                } else {
-                    self.append_replayed_history(
-                        &selected,
-                        cursor.clone(),
-                        descriptor_hash,
-                        descriptor,
-                        materialization,
-                    )
-                    .await?;
+                    if let Some(abandoned) = selected.abandonment.as_ref() {
+                        return Err(EffectError::RecoveryAbandoned {
+                            last_started_attempt: abandoned.highest_started_attempt,
+                            failure_source: abandoned.cause.source.clone(),
+                            code: abandoned.cause.code.clone(),
+                            message: abandoned.message.clone(),
+                            boundary_retry: abandoned.retry,
+                        });
+                    }
+                    return output_result.map(SelectedCall::Reproduced);
                 }
-                if let Some(abandoned) = selected.abandonment.as_ref() {
-                    return Err(EffectError::RecoveryAbandoned {
-                        last_started_attempt: abandoned.highest_started_attempt,
-                        failure_source: abandoned.cause.source.clone(),
-                        code: abandoned.cause.code.clone(),
-                        message: abandoned.message.clone(),
-                        boundary_retry: abandoned.retry,
-                    });
-                }
-                return output_result.map(SelectedCall::Reproduced);
             }
             EffectHistorySelection::InDoubt(attempts) => {
-                if !is_affine(safety) {
+                if !is_affine(guarantee) {
                     return Err(self.refuse(ReconstructionRefusal::HistoryShape(
                         EffectError::EffectProvenanceMismatch(format!(
                             "effect cursor {cursor:?} has attempt history but effect '{}' records no attempt starts",
@@ -1631,16 +1771,19 @@ impl EffectsCore {
                         started.descriptor_hash != descriptor_hash
                             || started.effect_type.as_str() != E::EFFECT_TYPE
                     });
-                    let code = if differs {
-                        "request_differs"
-                    } else {
-                        "no_recorded_call"
-                    };
-                    let result = self
-                        .record_replay_rejection(cursor, descriptor_hash, descriptor, code)
-                        .await;
-                    self.observe_effect_result(E::EFFECT_TYPE, &result);
-                    return result;
+                    if differs || self.end_of_recording() == crate::execution::EndOfRecording::Stop
+                    {
+                        let code = if differs {
+                            "request_differs"
+                        } else {
+                            "no_recorded_call"
+                        };
+                        let result = self
+                            .record_replay_rejection(cursor, descriptor_hash, descriptor, code)
+                            .await;
+                        self.observe_effect_result(E::EFFECT_TYPE, &result);
+                        return result;
+                    }
                 }
                 for started in &attempts {
                     if started.descriptor_hash != descriptor_hash
@@ -1678,12 +1821,12 @@ impl EffectsCore {
                         highest_started_attempt = highest_started_attempt.get(),
                         "replay recording ends inside an attempt"
                     );
-                    return Err(self.latch(AuthoringHalt::RecordingEnded(cursor)));
+                    return Err(self.latch_recording_end(cursor));
                 }
                 self.append_replayed_prefix(&cursor, &selected, descriptor.clone())
                     .await?;
                 self.cross_before_live_action().await?;
-                if matches!(safety, EffectSafety::NonIdempotentAtMostOnce) {
+                if matches!(guarantee, EffectGuarantee::AtMostOnce) {
                     let causal_input_id = attempts
                         .first()
                         .map(|started| started.causal_input_id)
@@ -1715,9 +1858,14 @@ impl EffectsCore {
                 prior_attempts = attempts;
             }
             EffectHistorySelection::Miss => match plan {
+                ActionPlan::Live if self.executes_recorded_success() => {
+                    return Err(self.latch_recording_end(cursor));
+                }
                 ActionPlan::Live => self.cross_before_live_action().await?,
                 ActionPlan::Unchecked | ActionPlan::Reproduce => {
-                    if self.rejects_in_replay() {
+                    if self.rejects_in_replay()
+                        && self.end_of_recording() == crate::execution::EndOfRecording::Stop
+                    {
                         let result = self
                             .record_replay_rejection(
                                 cursor,
@@ -1755,7 +1903,7 @@ impl EffectsCore {
             identity: EffectIdentity {
                 additional: None,
                 effect_type: E::EFFECT_TYPE,
-                safety,
+                guarantee,
                 first: CallIdentity {
                     cursor: cursor.clone(),
                     idempotency_key: effect.idempotency_key(),
@@ -1766,6 +1914,7 @@ impl EffectsCore {
             descriptor,
             binding_context,
             committed_waits,
+            expected_reply,
         };
         if let Some(key) = &prepared.identity.first.idempotency_key {
             self.call_keys.insert(prepared.cursor.clone(), key.clone());
@@ -1799,22 +1948,43 @@ impl EffectsCore {
     async fn execute_live<E: Effect>(
         &mut self,
         effect: E,
+        mut prepared: PreparedLiveEffect,
+        prior_attempts: Vec<EffectAttemptStarted>,
+    ) -> Result<E::Outcome, EffectError> {
+        let Some(expected) = prepared.expected_reply.take() else {
+            return self
+                .execute_prepared(effect, prepared, prior_attempts)
+                .await;
+        };
+        let cursor = prepared.cursor.clone();
+        let result = self
+            .execute_prepared(effect, prepared, prior_attempts)
+            .await;
+        match &result {
+            Ok(output) => match E::OutcomeSemantics::prepare_success(output) {
+                Ok(success) => self.check_rebuilt_reply(&cursor, &expected, Ok(&success)),
+                Err(error) => self.check_rebuilt_reply(&cursor, &expected, Err(&error)),
+            },
+            Err(
+                EffectError::DestinationChanged { .. } | EffectError::DestinationUnwritable { .. },
+            ) => {}
+            Err(error) => self.check_rebuilt_reply(&cursor, &expected, Err(error)),
+        }
+        result
+    }
+
+    async fn execute_prepared<E: Effect>(
+        &mut self,
+        effect: E,
         prepared: PreparedLiveEffect,
         prior_attempts: Vec<EffectAttemptStarted>,
     ) -> Result<E::Outcome, EffectError> {
-        let safety = prepared.identity.safety;
-        if is_affine(safety) {
-            // Keep the generated affine state machine off the caller's async
-            // frame. `perform` is monomorphised for every effect safety class;
-            // storing this large future inline also bloats ordinary
-            // transactional/repeatable handler futures enough to exhaust the
-            // stage task stack before their own branch runs.
+        let guarantee = prepared.identity.guarantee;
+        if is_affine(guarantee) {
             return Box::pin(self.perform_affine(effect, prepared, prior_attempts)).await;
         }
 
-        if matches!(safety, EffectSafety::Transactional) {
-            // The transactional boundary owns another sizeable single-use
-            // future. Heap-pin it for the same frame-containment reason.
+        if matches!(guarantee, EffectGuarantee::ExactlyOnceTransactional) {
             return Box::pin(self.perform_transactional(effect, prepared)).await;
         }
 
@@ -1825,6 +1995,7 @@ impl EffectsCore {
             descriptor,
             binding_context,
             committed_waits,
+            ..
         } = prepared;
 
         let Some(boundary) = self.ctx.effect_boundary.clone() else {
@@ -2070,6 +2241,7 @@ impl EffectsCore {
             descriptor,
             binding_context,
             committed_waits,
+            ..
         } = prepared;
         let highest_prior_attempt = u32::try_from(prior_attempts.len()).map_err(|_| {
             EffectError::EffectProvenanceMismatch(
@@ -2095,7 +2267,7 @@ impl EffectsCore {
             let effect = Arc::new(effect);
             AffineEffectOperation::new_with_lifecycle(
                 highest_prior_attempt,
-                E::SAFETY,
+                E::GUARANTEE,
                 move |prior, lifecycle| {
                     let start = start.clone();
                     let effect = Arc::clone(&effect);
@@ -2988,7 +3160,7 @@ impl EffectsCore {
             descriptor_hash,
             descriptor,
             binding_context: mut effect_ctx,
-            committed_waits: _,
+            ..
         } = prepared;
         let output_ordinal = match E::OutcomeSemantics::KIND {
             EffectOutcomeKind::DomainFacts => Some(self.reserve_output_ordinal()?),

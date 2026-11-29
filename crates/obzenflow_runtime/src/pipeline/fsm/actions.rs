@@ -5,7 +5,7 @@
 //! Operations selected on transition edges. Every publication result returns
 //! to the FSM; child observations never read a journal.
 
-use super::{PipelineContext, PipelineFsmEvent as E, PublicationStep};
+use super::{PipelineContext, PipelineFsmEvent as E, PublicationStep, SinkCatchUp};
 use crate::pipeline::resources::StageCommand;
 use crate::pipeline::termination::{ExecutionOutcome, PublishedTermination};
 use crate::stages::common::stage_handle::{StageFailure, StageMilestone};
@@ -154,6 +154,41 @@ impl PipelineAction {
                             async move { E::ChildExited(child.wait_for_completion().await) }
                                 .boxed(),
                         );
+                }
+                if let Some(SinkCatchUp::Pending { pending, .. }) = &ctx.catch_up {
+                    let reports = ctx
+                        .resources
+                        .catch_up_reports
+                        .get_mut()
+                        .unwrap_or_else(|e| e.into_inner());
+                    for handle in ctx
+                        .stage_supervisors
+                        .values()
+                        .chain(ctx.source_supervisors.values())
+                    {
+                        let child = handle.clone();
+                        reports.push(
+                            async move {
+                                match child.wait_for_milestone(StageMilestone::Held).await {
+                                    Ok(ack) => E::ChildHeld(ack),
+                                    Err(_) => E::ObservationEnded,
+                                }
+                            }
+                            .boxed(),
+                        );
+                        if pending.contains(&handle.stage_id()) {
+                            let child = handle.clone();
+                            reports.push(
+                                async move {
+                                    match child.wait_for_milestone(StageMilestone::CaughtUp).await {
+                                        Ok(ack) => E::ChildCaughtUp(ack),
+                                        Err(_) => E::ObservationEnded,
+                                    }
+                                }
+                                .boxed(),
+                            );
+                        }
+                    }
                 }
             }
             Self::InitialiseStages

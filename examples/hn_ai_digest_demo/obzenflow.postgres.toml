@@ -16,6 +16,10 @@ endpoint = "ollama"
 model = "llama3.1:8b"
 request_timeout_ms = 150000
 
+# The journal can rebuild the digest table, so a rebuild can write to it.
+[runtime.stages.digest_summary]
+rebuild = "allowed"
+
 # The demo's own settings, as in obzenflow.toml.
 [app]
 stories = "scripted"

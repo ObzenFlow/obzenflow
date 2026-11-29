@@ -365,8 +365,8 @@ where
         let input = H::Input::try_from_event(&event)
             .map_err(|e| HandlerError::Deserialization(e.to_string()))?;
         let handler_result = self.handler.process(input, &mut fx).await;
-        if let Some(fatal) = fx.authoring_halt_fatal() {
-            return Err(HandlerError::Fatal(fatal));
+        if let Some(error) = fx.authoring_halt_error() {
+            return Err(error);
         }
         match handler_result {
             Ok(_completion) => match fx.end_of_invocation_fatal().await? {

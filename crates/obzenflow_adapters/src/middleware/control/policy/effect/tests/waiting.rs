@@ -825,7 +825,7 @@ fn invalid_outage_settings_fail_build() {
             factory.as_ref(),
             &config,
             &Arc::new(ControlMiddlewareAggregator::new()),
-            EffectSafety::Idempotent,
+            EffectGuarantee::ExactlyOnceIdempotent,
         ) else {
             panic!("an outage setting needs a breaker");
         };

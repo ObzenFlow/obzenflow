@@ -898,12 +898,12 @@ fn generated_request(
     let name = &method.signature.ident;
     let awaited = method.signature.asyncness.map(|_| quote!(.await));
     let cfgs = &method.cfgs;
-    let safety = match (method.guarantee, &method.takes) {
+    let guarantee = match (method.guarantee, &method.takes) {
         (Guarantee::AtLeast, _) => quote!(AtLeastOnce),
         (Guarantee::AtMost, _) => quote!(AtMostOnce),
-        (Guarantee::Exactly, Takes::Key { .. }) => quote!(RequiresKey),
-        (Guarantee::Exactly, Takes::Handle) => quote!(Transactional),
-        (Guarantee::Exactly, Takes::Nothing | Takes::Context) => quote!(Idempotent),
+        (Guarantee::Exactly, Takes::Key { .. }) => quote!(ExactlyOnceKeyed),
+        (Guarantee::Exactly, Takes::Handle) => quote!(ExactlyOnceTransactional),
+        (Guarantee::Exactly, Takes::Nothing | Takes::Context) => quote!(ExactlyOnceIdempotent),
     };
     let (records, outcome) = match method.records {
         Records::Facts => (
@@ -953,7 +953,7 @@ fn generated_request(
             impl #effects::CallRequest for #request {
                 const EFFECT_TYPE: &'static str = #effect_type;
                 #schema_version
-                type Safety = #effects::#safety;
+                type Guarantee = #effects::#guarantee;
                 type Port = #port;
                 type Outcome = #outcome;
                 type Records = #records;
@@ -996,7 +996,7 @@ fn key_items(effects: &TokenStream, request: &TypePath, method: &Ident, key: Spa
             #derived
         }
 
-        impl #effects::KeyRule<#request> for #effects::RequiresKey {
+        impl #effects::KeyRule<#request> for #effects::ExactlyOnceKeyed {
             fn key(request: &#request) -> ::core::option::Option<#effects::IdempotencyKey> {
                 ::core::option::Option::Some(key_of(request))
             }
@@ -1177,7 +1177,7 @@ mod tests {
             "{expanded}"
         );
         assert!(
-            expanded.contains("type Safety = :: obzenflow :: effects :: Idempotent"),
+            expanded.contains("type Guarantee = :: obzenflow :: effects :: ExactlyOnceIdempotent"),
             "{expanded}"
         );
         assert!(
@@ -1187,7 +1187,7 @@ mod tests {
     }
 
     #[test]
-    fn each_guarantee_and_parameter_shape_selects_its_class() {
+    fn method_shape_selects_call_guarantee() {
         let expanded = expanded(syn::parse_quote! {
             trait LedgerPort: Send + Sync {
                 #[effect(type = "ledger.authorize", exactly_once)]
@@ -1209,7 +1209,7 @@ mod tests {
         });
 
         assert!(
-            expanded.contains("type Safety = :: obzenflow :: effects :: RequiresKey"),
+            expanded.contains("type Guarantee = :: obzenflow :: effects :: ExactlyOnceKeyed"),
             "{expanded}"
         );
         assert!(
@@ -1221,7 +1221,8 @@ mod tests {
             "{expanded}"
         );
         assert!(
-            expanded.contains("type Safety = :: obzenflow :: effects :: Transactional"),
+            expanded
+                .contains("type Guarantee = :: obzenflow :: effects :: ExactlyOnceTransactional"),
             "{expanded}"
         );
         assert!(
@@ -1233,7 +1234,7 @@ mod tests {
             "{expanded}"
         );
         assert!(
-            expanded.contains("type Safety = :: obzenflow :: effects :: AtLeastOnce"),
+            expanded.contains("type Guarantee = :: obzenflow :: effects :: AtLeastOnce"),
             "{expanded}"
         );
     }

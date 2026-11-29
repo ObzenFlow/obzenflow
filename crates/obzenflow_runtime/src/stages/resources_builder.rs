@@ -320,6 +320,21 @@ fn selected_feeds_by_upstream(
     selected
 }
 
+pub(crate) fn selected_event_types(
+    feed_plan: &FeedPlan,
+    stage: StageId,
+) -> HashMap<StageId, HashSet<obzenflow_core::EventDescriptor>> {
+    selected_feeds_by_upstream(&feed_plan.input_feeds(stage))
+        .into_iter()
+        .map(|(upstream, feeds)| {
+            (
+                upstream,
+                feeds.iter().map(|feed| feed.descriptor().clone()).collect(),
+            )
+        })
+        .collect()
+}
+
 /// Resources provided to stage creation
 pub struct StageResources {
     /// Flow execution ID (from pipeline)
@@ -558,21 +573,26 @@ impl StageResourcesBuilder {
         // FLOWIP-120u: the verb and the opened archive travel as separate
         // bootstrap fields, so an installed verb without an archive must fail
         // loud here rather than silently selecting Live.
-        let runtime_mode = match (
-            &self.replay_archive,
-            crate::bootstrap::bootstrap_config().replay.map(|r| r.verb),
-        ) {
-            (None, Some(verb)) => {
-                return Err(format!(
-                    "replay/resume bootstrap is installed (verb {verb:?}) but no opened archive \
-                     was provided; the host opens the archive into \
-                     BootstrapConfig::replay_archive (FLOWIP-120u); refusing to run live"
-                ));
-            }
-            (None, None) => RuntimeMode::Live,
-            (Some(_), Some(crate::bootstrap::ReplayVerb::Resume)) => RuntimeMode::Resume,
-            (Some(_), _) => RuntimeMode::Replay,
-        };
+        let replay = crate::bootstrap::bootstrap_config().replay;
+        let runtime_mode = RuntimeMode::selected(
+            replay.as_ref().map(|replay| replay.verb),
+            self.replay_archive.as_ref(),
+            || {
+                let named = replay.map(|replay| replay.stages).unwrap_or_default();
+                self.topology
+                    .stages()
+                    .filter(|stage| named.iter().any(|key| key == stage.name.as_str()))
+                    .map(|stage| StageId::from_topology_id(stage.id))
+                    .collect()
+            },
+        )
+        .map_err(|verb| {
+            format!(
+                "replay/resume bootstrap is installed (verb {verb:?}) but no opened archive \
+                 was provided; the host opens the archive into \
+                 BootstrapConfig::replay_archive (FLOWIP-120u); refusing to run live"
+            )
+        })?;
         let flow_runtime_execution =
             RuntimeExecution::new(runtime_mode, self.replay_archive.clone());
 
@@ -867,10 +887,7 @@ impl StageResourcesBuilder {
                 upstream_subscription_factory.recorded = Some(RecordedSubscription {
                     stage_key: stage_info.name.clone(),
                     archive: flow_runtime_execution.archive_for_io().cloned(),
-                    after: match runtime_mode {
-                        RuntimeMode::Replay => AfterRecord::Canonical,
-                        RuntimeMode::Live | RuntimeMode::Resume => AfterRecord::Record,
-                    },
+                    after: flow_runtime_execution.after_recorded_fan_in(),
                 });
             }
 

@@ -236,6 +236,14 @@ pub(super) async fn dispatch_draining<
                         .accumulate(&mut ctx.current_state, event, effect_context, scope)
                         .await;
                     if let Err(err) = &accumulate_result {
+                        if err.is_held() {
+                            ctx.instrumentation
+                                .in_flight_count
+                                .fetch_sub(1, Ordering::Relaxed);
+                            return Ok(EventLoopDirective::Transition(
+                                StatefulEvent::RecordingEnded,
+                            ));
+                        }
                         if let Some(fatal) = err.as_fatal() {
                             let duration = start.elapsed();
                             ctx.instrumentation
@@ -1181,6 +1189,7 @@ mod tests {
             buffered_eof: None,
             terminal_envelope: None,
             terminal_eof_kind: None,
+            terminal_eof_cause: Default::default(),
             last_consumed_envelope: None,
             instrumentation,
             upstream_subscription_factory,
@@ -1369,6 +1378,44 @@ mod tests {
                 "the failed input is acknowledged"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn stateful_rebuild_hold_writes_truncated_eof() {
+        use obzenflow_core::event::payloads::flow_control_payload::{
+            EofCause, EofKind, FlowControlPayload,
+        };
+        let mut total = draining_total().await;
+        let resources = total.context.resources_mut().unwrap();
+        resources.runtime_execution =
+            RuntimeExecution::new(RuntimeMode::Rebuild { stages: Vec::new() }, None);
+        for action in [
+            StatefulAction::<Total>::TruncateEnd,
+            StatefulAction::<Total>::ForwardEOF,
+            StatefulAction::<Total>::ReleaseInputs,
+        ] {
+            action.execute_resources(resources).await.unwrap();
+        }
+        let written = total.data_journal.read_causally_ordered().await.unwrap();
+        let ends: Vec<(EofKind, EofCause)> = written
+            .iter()
+            .filter_map(|record| match &record.payload {
+                ChainPayload::FlowControl(FlowControlPayload::Eof { kind, cause, .. }) => {
+                    Some((*kind, *cause))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ends, vec![(EofKind::Truncated, EofCause::Input)]);
+        assert!(
+            total
+                .error_journal
+                .read_causally_ordered()
+                .await
+                .unwrap()
+                .is_empty(),
+            "a held stage records no failure"
+        );
     }
 
     #[tokio::test]

@@ -8,6 +8,7 @@
 //! writing `run_manifest.json` in the run directory.
 
 use crate::event::context::StageType;
+use crate::event::EffectGuarantee;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -17,7 +18,7 @@ pub const RUN_MANIFEST_FILENAME: &str = "run_manifest.json";
 /// One version for the journal records, physical frames, and run manifest.
 /// Breaking any of these contracts requires a bump here and fresh archives.
 /// Framework package versions are provenance only, never archive admission gates.
-pub const JOURNAL_SCHEMA_VERSION: &str = "28.0";
+pub const JOURNAL_SCHEMA_VERSION: &str = "29.0";
 pub const EFFECT_ATTEMPT_HISTORY_CAPABILITY: &str = "effect_attempt_history";
 pub const BOUNDED_DIRECT_FACT_ADMISSION_CAPABILITY: &str = "bounded_direct_fact_admission";
 /// Every persisted effect descriptor carries an explicit portless/named binding identity.
@@ -42,6 +43,8 @@ pub struct RunManifest {
     pub created_at: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replay: Option<RunManifestReplayConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebuild: Option<RunManifestRebuildConfig>,
     /// Present when this run is a resume of a recorded archive (FLOWIP-120n).
     /// Omission is the current schema's representation of a non-resume run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -95,6 +98,14 @@ pub struct RunManifestReplayConfig {
     /// The archive this run read, canonicalized (FLOWIP-134i B16).
     pub replay_from: String,
     pub allow_incomplete_archive: bool,
+}
+
+/// `RunManifestRebuildConfig` records the canonical path of the run that a rebuild
+/// read and the sink stages that the operator selected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunManifestRebuildConfig {
+    pub rebuilt_from: String,
+    pub stages: Vec<String>,
 }
 
 /// Present when this run is a resume of a recorded archive (FLOWIP-120n).
@@ -183,6 +194,8 @@ pub struct RunManifestStage {
     pub max_open_keys: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_continuation: Option<crate::source::SourceContinuation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guarantees: Vec<EffectGuarantee>,
 }
 
 /// How a stage's input delivery order is fixed.
@@ -225,6 +238,7 @@ mod tests {
             flow_name: "test".to_string(),
             created_at: Utc::now(),
             replay: None,
+            rebuild: None,
             resume: None,
             interrupted_appends: Vec::new(),
             stages: HashMap::new(),

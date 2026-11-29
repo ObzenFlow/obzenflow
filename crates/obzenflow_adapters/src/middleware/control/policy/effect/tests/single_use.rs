@@ -493,7 +493,7 @@ async fn effect_resilience_guards_transactional_calls_without_retrying_them() {
         factory.as_ref(),
         &config,
         &control,
-        EffectSafety::Transactional,
+        EffectGuarantee::ExactlyOnceTransactional,
     )
     .expect("breaker-only transactional resilience should materialize");
     let boundary = boundary_with_chain(vec![resilience]);
@@ -533,7 +533,7 @@ async fn transactional_missing_commit_consumes_attempt_without_health_sample() {
         factory.as_ref(),
         &config,
         &control,
-        EffectSafety::Transactional,
+        EffectGuarantee::ExactlyOnceTransactional,
     )
     .expect("transactional resilience should materialize");
     let boundary = boundary_with_chain(vec![resilience]);
@@ -580,7 +580,7 @@ async fn transactional_terminal_group_failure_preserves_physical_success_sample(
         factory.as_ref(),
         &config,
         &control,
-        EffectSafety::Transactional,
+        EffectGuarantee::ExactlyOnceTransactional,
     )
     .expect("transactional resilience should materialize");
     let boundary = boundary_with_chain(vec![resilience]);
@@ -630,7 +630,7 @@ fn effect_resilience_rejects_retry_for_transactional_effects_at_materialization(
         factory.as_ref(),
         &config,
         &control,
-        EffectSafety::Transactional,
+        EffectGuarantee::ExactlyOnceTransactional,
     ) {
         Ok(_) => panic!("transactional effects cannot acquire retry authority"),
         Err(error) => error,
@@ -654,14 +654,14 @@ fn effect_resilience_and_standalone_limiter_cannot_share_one_effect_key() {
         resilience.as_ref(),
         &config,
         &control,
-        EffectSafety::Idempotent,
+        EffectGuarantee::ExactlyOnceIdempotent,
     )
     .expect("aggregate should claim the effect limiter key");
     let error = match materialize_effect_attachment(
         standalone.as_ref(),
         &config,
         &control,
-        EffectSafety::Idempotent,
+        EffectGuarantee::ExactlyOnceIdempotent,
     ) {
         Ok(_) => panic!("a second effect limiter must fail"),
         Err(error) => error,

@@ -26,10 +26,11 @@ pub use obzenflow_runtime::effects::{Keyed, SinkRequest, SinkRole};
 
 #[doc(hidden)]
 pub use obzenflow_runtime::effects::{
-    __async_trait, assert_port_answer, AtLeastOnce, AtMostOnce, Call, CallRequest, CallSafety,
-    DeclaredEffectSet, DomainFacts, EffectKind, EffectList, FieldsEffects, Idempotent, KeyRule,
-    NarrowedPort, PortAnswer, PortEffects, PortImpl, PortKind, PortReply, PortServesRequest,
-    QueryKind, RecordedReply, RequestList, RequiresKey, ServesPort, Transactional, WholePort,
+    __async_trait, assert_port_answer, AtLeastOnce, AtMostOnce, Call, CallGuarantee, CallRequest,
+    DeclaredEffectSet, DomainFacts, EffectKind, EffectList, ExactlyOnceIdempotent,
+    ExactlyOnceKeyed, ExactlyOnceTransactional, FieldsEffects, KeyRule, NarrowedPort, PortAnswer,
+    PortEffects, PortImpl, PortKind, PortReply, PortServesRequest, QueryKind, RecordedReply,
+    RequestList, ServesPort, WholePort,
 };
 
 /// Building blocks for simulated outside systems: a call log that answers a

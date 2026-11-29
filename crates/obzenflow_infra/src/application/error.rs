@@ -6,7 +6,8 @@ use super::presentation::shell_path;
 use crate::journal::disk::replay_archive::{DiskReplayArchive, ResumeEvidence};
 use obzenflow_core::journal::archive::ReplayError;
 use obzenflow_core::journal::archive_actions::{
-    decide, ArchiveOverrides, ArchiveRefusal, ArchiveWarning, FlowEvidence, ReplayVerb,
+    decide, ArchiveOverrides, ArchiveRefusal, ArchiveWarning, DestinationRefusal, FlowEvidence,
+    ReplayVerb,
 };
 use std::error::Error;
 use std::fmt;
@@ -47,6 +48,7 @@ impl ResumeAdvice {
                 &target.archive,
                 flow,
                 ArchiveOverrides::default(),
+                &[],
             ),
         }
     }
@@ -97,6 +99,10 @@ pub enum ApplicationError {
     /// A replay refused before any work, printed verbatim.
     ReplayRefused(String),
 
+    /// ObzenFlow refused a rebuild before the rebuild created its run directory.
+    /// `Display` prints only the text of the refusal.
+    RebuildRefused(String),
+
     /// Other error
     Other(Box<dyn Error + Send + Sync>),
 }
@@ -128,22 +134,16 @@ impl fmt::Display for ApplicationError {
                 }
                 f.write_str(", and a replay never executes an effect.\n")?;
                 match resume.as_deref() {
-                    Some(Ok(advice)) => match &advice.admission {
-                        Ok(_) => write!(
-                            f,
-                            "Resume {} to finish this run's work.",
-                            advice.run.display()
-                        ),
-                        Err(refusal) => f.write_str(&refusal_text(refusal)),
-                    },
-                    Some(Err(error)) => f.write_str(&resume_read_error(replayed, error)),
+                    Some(advice) => f.write_str(&resume_advice_text(replayed, advice)),
                     None => f.write_str(
                         "ObzenFlow cannot check whether this history can resume without the flow \
                          definition.",
                     ),
                 }
             }
-            Self::ResumeRefused(refusal) | Self::ReplayRefused(refusal) => f.write_str(refusal),
+            Self::ResumeRefused(refusal)
+            | Self::ReplayRefused(refusal)
+            | Self::RebuildRefused(refusal) => f.write_str(refusal),
             Self::Other(err) => write!(f, "Application error: {err}"),
         }
     }
@@ -184,23 +184,49 @@ impl From<&ArchiveRefusal> for ApplicationError {
 }
 
 pub(crate) fn archive_open_error(error: ReplayError) -> ApplicationError {
-    match error {
-        ReplayError::AncestorMissing { .. }
-        | ReplayError::AncestorUnreadable { .. }
-        | ReplayError::AncestorMissingSystemLog { .. }
-        | ReplayError::AncestorDisagrees { .. }
-        | ReplayError::NamespaceDisagrees { .. }
-        | ReplayError::AlreadyContinued { .. }
-        | ReplayError::StoppedBeforeTakeover { .. }
-        | ReplayError::ContinuedByAnother { .. }
-        | ReplayError::LocationNotWritable { .. }
-        | ReplayError::ReplayedRunMissing { .. } => {
+    match refused_verb(&error) {
+        Some(ReplayVerb::Rebuild) => ApplicationError::RebuildRefused(replay_error_text(&error)),
+        Some(ReplayVerb::Resume | ReplayVerb::Replay) => {
             ApplicationError::ResumeRefused(replay_error_text(&error))
         }
-        other => ApplicationError::InvalidConfiguration(format!(
+        None => ApplicationError::InvalidConfiguration(format!(
             "Failed to open replay archive: {}",
-            replay_error_text(&other)
+            replay_error_text(&error)
         )),
+    }
+}
+
+fn refused_verb(error: &ReplayError) -> Option<ReplayVerb> {
+    match error {
+        ReplayError::AncestorMissing { verb, .. }
+        | ReplayError::AncestorUnreadable { verb, .. }
+        | ReplayError::AncestorMissingSystemLog { verb, .. }
+        | ReplayError::AncestorDisagrees { verb, .. }
+        | ReplayError::NamespaceDisagrees { verb, .. }
+        | ReplayError::AlreadyContinued { verb, .. }
+        | ReplayError::HistoryInUse { verb, .. }
+        | ReplayError::StoppedBeforeTakeover { verb, .. }
+        | ReplayError::ContinuedByAnother { verb, .. }
+        | ReplayError::ReplayedRunMissing { verb, .. }
+        | ReplayError::RebuiltRunMissing { verb, .. } => Some(*verb),
+        ReplayError::LocationNotWritable { .. } => Some(ReplayVerb::Resume),
+        _ => None,
+    }
+}
+
+fn verb_phrase(verb: ReplayVerb) -> &'static str {
+    match verb {
+        ReplayVerb::Replay => "replay",
+        ReplayVerb::Resume => "resume",
+        ReplayVerb::Rebuild => "rebuild from",
+    }
+}
+
+fn verb_command(verb: ReplayVerb) -> &'static str {
+    match verb {
+        ReplayVerb::Replay => "Replay",
+        ReplayVerb::Resume => "Resume",
+        ReplayVerb::Rebuild => "Rebuild from",
     }
 }
 
@@ -221,6 +247,7 @@ impl ApplicationError {
         match refusal.verb() {
             ReplayVerb::Replay => Self::ReplayRefused(message),
             ReplayVerb::Resume => Self::ResumeRefused(message),
+            ReplayVerb::Rebuild => Self::RebuildRefused(message),
         }
     }
 }
@@ -246,8 +273,25 @@ fn refusal_text(refusal: &ArchiveRefusal) -> String {
              members: {}",
             members.join(", ")
         ),
+        ArchiveRefusal::Cycle {
+            verb: ReplayVerb::Rebuild,
+            members,
+            run,
+        } => {
+            let quoted: Vec<String> = members.iter().map(|member| format!("'{member}'")).collect();
+            format!(
+                "ObzenFlow cannot rebuild from {}, because the flow has a cycle through {}.\nTo \
+                 read this run, use obzenflow show {}.",
+                run.display(),
+                super::presentation::and_list(&quoted),
+                shell_path(run)
+            )
+        }
         ArchiveRefusal::StillRunning { verb, .. } => {
-            format!("{refusal}\nStop the run. Then {} it again.", verb.word())
+            format!(
+                "{refusal}\nStop the run. Then {} it again.",
+                verb_phrase(*verb)
+            )
         }
         ArchiveRefusal::NoWorkLeft { run } => {
             format!(
@@ -261,6 +305,39 @@ fn refusal_text(refusal: &ArchiveRefusal) -> String {
             format!("{refusal}\nTo replay its recorded prefix, add --allow-incomplete-archive.")
         }
         ArchiveRefusal::Sources { .. } => format!("{refusal}\nStart a new run."),
+        ArchiveRefusal::Destinations {
+            run,
+            refusals,
+            sinks,
+        } => refusals
+            .iter()
+            .map(|(stage, destination)| {
+                let cause = ArchiveRefusal::Destinations {
+                    run: run.clone(),
+                    refusals: vec![(stage.clone(), *destination)],
+                    sinks: sinks.clone(),
+                };
+                let remedy = match destination {
+                    DestinationRefusal::Unrecorded | DestinationRefusal::UnrecordedGuarantee => {
+                        "Start a new run to write to that destination. A new run makes every \
+                         effect call again."
+                            .to_string()
+                    }
+                    DestinationRefusal::UndeclaredGuarantee => {
+                        "Select a sink stage whose port method declares a guarantee.".to_string()
+                    }
+                    DestinationRefusal::Declares { .. } | DestinationRefusal::Recorded { .. } => {
+                        format!("Restore the destination of '{stage}' from a copy.")
+                    }
+                    DestinationRefusal::NotAllowed => format!(
+                        "Set rebuild = \"allowed\" under [runtime.stages.{stage}] only if the \
+                         journal can rebuild its destination."
+                    ),
+                };
+                format!("{cause}\n{remedy}")
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
     }
 }
 
@@ -313,54 +390,99 @@ pub(crate) fn replay_error_text(error: &ReplayError) -> String {
             "{error}\nRestore system.log from a copy of the run directory. To open the run as \
              interrupted from its stage journals instead, add --allow-incomplete-archive."
         ),
-        ReplayError::AncestorMissing { archive, ancestor }
+        ReplayError::AncestorMissing {
+            verb,
+            archive,
+            ancestor,
+        }
         | ReplayError::ReplayedRunMissing {
+            verb,
             replay: archive,
             replayed: ancestor,
+        }
+        | ReplayError::RebuiltRunMissing {
+            verb,
+            rebuild: archive,
+            rebuilt: ancestor,
         } => format!(
-            "{error}\nRestore {}. Then resume {} again.",
+            "{error}\nRestore {}. Then {} {} again.",
             ancestor.display(),
+            verb_phrase(*verb),
             archive.display()
         ),
         ReplayError::AncestorUnreadable {
+            verb,
             archive,
             ancestor,
             source,
         } => format!(
-            "ObzenFlow cannot resume {}. Its reconstruction did not complete, and ObzenFlow \
-             cannot read the archive that it resumed from, {}. {}\nRestore {}. Then resume {} \
-             again.",
+            "ObzenFlow cannot {} {}, because ObzenFlow cannot read its ancestor {}. {} did not \
+             complete its reconstruction, so ObzenFlow must also read {}. {}\nRestore {}. Then \
+             {} {} again.",
+            verb_phrase(*verb),
+            archive.display(),
+            ancestor.display(),
             archive.display(),
             ancestor.display(),
             replay_error_text(source),
             ancestor.display(),
+            verb_phrase(*verb),
             archive.display()
         ),
         ReplayError::AncestorMissingSystemLog {
+            verb,
             archive,
             ancestor,
             system_log,
         } => format!(
-            "{error}\nRestore {} from a copy. Then resume {} again. To open {} as interrupted \
-             from its stage journals instead, resume {} with --allow-incomplete-archive.",
+            "{error}\nRestore {} from a copy. Then {} {} again. To read {} from its stage \
+             journals without system.log, {} {} with --allow-incomplete-archive.",
             system_log.display(),
+            verb_phrase(*verb),
             archive.display(),
             ancestor.display(),
+            verb_phrase(*verb),
             archive.display()
         ),
         ReplayError::AncestorDisagrees {
-            archive, ancestor, ..
+            verb,
+            archive,
+            ancestor,
+            ..
         }
-        | ReplayError::NamespaceDisagrees { archive, ancestor } => format!(
-            "{error}\nRestore the original {}. Then resume {} again.",
+        | ReplayError::NamespaceDisagrees {
+            verb,
+            archive,
+            ancestor,
+        } => format!(
+            "{error}\nRestore the original {}. Then {} {} again.",
             ancestor.display(),
+            verb_phrase(*verb),
             archive.display()
         ),
-        ReplayError::AlreadyContinued { head, .. }
-        | ReplayError::ContinuedByAnother { head, .. }
-        | ReplayError::StoppedBeforeTakeover { parent: head, .. } => {
-            format!("{error}\nResume {} instead.", head.display())
+        ReplayError::AlreadyContinued { verb, head, .. }
+        | ReplayError::ContinuedByAnother { verb, head, .. }
+        | ReplayError::StoppedBeforeTakeover {
+            verb, parent: head, ..
+        } => {
+            format!(
+                "{error}\n{} {} instead.",
+                verb_command(*verb),
+                head.display()
+            )
         }
+        ReplayError::HistoryInUse {
+            verb: ReplayVerb::Rebuild,
+            archive,
+        } => format!(
+            "{error}\nWait until that run stops. Then rebuild from {} again.",
+            archive.display()
+        ),
+        ReplayError::HistoryInUse { verb, archive } => format!(
+            "{error}\nWait until the rebuild stops. Then {} {} again.",
+            verb_phrase(*verb),
+            archive.display()
+        ),
         ReplayError::ContinuationMissing { successor, .. } => format!(
             "{error}\nRestore {} to check whether this history can resume.",
             successor.display()
@@ -375,12 +497,33 @@ pub(crate) fn replay_error_text(error: &ReplayError) -> String {
     }
 }
 
+pub(crate) fn resume_advice_text(run: &Path, advice: &Result<ResumeAdvice, ReplayError>) -> String {
+    match advice {
+        Ok(advice) => match &advice.admission {
+            Ok(_) => format!(
+                "Resume {} to complete the work of this run.",
+                advice.run.display()
+            ),
+            Err(refusal) => refusal_text(refusal),
+        },
+        Err(error) => resume_read_error(run, error),
+    }
+}
+
 fn resume_read_error(run: &Path, error: &ReplayError) -> String {
     match error {
         ReplayError::ContinuationMissing { .. } => replay_error_text(error),
-        ReplayError::ReplayedRunMissing { replay, replayed } => format!(
+        ReplayError::ReplayedRunMissing {
+            replay, replayed, ..
+        } => format!(
             "{} replays {}, but that directory is missing.\nRestore {} to check whether this history can resume.",
             replay.display(), replayed.display(), replayed.display()
+        ),
+        ReplayError::RebuiltRunMissing {
+            rebuild, rebuilt, ..
+        } => format!(
+            "{} is missing. {} is a rebuild run that read {}.\nRestore {} to check if you can resume this history.",
+            rebuilt.display(), rebuild.display(), rebuilt.display(), rebuilt.display()
         ),
         ReplayError::MissingSystemLog { path }
         | ReplayError::AncestorMissingSystemLog { system_log: path, .. } => format!(
@@ -393,11 +536,18 @@ fn resume_read_error(run: &Path, error: &ReplayError) -> String {
         ReplayError::AncestorUnreadable { ancestor, source, .. } => format!(
             "ObzenFlow cannot read the ancestor {}.\n{}", ancestor.display(), resume_read_error(ancestor, source)
         ),
-        ReplayError::AncestorDisagrees { archive, ancestor, stage_key } => format!(
+        ReplayError::AncestorDisagrees {
+            archive,
+            ancestor,
+            stage_key,
+            ..
+        } => format!(
             "Source '{stage_key}' in {} disagrees with {}.\nRestore the ancestor to check whether this history can resume.",
             archive.display(), ancestor.display()
         ),
-        ReplayError::NamespaceDisagrees { archive, ancestor } => format!(
+        ReplayError::NamespaceDisagrees {
+            archive, ancestor, ..
+        } => format!(
             "{archive} and its ancestor {ancestor} record different identity namespaces.\n\
              Restore {ancestor} to check whether this history can resume.",
             archive = archive.display(), ancestor = ancestor.display()
@@ -435,6 +585,8 @@ mod tests {
             live_writer: false,
             sources,
             failure: FailureEvidence::Other,
+            sinks: Vec::new(),
+            guarantees: Vec::new(),
         }
     }
 
@@ -463,6 +615,8 @@ mod tests {
                 ("store_orders".to_string(), SourceContinuation::Refuse),
                 ("web_orders".to_string(), SourceContinuation::Refuse),
             ],
+            guarantees: Vec::new(),
+            rebuild_permissions: Vec::new(),
         };
         Ok(ResumeAdvice::judge(
             &ResumeEvidence {
@@ -662,63 +816,69 @@ mod tests {
             ),
             (
                 ReplayError::AncestorMissing {
+                    verb: ReplayVerb::Resume,
                     archive: path("/runs/r1"),
                     ancestor: path("/runs/r0"),
                 },
-                "ObzenFlow cannot resume /runs/r1. Its reconstruction did not complete, and the \
-                 archive that it resumed from, /runs/r0, is missing.\nRestore /runs/r0. Then \
-                 resume /runs/r1 again.",
+                "ObzenFlow cannot resume /runs/r1, because its ancestor /runs/r0 is missing. \
+                 /runs/r1 did not complete its reconstruction, so ObzenFlow must also read \
+                 /runs/r0.\nRestore /runs/r0. Then resume /runs/r1 again.",
             ),
             (
                 ReplayError::AncestorUnreadable {
+                    verb: ReplayVerb::Resume,
                     archive: path("/runs/r1"),
                     ancestor: path("/runs/r0"),
                     source: Box::new(schema()),
                 },
-                "ObzenFlow cannot resume /runs/r1. Its reconstruction did not complete, and \
-                 ObzenFlow cannot read the archive that it resumed from, /runs/r0. This build of \
-                 ObzenFlow does not support journal schema version 1. It supports version 2.\n\
-                 Record the run again with this build.\nRestore /runs/r0. Then resume /runs/r1 \
-                 again.",
+                "ObzenFlow cannot resume /runs/r1, because ObzenFlow cannot read its ancestor \
+                 /runs/r0. /runs/r1 did not complete its reconstruction, so ObzenFlow must also \
+                 read /runs/r0. This build of ObzenFlow does not support journal schema version \
+                 1. It supports version 2.\nRecord the run again with this build.\nRestore \
+                 /runs/r0. Then resume /runs/r1 again.",
             ),
             (
                 ReplayError::AncestorMissingSystemLog {
+                    verb: ReplayVerb::Resume,
                     archive: path("/runs/r1"),
                     ancestor: path("/runs/r0"),
                     system_log: path("/runs/r0/system.log"),
                 },
-                "ObzenFlow cannot resume /runs/r1. Its reconstruction did not complete, and the \
-                 archive that it resumed from, /runs/r0, has no system.log.\nRestore \
-                 /runs/r0/system.log from a copy. Then resume /runs/r1 again. To open /runs/r0 \
-                 as interrupted from its stage journals instead, resume /runs/r1 with \
-                 --allow-incomplete-archive.",
+                "ObzenFlow cannot resume /runs/r1, because its ancestor /runs/r0 has no \
+                 system.log. /runs/r1 did not complete its reconstruction, so ObzenFlow must also \
+                 read /runs/r0.\nRestore /runs/r0/system.log from a copy. Then resume /runs/r1 \
+                 again. To read /runs/r0 from its stage journals without system.log, resume \
+                 /runs/r1 with --allow-incomplete-archive.",
             ),
             (
                 ReplayError::AncestorDisagrees {
+                    verb: ReplayVerb::Resume,
                     archive: path("/runs/r1"),
                     ancestor: path("/runs/r0"),
                     stage_key: "orders".to_string(),
                 },
-                "ObzenFlow cannot resume /runs/r1. Its reconstruction did not complete, and the \
-                 archive that it resumed from, /runs/r0, disagrees with it at source 'orders'.\n\
-                 Restore the original /runs/r0. Then resume /runs/r1 again.",
+                "ObzenFlow cannot resume /runs/r1, because source 'orders' has different records \
+                 in /runs/r1 and in its ancestor /runs/r0.\nRestore the original /runs/r0. Then \
+                 resume /runs/r1 again.",
             ),
             (
                 ReplayError::NamespaceDisagrees {
+                    verb: ReplayVerb::Resume,
                     archive: path("/runs/r1"),
                     ancestor: path("/runs/r0"),
                 },
-                "ObzenFlow cannot resume /runs/r1. Its reconstruction did not complete, and the \
-                 archive that it resumed from, /runs/r0, records a different identity \
-                 namespace.\nRestore the original /runs/r0. Then resume /runs/r1 again.",
+                "ObzenFlow cannot resume /runs/r1, because its ancestor /runs/r0 records a \
+                 different identity namespace.\nRestore the original /runs/r0. Then resume \
+                 /runs/r1 again.",
             ),
             (
                 ReplayError::AlreadyContinued {
+                    verb: ReplayVerb::Resume,
                     archive: path("/runs/r0"),
                     head: path("/runs/r2"),
                 },
-                "ObzenFlow cannot resume /runs/r0, because /runs/r2 already resumed it. /runs/r2 \
-                 is the head of this history.\nResume /runs/r2 instead.",
+                "ObzenFlow cannot resume /runs/r0, because another run resumed it. /runs/r2 is \
+                 the head of this history.\nResume /runs/r2 instead.",
             ),
             (
                 ReplayError::ContinuationMissing {
@@ -730,20 +890,22 @@ mod tests {
             ),
             (
                 ReplayError::StoppedBeforeTakeover {
+                    verb: ReplayVerb::Resume,
                     archive: path("/runs/r1"),
                     parent: path("/runs/r0"),
                 },
-                "ObzenFlow cannot resume /runs/r1, because it stopped before it took over \
+                "ObzenFlow cannot resume /runs/r1, because /runs/r1 stopped before it continued \
                  /runs/r0.\nResume /runs/r0 instead.",
             ),
             (
                 ReplayError::ContinuedByAnother {
+                    verb: ReplayVerb::Resume,
                     archive: path("/runs/r1"),
                     parent: path("/runs/r0"),
                     head: path("/runs/r2"),
                 },
-                "ObzenFlow cannot resume /runs/r1, because /runs/r2 continued /runs/r0 and this \
-                 run did not.\nResume /runs/r2 instead.",
+                "ObzenFlow cannot resume /runs/r1, because /runs/r2 continued /runs/r0, and \
+                 /runs/r1 did not.\nResume /runs/r2 instead.",
             ),
             (
                 ReplayError::LocationNotWritable {
@@ -756,11 +918,95 @@ mod tests {
             ),
             (
                 ReplayError::ReplayedRunMissing {
+                    verb: ReplayVerb::Resume,
                     replay: path("/runs/r1"),
                     replayed: path("/runs/r0"),
                 },
-                "ObzenFlow cannot resume /runs/r1, because the run that it replays, /runs/r0, is \
-                 missing.\nRestore /runs/r0. Then resume /runs/r1 again.",
+                "ObzenFlow cannot resume /runs/r1, because /runs/r0 is missing. /runs/r1 is a \
+                 replay of /runs/r0.\nRestore /runs/r0. Then resume /runs/r1 again.",
+            ),
+            (
+                ReplayError::AlreadyContinued {
+                    verb: ReplayVerb::Rebuild,
+                    archive: path("/runs/r0"),
+                    head: path("/runs/r1"),
+                },
+                "ObzenFlow cannot rebuild from /runs/r0, because another run resumed it. /runs/r1 \
+                 is the head of this history.\nRebuild from /runs/r1 instead.",
+            ),
+            (
+                ReplayError::HistoryInUse {
+                    verb: ReplayVerb::Resume,
+                    archive: path("/runs/r0"),
+                },
+                "ObzenFlow cannot resume /runs/r0, because a rebuild of /runs/r0 still runs.\nWait \
+                 until the rebuild stops. Then resume /runs/r0 again.",
+            ),
+            (
+                ReplayError::HistoryInUse {
+                    verb: ReplayVerb::Rebuild,
+                    archive: path("/runs/r0"),
+                },
+                "ObzenFlow cannot rebuild from /runs/r0, because another resume or rebuild of \
+                 /runs/r0 still runs.\nWait until that run stops. Then rebuild from /runs/r0 \
+                 again.",
+            ),
+            (
+                ReplayError::StoppedBeforeTakeover {
+                    verb: ReplayVerb::Rebuild,
+                    archive: path("/runs/r1"),
+                    parent: path("/runs/r0"),
+                },
+                "ObzenFlow cannot rebuild from /runs/r1, because /runs/r1 stopped before it \
+                 continued /runs/r0.\nRebuild from /runs/r0 instead.",
+            ),
+            (
+                ReplayError::ContinuedByAnother {
+                    verb: ReplayVerb::Rebuild,
+                    archive: path("/runs/r1"),
+                    parent: path("/runs/r0"),
+                    head: path("/runs/r2"),
+                },
+                "ObzenFlow cannot rebuild from /runs/r1, because /runs/r2 continued /runs/r0, and \
+                 /runs/r1 did not.\nRebuild from /runs/r2 instead.",
+            ),
+            (
+                ReplayError::AncestorMissing {
+                    verb: ReplayVerb::Rebuild,
+                    archive: path("/runs/r1"),
+                    ancestor: path("/runs/r0"),
+                },
+                "ObzenFlow cannot rebuild from /runs/r1, because its ancestor /runs/r0 is missing. \
+                 /runs/r1 did not complete its reconstruction, so ObzenFlow must also read \
+                 /runs/r0.\nRestore /runs/r0. Then rebuild from /runs/r1 again.",
+            ),
+            (
+                ReplayError::ReplayedRunMissing {
+                    verb: ReplayVerb::Rebuild,
+                    replay: path("/runs/p"),
+                    replayed: path("/runs/b"),
+                },
+                "ObzenFlow cannot rebuild from /runs/p, because /runs/b is missing. /runs/p is a \
+                 replay of /runs/b.\nRestore /runs/b. Then rebuild from /runs/p again.",
+            ),
+            (
+                ReplayError::RebuiltRunMissing {
+                    verb: ReplayVerb::Resume,
+                    rebuild: path("/runs/b"),
+                    rebuilt: path("/runs/r1"),
+                },
+                "ObzenFlow cannot resume /runs/b, because /runs/r1 is missing. /runs/b is a \
+                 rebuild run that read /runs/r1.\nRestore /runs/r1. Then resume /runs/b again.",
+            ),
+            (
+                ReplayError::RebuiltRunMissing {
+                    verb: ReplayVerb::Rebuild,
+                    rebuild: path("/runs/b"),
+                    rebuilt: path("/runs/r1"),
+                },
+                "ObzenFlow cannot rebuild from /runs/b, because /runs/r1 is missing. /runs/b is a \
+                 rebuild run that read /runs/r1.\nRestore /runs/r1. Then rebuild from /runs/b \
+                 again.",
             ),
         ] {
             let fact = error.to_string();
@@ -785,6 +1031,11 @@ mod tests {
                 "--resume-from does not support cyclic topologies (FLOWIP-120n F13); cycle \
              members: review, triage",
             ),
+            (
+                ReplayVerb::Rebuild,
+                "ObzenFlow cannot rebuild from /runs/r1, because the flow has a cycle through \
+                 'review' and 'triage'.\nTo read this run, use obzenflow show /runs/r1.",
+            ),
         ] {
             let refusal = ArchiveRefusal::Cycle {
                 verb,
@@ -792,6 +1043,49 @@ mod tests {
                 members: vec!["review".into(), "triage".into()],
             };
             assert_eq!(ApplicationError::from(&refusal).to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn destination_remedies_match_refusals() {
+        use obzenflow_core::event::EffectGuarantee;
+        let new_run = "Start a new run to write to that destination. A new run makes every effect \
+                       call again.";
+        let restore = "Restore the destination of 'case_register' from a copy.";
+        for (destination, expected) in [
+            (DestinationRefusal::Unrecorded, new_run),
+            (DestinationRefusal::UnrecordedGuarantee, new_run),
+            (
+                DestinationRefusal::UndeclaredGuarantee,
+                "Select a sink stage whose port method declares a guarantee.",
+            ),
+            (
+                DestinationRefusal::Declares {
+                    guarantee: EffectGuarantee::AtMostOnce,
+                },
+                restore,
+            ),
+            (
+                DestinationRefusal::Recorded {
+                    guarantee: EffectGuarantee::AtMostOnce,
+                },
+                restore,
+            ),
+            (
+                DestinationRefusal::NotAllowed,
+                "Set rebuild = \"allowed\" under [runtime.stages.case_register] only if the \
+                 journal can rebuild its destination.",
+            ),
+        ] {
+            let refusal = ArchiveRefusal::Destinations {
+                run: PathBuf::from("/runs/r1"),
+                refusals: vec![("case_register".to_string(), destination)],
+                sinks: vec!["case_register".to_string()],
+            };
+            let text = ApplicationError::from(&refusal).to_string();
+            let lines: Vec<&str> = text.lines().collect();
+            assert_eq!(lines.len(), 2, "{text}");
+            assert_eq!(lines[1], expected, "{text}");
         }
     }
 
@@ -814,6 +1108,7 @@ mod tests {
     fn replay_missing_original_names_directory() {
         let run = PathBuf::from("runs/replay");
         let error = ReplayError::ReplayedRunMissing {
+            verb: ReplayVerb::Resume,
             replay: run.clone(),
             replayed: PathBuf::from("runs/original"),
         };
@@ -824,6 +1119,24 @@ mod tests {
              terminal record.\nTo replay its recorded prefix, add --allow-incomplete-archive.\n\
              runs/replay replays runs/original, but that directory is missing.\n\
              Restore runs/original to check whether this history can resume."
+        );
+    }
+
+    #[test]
+    fn rebuilt_run_missing_names_directory() {
+        let run = PathBuf::from("runs/replay");
+        let error = ReplayError::RebuiltRunMissing {
+            verb: ReplayVerb::Resume,
+            rebuild: PathBuf::from("runs/rebuild"),
+            rebuilt: PathBuf::from("runs/original"),
+        };
+        let refusal = ArchiveRefusal::Interrupted { run };
+        assert_eq!(
+            ApplicationError::archive_refusal(&refusal, Some(&Err(error))).to_string(),
+            "ObzenFlow cannot replay runs/replay, because the run is interrupted and has no \
+             terminal record.\nTo replay its recorded prefix, add --allow-incomplete-archive.\n\
+             runs/original is missing. runs/rebuild is a rebuild run that read runs/original.\n\
+             Restore runs/original to check if you can resume this history."
         );
     }
 

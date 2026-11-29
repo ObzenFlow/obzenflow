@@ -2,21 +2,17 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! `archive_actions` admits a replay or a resume of a run, with or without a
-//! warning, or refuses it. It uses the archive evidence of the run and the flow
-//! evidence. [`decide`] first
-//! checks the flow for a cycle, and then checks for a live writer. For a resume,
-//! it then checks the no-work-left row and the sources. It checks the archive
-//! rows last.
+//! `archive_actions` contains [`decide`], which admits or refuses a replay, a resume
+//! or a rebuild of a recorded run.
 
 use super::ArchiveStatus;
 use crate::event::payloads::flow_control_payload::EofKind;
+use crate::event::EffectGuarantee;
 use crate::source::{ResumeRefusal, SourceContinuation};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-/// The operator's archive verb, a bounded replay that drains or a resume that
-/// catches up and continues live.
+/// `ReplayVerb` tells if an operator replays, resumes or rebuilds from a recorded run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplayVerb {
     /// `Replay` reconstructs a bounded recording and drains at its end.
@@ -24,14 +20,27 @@ pub enum ReplayVerb {
     /// `Resume` resumes a recorded run from the last fact that it committed. The
     /// new run catches up on the recording and then continues with live work.
     Resume,
+    /// `Rebuild` reconstructs a recorded run and writes again only to the
+    /// destinations of the sink stages that the operator selects.
+    Rebuild,
 }
 
 impl ReplayVerb {
-    /// The verb as operators write it, `replay` or `resume`.
+    /// `word` returns the word of the verb in its flag, for example `rebuild` in
+    /// `--rebuild-from`.
     pub const fn word(self) -> &'static str {
         match self {
             Self::Replay => "replay",
             Self::Resume => "resume",
+            Self::Rebuild => "rebuild",
+        }
+    }
+
+    pub(crate) const fn phrase(self) -> &'static str {
+        match self {
+            Self::Replay => "replay",
+            Self::Resume => "resume",
+            Self::Rebuild => "rebuild from",
         }
     }
 }
@@ -54,8 +63,7 @@ pub enum FailureEvidence {
     DepartedFromArchive,
 }
 
-/// What an archive records about its status, live writers, sources and how a
-/// failed resume failed.
+/// `ArchiveEvidence` contains what [`decide`] reads from an archive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchiveEvidence {
     pub status: ArchiveStatus,
@@ -63,6 +71,8 @@ pub struct ArchiveEvidence {
     pub sources: Vec<SourceEvidence>,
     /// Consulted only when resuming a `Failed` archive.
     pub failure: FailureEvidence,
+    pub sinks: Vec<String>,
+    pub guarantees: Vec<(String, Vec<EffectGuarantee>)>,
 }
 
 impl ArchiveEvidence {
@@ -88,6 +98,51 @@ pub struct FlowEvidence {
     pub cycle_members: Vec<String>,
     /// Each source's declared continuation, by stage key.
     pub sources: Vec<(String, SourceContinuation)>,
+    pub guarantees: Vec<(String, Vec<EffectGuarantee>)>,
+    pub rebuild_permissions: Vec<(String, RebuildPermission)>,
+}
+
+impl FlowEvidence {
+    fn rebuild_permission(&self, stage: &str) -> RebuildPermission {
+        self.rebuild_permissions
+            .iter()
+            .find(|(stage_key, _)| stage_key == stage)
+            .map_or(RebuildPermission::Refused, |(_, permission)| *permission)
+    }
+}
+
+/// `RebuildPermission` tells if a rebuild can write to the destination of a sink
+/// stage. The configuration of the flow sets it for each sink stage, and a sink
+/// stage that the configuration does not list is `Refused`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RebuildPermission {
+    /// A rebuild does not write to the destination of the stage.
+    Refused,
+    /// The journal can rebuild the destination of the stage, so a rebuild can
+    /// write to it.
+    Allowed,
+}
+
+impl RebuildPermission {
+    /// `as_token` returns the configuration value of the permission.
+    pub const fn as_token(self) -> &'static str {
+        match self {
+            Self::Refused => "refused",
+            Self::Allowed => "allowed",
+        }
+    }
+
+    /// `TOKENS` contains the configuration value of each permission.
+    pub const TOKENS: &'static [&'static str] =
+        &[Self::Refused.as_token(), Self::Allowed.as_token()];
+
+    /// `from_token` returns the permission that a configuration value names, or
+    /// `None` when the value names no permission.
+    pub fn from_token(token: &str) -> Option<Self> {
+        [Self::Refused, Self::Allowed]
+            .into_iter()
+            .find(|permission| permission.as_token() == token)
+    }
 }
 
 /// The operator's overrides for one command.
@@ -116,8 +171,7 @@ pub enum ArchiveRefusal {
     NotStarted {
         run: PathBuf,
     },
-    /// A replay or resume of a flow with a cycle; `members` names the stages
-    /// on it.
+    /// The flow has a cycle through the stages in `members`.
     Cycle {
         verb: ReplayVerb,
         run: PathBuf,
@@ -128,6 +182,33 @@ pub enum ArchiveRefusal {
         run: PathBuf,
         refusals: Vec<(String, ResumeRefusal)>,
     },
+    /// A rebuild cannot call the port methods of one or more selected sink stages.
+    /// `sinks` contains the sink stages that the run recorded.
+    Destinations {
+        run: PathBuf,
+        refusals: Vec<(String, DestinationRefusal)>,
+        sinks: Vec<String>,
+    },
+}
+
+/// `DestinationRefusal` tells why a rebuild cannot call the port method of a selected
+/// sink stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DestinationRefusal {
+    /// The run did not record the stage as a sink stage.
+    Unrecorded,
+    /// In this build, no port method of the stage declares a guarantee.
+    UndeclaredGuarantee,
+    /// In this build, the port method of the stage has the guarantee `guarantee`,
+    /// which forbids a second call.
+    Declares { guarantee: EffectGuarantee },
+    /// The history of the run recorded no guarantee for the stage.
+    UnrecordedGuarantee,
+    /// The history of the run recorded the calls of the stage with `guarantee`,
+    /// which forbids a second call.
+    Recorded { guarantee: EffectGuarantee },
+    /// The configuration of the flow does not allow a rebuild of the stage.
+    NotAllowed,
 }
 
 impl ArchiveRefusal {
@@ -135,6 +216,7 @@ impl ArchiveRefusal {
         match self {
             Self::StillRunning { verb, .. } | Self::Cycle { verb, .. } => *verb,
             Self::NoWorkLeft { .. } | Self::Sources { .. } => ReplayVerb::Resume,
+            Self::Destinations { .. } => ReplayVerb::Rebuild,
             Self::Failed { .. } | Self::Interrupted { .. } | Self::NotStarted { .. } => {
                 ReplayVerb::Replay
             }
@@ -148,7 +230,7 @@ impl fmt::Display for ArchiveRefusal {
             Self::StillRunning { verb, run } => write!(
                 f,
                 "ObzenFlow cannot {} {}, because the run still has a live writer.",
-                verb.word(),
+                verb.phrase(),
                 run.display()
             ),
             Self::NoWorkLeft { run } => write!(
@@ -176,11 +258,16 @@ impl fmt::Display for ArchiveRefusal {
             Self::Cycle { verb, run, members } => write!(
                 f,
                 "ObzenFlow cannot {} {}, because the flow has a cycle through {}.",
-                verb.word(),
+                verb.phrase(),
                 run.display(),
                 members.join(", ")
             ),
             Self::Sources { run, refusals } => f.write_str(&sources_refusal(run, refusals)),
+            Self::Destinations {
+                run,
+                refusals,
+                sinks,
+            } => f.write_str(&destinations_refusal(run, refusals, sinks)),
         }
     }
 }
@@ -208,12 +295,14 @@ impl fmt::Display for ArchiveWarning {
 }
 
 /// `decide` admits `verb` over `run`, with or without a warning, or refuses it.
+/// `stages` contains the sink stages that the operator selects for a rebuild.
 pub fn decide(
     verb: ReplayVerb,
     run: &Path,
     archive: &ArchiveEvidence,
     flow: &FlowEvidence,
     overrides: ArchiveOverrides,
+    stages: &[String],
 ) -> Result<Option<ArchiveWarning>, ArchiveRefusal> {
     let run = run.to_path_buf();
     if !flow.cycle_members.is_empty() {
@@ -225,6 +314,17 @@ pub fn decide(
     }
     if archive.live_writer {
         return Err(ArchiveRefusal::StillRunning { verb, run });
+    }
+    if verb == ReplayVerb::Rebuild {
+        let refusals = destination_refusals(archive, flow, stages);
+        if !refusals.is_empty() {
+            return Err(ArchiveRefusal::Destinations {
+                run,
+                refusals,
+                sinks: archive.sinks.clone(),
+            });
+        }
+        return Ok(None);
     }
     if verb == ReplayVerb::Resume {
         if archive.completed_naturally() {
@@ -249,6 +349,124 @@ pub fn decide(
     }
 }
 
+fn listed_guarantees(
+    guarantees: &[(String, Vec<EffectGuarantee>)],
+    stage: &str,
+) -> Vec<EffectGuarantee> {
+    let mut listed: Vec<EffectGuarantee> = guarantees
+        .iter()
+        .filter(|(stage_key, _)| stage_key == stage)
+        .flat_map(|(_, guarantees)| guarantees.iter().copied())
+        .collect();
+    listed.sort();
+    listed
+}
+
+fn forbids_repeat(listed: &[EffectGuarantee]) -> Option<EffectGuarantee> {
+    listed
+        .iter()
+        .copied()
+        .find(|guarantee| *guarantee == EffectGuarantee::AtMostOnce)
+}
+
+fn destination_refusals(
+    archive: &ArchiveEvidence,
+    flow: &FlowEvidence,
+    stages: &[String],
+) -> Vec<(String, DestinationRefusal)> {
+    let mut named: Vec<&String> = stages.iter().collect();
+    named.sort();
+    named.dedup();
+    named
+        .into_iter()
+        .filter_map(|stage| {
+            let declared = listed_guarantees(&flow.guarantees, stage);
+            let recorded = listed_guarantees(&archive.guarantees, stage);
+            let refusal = if !archive.sinks.contains(stage) {
+                DestinationRefusal::Unrecorded
+            } else if declared.is_empty() {
+                DestinationRefusal::UndeclaredGuarantee
+            } else if let Some(guarantee) = forbids_repeat(&declared) {
+                DestinationRefusal::Declares { guarantee }
+            } else if recorded.is_empty() {
+                DestinationRefusal::UnrecordedGuarantee
+            } else if let Some(guarantee) = forbids_repeat(&recorded) {
+                DestinationRefusal::Recorded { guarantee }
+            } else if flow.rebuild_permission(stage) == RebuildPermission::Refused {
+                DestinationRefusal::NotAllowed
+            } else {
+                return None;
+            };
+            Some((stage.clone(), refusal))
+        })
+        .collect()
+}
+
+fn quoted_list(names: &[String]) -> String {
+    let quoted: Vec<String> = names.iter().map(|name| format!("'{name}'")).collect();
+    match quoted.as_slice() {
+        [] => String::new(),
+        [only] => only.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+const REBUILD_RULE: &str = "A rebuild calls the port method again, so its guarantee must allow \
+                            a second call. The guarantee at_most_once does not. ObzenFlow checks \
+                            the method in this build and in the history of the run.";
+
+fn destinations_refusal(
+    run: &Path,
+    refusals: &[(String, DestinationRefusal)],
+    sinks: &[String],
+) -> String {
+    let recorded = match sinks {
+        [] => "The run recorded no sink stage.".to_string(),
+        [_] => format!("The run recorded the sink stage {}.", quoted_list(sinks)),
+        _ => format!("The run recorded the sink stages {}.", quoted_list(sinks)),
+    };
+    refusals
+        .iter()
+        .map(|(stage, refusal)| {
+            let cause = match refusal {
+                DestinationRefusal::Unrecorded => {
+                    return format!(
+                        "ObzenFlow cannot rebuild '{stage}' from {}, because the run did not \
+                         record that sink stage. {recorded}",
+                        run.display()
+                    )
+                }
+                DestinationRefusal::NotAllowed => {
+                    return format!(
+                        "ObzenFlow cannot rebuild '{stage}' from {}, because the configuration \
+                         of the flow does not allow a rebuild of '{stage}'.",
+                        run.display()
+                    )
+                }
+                DestinationRefusal::UndeclaredGuarantee => {
+                    "no port method of the stage declares a guarantee in this build".to_string()
+                }
+                DestinationRefusal::Declares { guarantee } => {
+                    format!("its port method declares {guarantee}")
+                }
+                DestinationRefusal::UnrecordedGuarantee => format!(
+                    "the history of {} recorded no guarantee for the stage",
+                    run.display()
+                ),
+                DestinationRefusal::Recorded { guarantee } => format!(
+                    "the history of {} recorded its calls with the guarantee {guarantee}",
+                    run.display()
+                ),
+            };
+            format!(
+                "ObzenFlow cannot rebuild '{stage}' from {}, because {cause}. {REBUILD_RULE}",
+                run.display()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn source_refusals(archive: &ArchiveEvidence, flow: &FlowEvidence) -> Vec<(String, ResumeRefusal)> {
     let mut refusals: Vec<(String, ResumeRefusal)> = flow
         .sources
@@ -268,12 +486,7 @@ fn source_refusals(archive: &ArchiveEvidence, flow: &FlowEvidence) -> Vec<(Strin
 }
 
 fn unfinished_sources_refusal(archive: &Path, sources: &[String]) -> String {
-    let quoted: Vec<String> = sources.iter().map(|source| format!("'{source}'")).collect();
-    let named = match quoted.as_slice() {
-        [] => String::new(),
-        [only] => only.clone(),
-        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
-    };
+    let named = quoted_list(sources);
     let (subject, their) = if sources.len() == 1 {
         ("source", "its")
     } else {
@@ -315,6 +528,17 @@ mod tests {
             live_writer: false,
             sources,
             failure: FailureEvidence::Other,
+            sinks: vec!["case_register".to_string(), "totals_report".to_string()],
+            guarantees: vec![
+                (
+                    "case_register".to_string(),
+                    vec![EffectGuarantee::ExactlyOnceIdempotent],
+                ),
+                (
+                    "totals_report".to_string(),
+                    vec![EffectGuarantee::AtLeastOnce],
+                ),
+            ],
         }
     }
 
@@ -332,6 +556,20 @@ mod tests {
                 ("store_orders".to_string(), SourceContinuation::Refuse),
                 ("web_orders".to_string(), SourceContinuation::Refuse),
             ],
+            guarantees: vec![
+                (
+                    "case_register".to_string(),
+                    vec![EffectGuarantee::ExactlyOnceIdempotent],
+                ),
+                (
+                    "totals_report".to_string(),
+                    vec![EffectGuarantee::AtLeastOnce],
+                ),
+            ],
+            rebuild_permissions: vec![
+                ("case_register".to_string(), RebuildPermission::Allowed),
+                ("totals_report".to_string(), RebuildPermission::Allowed),
+            ],
         }
     }
 
@@ -341,7 +579,27 @@ mod tests {
         flow: &FlowEvidence,
         overrides: ArchiveOverrides,
     ) -> Result<Option<ArchiveWarning>, ArchiveRefusal> {
-        decide(verb, Path::new(RUN), archive, flow, overrides)
+        let stages = match verb {
+            ReplayVerb::Rebuild => vec!["case_register".to_string()],
+            ReplayVerb::Replay | ReplayVerb::Resume => Vec::new(),
+        };
+        decide(verb, Path::new(RUN), archive, flow, overrides, &stages)
+    }
+
+    fn rebuilt(
+        archive: &ArchiveEvidence,
+        flow: &FlowEvidence,
+        stages: &[&str],
+    ) -> Result<Option<ArchiveWarning>, ArchiveRefusal> {
+        let stages: Vec<String> = stages.iter().map(|stage| stage.to_string()).collect();
+        decide(
+            ReplayVerb::Rebuild,
+            Path::new(RUN),
+            archive,
+            flow,
+            ArchiveOverrides::default(),
+            &stages,
+        )
     }
 
     fn plain() -> ArchiveOverrides {
@@ -355,7 +613,7 @@ mod tests {
     }
 
     #[test]
-    fn live_writer_both_verbs_refused() {
+    fn live_writer_every_verb_refused() {
         let mut live = archive(ArchiveStatus::Failed, finished());
         live.live_writer = true;
         for (verb, copy) in [
@@ -366,6 +624,10 @@ mod tests {
             (
                 ReplayVerb::Replay,
                 "ObzenFlow cannot replay /runs/r1, because the run still has a live writer.",
+            ),
+            (
+                ReplayVerb::Rebuild,
+                "ObzenFlow cannot rebuild from /runs/r1, because the run still has a live writer.",
             ),
         ] {
             let refusal = decided(verb, &live, &safe_flow(), incomplete()).unwrap_err();
@@ -563,7 +825,7 @@ mod tests {
             archive(ArchiveStatus::Failed, finished()),
             live,
         ] {
-            for verb in [ReplayVerb::Replay, ReplayVerb::Resume] {
+            for verb in [ReplayVerb::Replay, ReplayVerb::Resume, ReplayVerb::Rebuild] {
                 for overrides in [plain(), incomplete()] {
                     assert_eq!(
                         decided(verb, &evidence, &cyclic, overrides),
@@ -613,8 +875,8 @@ mod tests {
             vec![source("store_orders", true, None)],
         );
         let rereadable = FlowEvidence {
-            cycle_members: Vec::new(),
             sources: vec![("store_orders".to_string(), SourceContinuation::RecordedRead)],
+            ..safe_flow()
         };
         assert_eq!(
             decided(ReplayVerb::Resume, &idle, &rereadable, plain()),
@@ -634,6 +896,198 @@ mod tests {
                 decided(ReplayVerb::Resume, &failed, &safe_flow(), overrides),
                 Err(ArchiveRefusal::Sources { .. })
             ));
+        }
+    }
+
+    #[test]
+    fn rebuild_unrecorded_stage_refused() {
+        let done = archive(ArchiveStatus::Completed, finished());
+        let refusal = rebuilt(&done, &safe_flow(), &["alert_log"]).unwrap_err();
+        assert_eq!(
+            refusal,
+            ArchiveRefusal::Destinations {
+                run: PathBuf::from(RUN),
+                refusals: vec![("alert_log".to_string(), DestinationRefusal::Unrecorded)],
+                sinks: done.sinks.clone(),
+            }
+        );
+        assert_eq!(refusal.verb(), ReplayVerb::Rebuild);
+        assert_eq!(
+            refusal.to_string(),
+            "ObzenFlow cannot rebuild 'alert_log' from /runs/r1, because the run did not record \
+             that sink stage. The run recorded the sink stages 'case_register' and \
+             'totals_report'."
+        );
+    }
+
+    #[test]
+    fn rebuild_declared_at_most_once_refused() {
+        let done = archive(ArchiveStatus::Completed, finished());
+        let flow = FlowEvidence {
+            guarantees: vec![(
+                "case_register".to_string(),
+                vec![EffectGuarantee::AtMostOnce],
+            )],
+            rebuild_permissions: Vec::new(),
+            ..safe_flow()
+        };
+        let refusal = rebuilt(&done, &flow, &["case_register"]).unwrap_err();
+        assert_eq!(
+            refusal.to_string(),
+            "ObzenFlow cannot rebuild 'case_register' from /runs/r1, because its port method \
+             declares at_most_once. A rebuild calls the port method again, so its guarantee must \
+             allow a second call. The guarantee at_most_once does not. ObzenFlow checks the \
+             method in this build and in the history of the run."
+        );
+    }
+
+    #[test]
+    fn rebuild_allowed_at_least_once_admitted() {
+        let done = archive(ArchiveStatus::Completed, finished());
+        assert_eq!(rebuilt(&done, &safe_flow(), &["totals_report"]), Ok(None));
+    }
+
+    #[test]
+    fn rebuild_recorded_at_most_once_refused() {
+        let mut done = archive(ArchiveStatus::Completed, finished());
+        done.guarantees = vec![(
+            "case_register".to_string(),
+            vec![EffectGuarantee::AtMostOnce],
+        )];
+        let refusal = rebuilt(&done, &safe_flow(), &["case_register"]).unwrap_err();
+        assert_eq!(
+            refusal.to_string(),
+            "ObzenFlow cannot rebuild 'case_register' from /runs/r1, because the history of \
+             /runs/r1 recorded its calls with the guarantee at_most_once. A rebuild calls the \
+             port method again, so its guarantee must allow a second call. The guarantee \
+             at_most_once does not. ObzenFlow checks the method in this build and in the history \
+             of the run."
+        );
+    }
+
+    #[test]
+    fn rebuild_allowed_exactly_once_forms_admitted() {
+        for guarantee in [
+            EffectGuarantee::ExactlyOnceKeyed,
+            EffectGuarantee::ExactlyOnceTransactional,
+        ] {
+            let mut done = archive(ArchiveStatus::Completed, finished());
+            done.guarantees = vec![("case_register".to_string(), vec![guarantee])];
+            let flow = FlowEvidence {
+                guarantees: done.guarantees.clone(),
+                ..safe_flow()
+            };
+            assert_eq!(
+                rebuilt(&done, &flow, &["case_register"]),
+                Ok(None),
+                "{guarantee}"
+            );
+        }
+    }
+
+    #[test]
+    fn rebuild_stage_not_allowed_refused() {
+        let done = archive(ArchiveStatus::Completed, finished());
+        let flow = FlowEvidence {
+            rebuild_permissions: vec![("totals_report".to_string(), RebuildPermission::Refused)],
+            ..safe_flow()
+        };
+        let refusal = rebuilt(&done, &flow, &["totals_report"]).unwrap_err();
+        assert!(matches!(
+            refusal,
+            ArchiveRefusal::Destinations { ref refusals, .. }
+                if refusals == &[("totals_report".to_string(), DestinationRefusal::NotAllowed)]
+        ));
+        assert_eq!(
+            refusal.to_string(),
+            "ObzenFlow cannot rebuild 'totals_report' from /runs/r1, because the configuration of \
+             the flow does not allow a rebuild of 'totals_report'."
+        );
+    }
+
+    #[test]
+    fn rebuild_undeclared_guarantee_refused() {
+        let done = archive(ArchiveStatus::Completed, finished());
+        let flow = FlowEvidence {
+            guarantees: vec![(
+                "totals_report".to_string(),
+                vec![EffectGuarantee::AtLeastOnce],
+            )],
+            ..safe_flow()
+        };
+        let refusal = rebuilt(&done, &flow, &["case_register"]).unwrap_err();
+        assert!(matches!(
+            refusal,
+            ArchiveRefusal::Destinations { ref refusals, .. }
+                if refusals == &[(
+                    "case_register".to_string(),
+                    DestinationRefusal::UndeclaredGuarantee,
+                )]
+        ));
+        assert_eq!(
+            refusal.to_string(),
+            "ObzenFlow cannot rebuild 'case_register' from /runs/r1, because no port method of \
+             the stage declares a guarantee in this build. A rebuild calls the port method again, \
+             so its guarantee must allow a second call. The guarantee at_most_once does not. \
+             ObzenFlow checks the method in this build and in the history of the run."
+        );
+    }
+
+    #[test]
+    fn rebuild_unrecorded_guarantee_refused() {
+        let mut done = archive(ArchiveStatus::Completed, finished());
+        done.guarantees = vec![(
+            "totals_report".to_string(),
+            vec![EffectGuarantee::AtLeastOnce],
+        )];
+        let refusal = rebuilt(&done, &safe_flow(), &["case_register"]).unwrap_err();
+        assert!(matches!(
+            refusal,
+            ArchiveRefusal::Destinations { ref refusals, .. }
+                if refusals == &[(
+                    "case_register".to_string(),
+                    DestinationRefusal::UnrecordedGuarantee,
+                )]
+        ));
+        assert_eq!(
+            refusal.to_string(),
+            "ObzenFlow cannot rebuild 'case_register' from /runs/r1, because the history of \
+             /runs/r1 recorded no guarantee for the stage. A rebuild calls the port method again, \
+             so its guarantee must allow a second call. The guarantee at_most_once does not. \
+             ObzenFlow checks the method in this build and in the history of the run."
+        );
+    }
+
+    #[test]
+    fn rebuild_idempotent_destination_admitted() {
+        let done = archive(ArchiveStatus::Completed, finished());
+        assert_eq!(
+            rebuilt(&done, &safe_flow(), &["case_register", "case_register"]),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn rebuild_every_archive_status_admitted() {
+        let departed = ArchiveEvidence {
+            failure: FailureEvidence::DepartedFromArchive,
+            ..archive(ArchiveStatus::Failed, finished())
+        };
+        for evidence in [
+            archive(ArchiveStatus::Completed, finished()),
+            archive(ArchiveStatus::Cancelled, unfinished()),
+            archive(ArchiveStatus::Unknown, unfinished()),
+            archive(ArchiveStatus::NotStarted, Vec::new()),
+            archive(ArchiveStatus::Failed, finished()),
+            departed,
+        ] {
+            for overrides in [plain(), incomplete()] {
+                assert_eq!(
+                    decided(ReplayVerb::Rebuild, &evidence, &safe_flow(), overrides),
+                    Ok(None),
+                    "{evidence:?}"
+                );
+            }
         }
     }
 }

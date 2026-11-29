@@ -572,10 +572,10 @@ where
         self.core.drain_committed_facts()
     }
 
-    pub(crate) fn authoring_halt_fatal(
+    pub(crate) fn authoring_halt_error(
         &self,
-    ) -> Option<crate::stages::common::handler_error::StageFatal> {
-        self.core.authoring_halt_fatal()
+    ) -> Option<crate::stages::common::handler_error::HandlerError> {
+        self.core.authoring_halt_error()
     }
 
     pub(crate) async fn end_of_invocation_fatal(

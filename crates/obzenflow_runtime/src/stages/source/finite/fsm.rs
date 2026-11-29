@@ -550,10 +550,9 @@ impl<H: Send + Sync + 'static> FiniteSourceAction<H> {
                     .load(std::sync::atomic::Ordering::Relaxed);
 
                 // Natural EOF requires recorded exhaustion (134i B5).
-                let eof_kind = ctx
-                    .completion
-                    .cause()
-                    .eof_kind(ctx.control_strategy.as_ref(), &mut ctx.control_context);
+                let cause = ctx.completion.cause();
+                let eof_kind =
+                    cause.eof_kind(ctx.control_strategy.as_ref(), &mut ctx.control_context);
 
                 // Take a final runtime snapshot for wide-event semantics
                 let runtime_context = ctx.instrumentation.capture_accounting();
@@ -564,6 +563,7 @@ impl<H: Send + Sync + 'static> FiniteSourceAction<H> {
                 let mut eof_event = ChainEventFactory::eof_event_with_kind(writer_id, eof_kind);
                 if let ChainPayload::FlowControl(FlowControlPayload::Eof {
                     writer_id: writer_id_field,
+                    cause: eof_cause,
                     writer_seq,
                     writer_seq_by_event_type: eof_writer_seq_by_event_type,
                     writer_seq_by_event_type_complete,
@@ -572,6 +572,7 @@ impl<H: Send + Sync + 'static> FiniteSourceAction<H> {
                 }) = &mut eof_event.payload
                 {
                     *writer_id_field = Some(writer_id);
+                    *eof_cause = cause.eof_cause();
                     *writer_seq = Some(authored_writer_seq);
                     *eof_writer_seq_by_event_type = writer_seq_by_event_type.clone();
                     *writer_seq_by_event_type_complete = true;
@@ -774,7 +775,7 @@ pub(crate) mod tests {
     use async_trait::async_trait;
     use obzenflow_core::event::journal_event::JournalEvent;
     use obzenflow_core::event::journal_record::JournalRecord;
-    use obzenflow_core::event::payloads::flow_control_payload::EofKind;
+    use obzenflow_core::event::payloads::flow_control_payload::{EofCause, EofKind};
     use obzenflow_core::event::types::SeqNo;
     use obzenflow_core::id::JournalId;
     use obzenflow_core::journal::journal_error::JournalError;
@@ -1534,6 +1535,74 @@ pub(crate) mod tests {
                 })
                 .collect();
             assert_eq!(kinds, vec![expected], "causes {causes:?}");
+        }
+    }
+
+    async fn eof_cause_after(cause: SourceCompletionCause) -> EofCause {
+        let stage_id = CoreStageId::new();
+        let data_journal: Arc<dyn Journal<ChainEvent>> =
+            Arc::new(TestJournal::new(JournalOwner::stage(stage_id)));
+        let mut ctx = FiniteSourceContext::<DummySource>::new(FiniteSourceContextInit {
+            stage_id,
+            stage_name: "finite_source".to_string(),
+            observers: crate::stages::observer::StageObserverBundle::default(),
+            flow_name: "test_flow".to_string(),
+            flow_id: FlowId::new(),
+            data_journal: data_journal.clone(),
+            error_journal: Arc::new(TestJournal::new(JournalOwner::stage(stage_id))),
+            runtime_execution: crate::execution::RuntimeExecution::new(
+                crate::execution::RuntimeMode::Rebuild { stages: Vec::new() },
+                None,
+            ),
+            bus: Arc::new(FsmMessageBus::new()),
+            instrumentation: Arc::new(StageInstrumentation::new()),
+            control_strategy: Arc::new(crate::stages::source::strategies::JonestownSourceStrategy),
+            backpressure_writer: crate::backpressure::BackpressureWriter::disabled(),
+            output_contract: OutcomeContract::empty(),
+        });
+        FiniteSourceAction::<DummySource>::AllocateResources
+            .execute(&mut ctx)
+            .await
+            .unwrap();
+        ctx.resources_mut().unwrap().completion.record(cause);
+        FiniteSourceAction::<DummySource>::SendEOF
+            .execute(&mut ctx)
+            .await
+            .unwrap();
+        let causes: Vec<EofCause> = data_journal
+            .read_causally_ordered()
+            .await
+            .unwrap()
+            .iter()
+            .filter_map(|env| match &env.payload {
+                ChainPayload::FlowControl(control) => control.eof_cause(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(causes.len(), 1, "{cause:?}");
+        causes[0]
+    }
+
+    #[tokio::test]
+    async fn stopped_source_eof_records_stop() {
+        assert_eq!(
+            eof_cause_after(SourceCompletionCause::Stopped).await,
+            EofCause::Stop
+        );
+    }
+
+    #[tokio::test]
+    async fn replay_exhaustion_eof_records_input() {
+        for cause in [
+            SourceCompletionCause::Exhausted,
+            SourceCompletionCause::ReplayExhausted {
+                recorded_kind: Some(EofKind::Natural),
+            },
+            SourceCompletionCause::ReplayExhausted {
+                recorded_kind: None,
+            },
+        ] {
+            assert_eq!(eof_cause_after(cause).await, EofCause::Input, "{cause:?}");
         }
     }
 }

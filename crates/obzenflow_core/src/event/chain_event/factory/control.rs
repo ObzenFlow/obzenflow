@@ -7,7 +7,7 @@ use crate::event::chain_event::{
     ChainEvent, ChainPayload, ConsumptionFinalEventParams, ConsumptionProgressEventParams,
 };
 use crate::event::payloads::flow_control_payload::{
-    CheckpointId, EofKind, FlowControlPayload, WatermarkStageId,
+    CheckpointId, EofCause, EofKind, FlowControlPayload, WatermarkStageId,
 };
 use crate::event::types::{SeqNo, ViolationCause, WriterId};
 use crate::id::StageId;
@@ -25,6 +25,7 @@ impl ChainEventFactory {
             writer_id,
             ChainPayload::FlowControl(FlowControlPayload::Eof {
                 kind,
+                cause: EofCause::Input,
                 timestamp: current_timestamp(),
                 writer_id: Some(writer_id),
                 writer_seq: None,

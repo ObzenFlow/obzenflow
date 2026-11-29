@@ -209,6 +209,9 @@ pub(super) async fn dispatch_accumulating<
                                     .map_or(kind, |current| current.worst(kind)),
                             );
                         }
+                        if let Some(cause) = last_eof_outcome.as_ref().and_then(|o| o.worst_cause) {
+                            ctx.terminal_eof_cause = ctx.terminal_eof_cause.worst(cause);
+                        }
                     }
 
                     let resolution = resolve_control_event_awaiting_pauses(
@@ -243,12 +246,14 @@ pub(super) async fn dispatch_accumulating<
                             EventLoopDirective::Continue
                         }
                         ControlAction::ForwardAndDrain => {
-                            if envelope.is_eof()
-                                && ctx.terminal_eof_kind.unwrap_or(EofKind::Natural)
-                                    == EofKind::Natural
-                            {
-                                let disposition =
-                                    ctx.catch_up.send(CatchUpEvent::InputsEnded).await;
+                            if envelope.is_eof() {
+                                let disposition = ctx
+                                    .catch_up
+                                    .send(CatchUpEvent::InputsEnded {
+                                        kind: ctx.terminal_eof_kind.unwrap_or(EofKind::Natural),
+                                        cause: ctx.terminal_eof_cause,
+                                    })
+                                    .await;
                                 if matches!(
                                     disposition,
                                     CatchUpDisposition::Failed(_) | CatchUpDisposition::Refused(_)
@@ -340,6 +345,14 @@ pub(super) async fn dispatch_accumulating<
                         .accumulate(&mut ctx.current_state, event, effect_context, scope)
                         .await;
                     if let Err(err) = &accumulate_result {
+                        if err.is_held() {
+                            ctx.instrumentation
+                                .in_flight_count
+                                .fetch_sub(1, Ordering::Relaxed);
+                            return Ok(EventLoopDirective::Transition(
+                                StatefulEvent::RecordingEnded,
+                            ));
+                        }
                         if let Some(fatal) = err.as_fatal() {
                             let duration = start.elapsed();
                             ctx.instrumentation

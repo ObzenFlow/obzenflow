@@ -85,8 +85,16 @@ impl EffectsCore {
             cursor,
             descriptor_hash,
             descriptor,
+            expected_reply,
             ..
         } = effect;
+        if let Some(expected) = &expected_reply {
+            let checked = cursor.clone();
+            match &prepared {
+                Ok(success) => self.check_rebuilt_reply(&checked, expected, Ok(success)),
+                Err(failure) => self.check_rebuilt_reply(&checked, expected, Err(&failure.1)),
+            }
+        }
         match (prepared, attempt) {
             (Ok(success), Some(n)) => {
                 self.append_affine_success(
@@ -146,7 +154,14 @@ impl EffectsCore {
         reason: EffectAbortReason,
         controls: Vec<ChainEvent>,
     ) -> Result<(), EffectError> {
-        if is_affine(effect.identity.safety) && (started > 0 || !prior.is_empty()) {
+        if let Some(expected) = &effect.expected_reply {
+            self.check_rebuilt_reply(
+                &effect.cursor,
+                expected,
+                Err(&EffectError::Execution(reason.message.clone())),
+            );
+        }
+        if is_affine(effect.identity.guarantee) && (started > 0 || !prior.is_empty()) {
             self.record_recovery_abandonment(RecoveryAbandonment {
                 cursor: effect.cursor.clone(),
                 descriptor_hash: effect.descriptor_hash.clone(),
@@ -204,7 +219,7 @@ impl<C: SinkRole<In>, In> SinkGroup<C, In> {
 #[async_trait]
 impl<C: SinkRole<In>, In: TypedPayload + Send + Sync + 'static> OpenSinkBatch for SinkGroup<C, In> {
     fn admission_wait(&self) -> std::time::Duration {
-        if Call::<C::Request>::SAFETY == EffectSafety::Transactional {
+        if Call::<C::Request>::GUARANTEE == EffectGuarantee::ExactlyOnceTransactional {
             return std::time::Duration::ZERO;
         }
         self.boundary.sink_admission_wait(C::Request::EFFECT_TYPE)
@@ -245,7 +260,7 @@ impl<C: SinkRole<In>, In: TypedPayload + Send + Sync + 'static> OpenSinkBatch fo
                 started: None,
                 finished: None,
             };
-            if live.effect.identity.safety != EffectSafety::Transactional
+            if live.effect.identity.guarantee != EffectGuarantee::ExactlyOnceTransactional
                 && self.boundary.supports_sink_groups()
             {
                 match self
@@ -279,8 +294,8 @@ impl<C: SinkRole<In>, In: TypedPayload + Send + Sync + 'static> OpenSinkBatch fo
         if let Some(error) = history_error {
             return Err(error.into());
         }
-        if let Some(fatal) = core.authoring_halt_fatal() {
-            return Err(HandlerError::Fatal(fatal));
+        if let Some(error) = core.authoring_halt_error() {
+            return Err(error);
         }
         self.cores.push(core);
         self.results.push(result);
@@ -309,19 +324,19 @@ impl<C: SinkRole<In>, In: TypedPayload + Send + Sync + 'static> SinkGroup<C, In>
             admitted,
             ..
         } = self;
+        let mut stopped_at = None;
         if let Some((head, _)) = admitted.first() {
             let core = &cores[head.index];
             let group = head.live.effect.binding_context.ports.group::<C::Request>();
-            let safety = head.live.effect.identity.safety;
-            if safety != EffectSafety::Transactional
+            let guarantee = head.live.effect.identity.guarantee;
+            if guarantee != EffectGuarantee::ExactlyOnceTransactional
                 && core
                     .ctx
                     .effect_boundary
                     .as_ref()
                     .is_none_or(|b| b.supports_sink_groups())
             {
-                let prestarted =
-                    group.is_none() && safety == EffectSafety::NonIdempotentAtLeastOnce;
+                let prestarted = group.is_none() && guarantee == EffectGuarantee::AtLeastOnce;
                 if prestarted {
                     let starts = admitted
                         .iter()
@@ -338,7 +353,7 @@ impl<C: SinkRole<In>, In: TypedPayload + Send + Sync + 'static> SinkGroup<C, In>
                 }
                 let physical_size = if group.is_some() { admitted.len() } else { 1 };
                 let mut remaining = admitted.into_iter();
-                while remaining.len() > 0 {
+                while remaining.len() > 0 && stopped_at.is_none() {
                     let (mut calls, requests): (Vec<_>, Vec<_>) = remaining
                         .by_ref()
                         .take(physical_size)
@@ -368,6 +383,7 @@ impl<C: SinkRole<In>, In: TypedPayload + Send + Sync + 'static> SinkGroup<C, In>
                             guard,
                         } = p.live;
                         guards.push((guard, effect.cursor.clone()));
+                        let rebuilt = effect.expected_reply.is_some();
                         let result = match &physical.outcome {
                             EffectBoundaryOutcome::Aborted(reason) => {
                                 core.sink_refused(
@@ -386,7 +402,7 @@ impl<C: SinkRole<In>, In: TypedPayload + Send + Sync + 'static> SinkGroup<C, In>
                                         HandlerError::ContractViolation("sink reply missing".into())
                                     })?),
                                 };
-                                let attempt = is_affine(effect.identity.safety)
+                                let attempt = is_affine(effect.identity.guarantee)
                                     .then(|| {
                                         sink_attempt(prior_attempts.len(), physical.start)
                                             .map(EffectAttemptOrdinal::new)
@@ -399,10 +415,17 @@ impl<C: SinkRole<In>, In: TypedPayload + Send + Sync + 'static> SinkGroup<C, In>
                         results[p.index] = core
                             .check_binding_result::<Call<C::Request>, _>(&p.declaration, result)
                             .map_err(Into::into);
+                        if rebuilt && stopped_at.is_none() && core.halted() {
+                            stopped_at = Some(p.index);
+                        }
                     }
                 }
+                for (pending, _) in remaining {
+                    cores[pending.index].sink_outcomes = None;
+                }
             } else {
-                for (p, call) in admitted {
+                let mut remaining = admitted.into_iter();
+                for (p, call) in remaining.by_ref() {
                     *input = p.index;
                     let core = &mut cores[p.index];
                     let LiveCall {
@@ -411,16 +434,28 @@ impl<C: SinkRole<In>, In: TypedPayload + Send + Sync + 'static> SinkGroup<C, In>
                         guard,
                     } = p.live;
                     guards.push((guard, live.cursor.clone()));
+                    let rebuilt = live.expected_reply.is_some();
                     let result = core
                         .execute_live(call, live, prior_attempts)
                         .await
                         .map(drop);
-                    if let Err(error @ EffectError::DestinationChanged { .. }) = result {
+                    if let Err(
+                        error @ (EffectError::DestinationChanged { .. }
+                        | EffectError::DestinationUnwritable { .. }),
+                    ) = result
+                    {
                         return Err(error.into());
                     }
                     results[p.index] = core
                         .check_binding_result::<Call<C::Request>, _>(&p.declaration, result)
                         .map_err(Into::into);
+                    if rebuilt && core.halted() {
+                        stopped_at = Some(p.index);
+                        break;
+                    }
+                }
+                for (pending, _) in remaining {
+                    cores[pending.index].sink_outcomes = None;
                 }
             }
         }
@@ -465,9 +500,10 @@ impl<C: SinkRole<In>, In: TypedPayload + Send + Sync + 'static> SinkGroup<C, In>
             );
         }
         drop(guards);
-        for (core, result) in cores.iter_mut().zip(results.iter_mut()) {
-            if let Some(fatal) = core.authoring_halt_fatal() {
-                *result = Err(HandlerError::Fatal(fatal));
+        let settled = stopped_at.map_or(cores.len(), |index| index + 1);
+        for (core, result) in cores.iter_mut().zip(results.iter_mut()).take(settled) {
+            if let Some(error) = core.authoring_halt_error() {
+                *result = Err(error);
                 continue;
             }
             core.settle_without_action().await?;
@@ -583,7 +619,7 @@ async fn shared_call<R: SinkRequest>(
             .collect(),
     );
     let mut starts = Vec::new();
-    if is_affine(identity.safety) {
+    if is_affine(identity.guarantee) {
         for p in pending.iter() {
             starts.push((
                 sink_attempt(p.live.prior_attempts.len(), 0)?,
@@ -604,7 +640,7 @@ async fn shared_call<R: SinkRequest>(
         first.effect_recovery(&identity.first.cursor, head.live.effect.committed_waits);
     let boundary = first.ctx.effect_boundary.as_ref();
     let parent = first.ctx.parent.view();
-    let (outcome, controls) = if is_affine(identity.safety) {
+    let (outcome, controls) = if is_affine(identity.guarantee) {
         let physical = write.clone();
         let previous = write
             .starts
@@ -614,7 +650,7 @@ async fn shared_call<R: SinkRequest>(
             .unwrap_or(0);
         let operation = AffineEffectOperation::new_with_lifecycle(
             previous,
-            identity.safety,
+            identity.guarantee,
             move |prior, lifecycle| {
                 let physical = physical.clone();
                 async move {
@@ -674,7 +710,13 @@ async fn shared_call<R: SinkRequest>(
         (_, Some(Ok(replies))) if replies.len() == pending.len() => {
             (EffectBoundaryOutcome::Executed(Ok(Vec::new())), replies)
         }
-        (_, Some(Err(e @ EffectError::DestinationChanged { .. }))) => return Err(e),
+        (
+            _,
+            Some(Err(
+                e @ (EffectError::DestinationChanged { .. }
+                | EffectError::DestinationUnwritable { .. }),
+            )),
+        ) => return Err(e),
         (_, Some(Err(e))) => (EffectBoundaryOutcome::Executed(Err(e)), Vec::new()),
         (EffectBoundaryOutcome::Aborted(reason), None) => {
             (EffectBoundaryOutcome::Aborted(reason), vec![])

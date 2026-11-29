@@ -18,6 +18,12 @@ impl PipelineFsmState {
                 .all(|id| ctx.completed_stages.contains(id)),
             Self::Draining | Self::CancellingChildren | Self::FailingChildren { .. } => {
                 ctx.outstanding_children.is_empty()
+                    && ctx
+                        .resources
+                        .catch_up_reports
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_empty()
             }
             Self::FinalizingMetrics => ctx.resources.metrics_join.is_none(),
             _ => false,

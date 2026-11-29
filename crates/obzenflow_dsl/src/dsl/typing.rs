@@ -1952,18 +1952,34 @@ pub fn validate_stage_typing_metadata(
     Ok(())
 }
 
-/// The facts archive admission reads from the flow itself, namely its cycle
-/// members and each source's declared continuation.
+/// `archive_flow_evidence` returns the evidence that archive admission reads
+/// from the flow. `rebuild_permission` gives the rebuild permission of each sink
+/// stage.
 pub fn archive_flow_evidence(
     topology: &obzenflow_topology::Topology,
     descriptors: &HashMap<String, Box<dyn StageDescriptor>>,
+    rebuild_permission: impl Fn(
+        &obzenflow_core::StageKey,
+    ) -> obzenflow_core::journal::archive_actions::RebuildPermission,
 ) -> obzenflow_core::journal::archive_actions::FlowEvidence {
     let cycle_members: Vec<String> = topology
         .stages()
         .filter(|stage| topology.is_in_cycle(stage.id))
         .map(|stage| stage.name.as_str().to_string())
         .collect();
-    flow_evidence_with_cycle(cycle_members, descriptors)
+    let mut evidence = flow_evidence_with_cycle(cycle_members, descriptors);
+    evidence.rebuild_permissions = descriptors
+        .values()
+        .filter(|descriptor| descriptor.stage_type() == StageType::Sink)
+        .map(|descriptor| {
+            let stage = obzenflow_core::StageKey::from(descriptor.name());
+            (descriptor.name().to_string(), rebuild_permission(&stage))
+        })
+        .collect();
+    evidence
+        .rebuild_permissions
+        .sort_by(|(left, _), (right, _)| left.cmp(right));
+    evidence
 }
 
 pub(crate) fn flow_evidence_with_cycle(
@@ -1978,10 +1994,44 @@ pub(crate) fn flow_evidence_with_cycle(
         }
     }
     sources.sort_by(|(left, _), (right, _)| left.cmp(right));
+    let mut guarantees = Vec::new();
+    for descriptor in descriptors.values() {
+        let declared = stage_guarantees(descriptor.as_ref());
+        if !declared.is_empty() {
+            guarantees.push((descriptor.name().to_string(), declared));
+        }
+    }
+    guarantees.sort();
     obzenflow_core::journal::archive_actions::FlowEvidence {
         cycle_members,
         sources,
+        guarantees,
+        rebuild_permissions: Vec::new(),
     }
+}
+
+pub(crate) fn manifest_guarantees(
+    declared: Vec<obzenflow_core::event::EffectGuarantee>,
+    recorded: Vec<obzenflow_core::event::EffectGuarantee>,
+) -> Vec<obzenflow_core::event::EffectGuarantee> {
+    let mut guarantees = declared;
+    guarantees.extend(recorded);
+    guarantees.sort();
+    guarantees.dedup();
+    guarantees
+}
+
+pub(crate) fn stage_guarantees(
+    descriptor: &dyn StageDescriptor,
+) -> Vec<obzenflow_core::event::EffectGuarantee> {
+    let mut guarantees: Vec<_> = descriptor
+        .effect_declarations()
+        .iter()
+        .map(|declaration| declaration.guarantee())
+        .collect();
+    guarantees.sort();
+    guarantees.dedup();
+    guarantees
 }
 
 /// Validate edge typing across forward edges in a built topology.

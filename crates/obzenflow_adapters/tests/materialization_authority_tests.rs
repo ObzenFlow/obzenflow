@@ -19,7 +19,7 @@ use obzenflow_adapters::middleware::{
 use obzenflow_core::event::{context::StageType, EffectType};
 use obzenflow_core::{StageId, StageKey};
 use obzenflow_runtime::control_plane::ControlPlaneProvider;
-use obzenflow_runtime::effects::EffectSafety;
+use obzenflow_runtime::effects::EffectGuarantee;
 use obzenflow_runtime::pipeline::config::StageConfig;
 use obzenflow_runtime::runtime_config::{
     materialize_flow_config, DslCandidates, FlowResolutionContext, ResolvedRuntimeConfig,
@@ -87,7 +87,7 @@ enum WrapperResult {
     OrdinaryAttachment,
     ErrorAfterDelegation,
     Retargeted,
-    ChangedSafety,
+    ChangedGuarantee,
 }
 
 struct DelegatingFactory {
@@ -184,7 +184,7 @@ impl MiddlewareFactory for DelegatingFactory {
             let surface = MiddlewareSurface::Effect(EffectSurface {
                 stage_id: request.protected_unit.stage_id,
                 effect_type: EffectTypeKey::from(RETARGET_EFFECT),
-                safety: EffectSafety::Idempotent,
+                guarantee: EffectGuarantee::ExactlyOnceIdempotent,
             });
             let protected_unit = ProtectedUnitId {
                 stage_id: request.protected_unit.stage_id,
@@ -203,11 +203,11 @@ impl MiddlewareFactory for DelegatingFactory {
                 context,
             );
         }
-        if matches!(self.result, WrapperResult::ChangedSafety) {
+        if matches!(self.result, WrapperResult::ChangedGuarantee) {
             let surface = MiddlewareSurface::Effect(EffectSurface {
                 stage_id: request.protected_unit.stage_id,
                 effect_type: EffectTypeKey::from(EFFECT),
-                safety: EffectSafety::Idempotent,
+                guarantee: EffectGuarantee::ExactlyOnceIdempotent,
             });
             return self.inner.materialize(
                 MiddlewareAttachmentRequest {
@@ -231,7 +231,7 @@ impl MiddlewareFactory for DelegatingFactory {
                 ))
             }
             WrapperResult::Retargeted => unreachable!("handled before delegated construction"),
-            WrapperResult::ChangedSafety => {
+            WrapperResult::ChangedGuarantee => {
                 unreachable!("handled before delegated construction")
             }
         }
@@ -336,19 +336,24 @@ fn materialize(
     config: &StageConfig,
     control: &Arc<ControlMiddlewareAggregator>,
 ) -> Result<CheckedMiddlewareSurfaceAttachment, String> {
-    materialize_with_safety(factory, config, control, EffectSafety::Idempotent)
+    materialize_with_guarantee(
+        factory,
+        config,
+        control,
+        EffectGuarantee::ExactlyOnceIdempotent,
+    )
 }
 
-fn materialize_with_safety(
+fn materialize_with_guarantee(
     factory: &dyn MiddlewareFactory,
     config: &StageConfig,
     control: &Arc<ControlMiddlewareAggregator>,
-    safety: EffectSafety,
+    guarantee: EffectGuarantee,
 ) -> Result<CheckedMiddlewareSurfaceAttachment, String> {
     let surface = MiddlewareSurface::Effect(EffectSurface {
         stage_id: config.stage_id,
         effect_type: EffectTypeKey::from(EFFECT),
-        safety,
+        guarantee,
     });
     let protected_unit = ProtectedUnitId {
         stage_id: config.stage_id,
@@ -492,19 +497,24 @@ fn transparent_wrapper_cannot_retarget_authority_to_a_sibling_effect() {
 }
 
 #[test]
-fn transparent_wrapper_cannot_weaken_the_checked_effect_safety() {
+fn wrapper_changed_guarantee_refused() {
     let wrapper = DelegatingFactory::new(
-        "safety_changing_wrapper",
+        "guarantee_changing_wrapper",
         breaker_and_limiter(),
         WrapperDeclaration::Forwarded,
-        WrapperResult::ChangedSafety,
+        WrapperResult::ChangedGuarantee,
     );
     let config = stage_config(&wrapper);
     let control = Arc::new(ControlMiddlewareAggregator::new());
 
-    let error = materialize_with_safety(&wrapper, &config, &control, EffectSafety::Transactional)
-        .err()
-        .expect("a wrapper cannot weaken transactional safety before delegation");
+    let error = materialize_with_guarantee(
+        &wrapper,
+        &config,
+        &control,
+        EffectGuarantee::ExactlyOnceTransactional,
+    )
+    .err()
+    .expect("a wrapper cannot weaken the transactional guarantee before delegation");
     assert!(
         error.contains("attempted privileged materialisation"),
         "{error}"

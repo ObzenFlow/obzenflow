@@ -10,12 +10,11 @@ use std::str::FromStr;
 use proc_macro2::{TokenStream, TokenTree};
 
 const RETIRED_NAMES: &[&str] = &[
-    "AtLeastOnce",
     "BoundedBindingEvidence",
     "CHAT_MODEL",
     "Call",
+    "CallGuarantee",
     "CallRequest",
-    "CallSafety",
     "EMBEDDING_MODEL",
     "EffectBindingUse",
     "EffectPortSlot",
@@ -24,7 +23,6 @@ const RETIRED_NAMES: &[&str] = &[
     "KeyRule",
     "Named",
     "Portless",
-    "RequiresKey",
     "TransactionalEffectPort",
     "project_named_effect",
     "transactional_effect_port_slot",
@@ -34,7 +32,7 @@ const RETIRED_TRAITS: &[&str] = &["Effect", "NamedEffect"];
 
 const REMOVED_SPELLINGS: &[&str] = &[
     "Call<",
-    "type Safety",
+    "type Guarantee",
     "safety =",
     "impl CallRequest",
     "type AllowedEffects",

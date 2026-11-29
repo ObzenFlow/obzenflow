@@ -72,9 +72,6 @@ pub struct PositionalRow {
     /// Present when the row carries `effect_provenance`. Compared only under
     /// `IdentityMode::Lineage`.
     pub identity: Option<EffectIdentity>,
-    /// A sink's call that replay refused, because this build's request
-    /// differs from the recorded call or the recording holds no call there.
-    /// Every one is a divergence, wherever it appears.
     #[serde(skip)]
     pub replay_rejection: bool,
 }
@@ -413,6 +410,24 @@ mod tests {
             project(&event),
             Some(ProjectedRow::EofEvidence(_))
         ));
+    }
+
+    #[test]
+    fn eof_evidence_excludes_stop_cause() {
+        use obzenflow_core::event::payloads::flow_control_payload::{EofCause, EofKind};
+        let ended = |cause: EofCause| {
+            let mut event = ChainEventFactory::eof_event_with_kind(writer(), EofKind::Truncated);
+            if let ChainPayload::FlowControl(FlowControlPayload::Eof { cause: field, .. }) =
+                &mut event.payload
+            {
+                *field = cause;
+            }
+            match project(&event) {
+                Some(ProjectedRow::EofEvidence(evidence)) => evidence,
+                other => panic!("an end projects as evidence, found {other:?}"),
+            }
+        };
+        assert_eq!(ended(EofCause::Input), ended(EofCause::Stop));
     }
 
     #[test]

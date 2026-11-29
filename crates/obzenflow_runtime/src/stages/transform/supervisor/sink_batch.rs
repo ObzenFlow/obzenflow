@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-use super::TransformResources;
+use super::{TransformEvent, TransformResources};
 use crate::effects::EffectInvocationContext;
 use crate::messaging::{upstream_subscription::StageInputPosition, DeliveredRecord};
 use crate::stages::common::handler_error::StageFatal;
@@ -70,7 +70,7 @@ pub(super) async fn enqueue<H: UnifiedTransformHandler>(
     position: StageInputPosition,
     upstream: Option<StageId>,
     generation: Option<obzenflow_core::ReaderGeneration>,
-) -> Result<(), DispatchError> {
+) -> Result<Option<TransformEvent<H>>, DispatchError> {
     if ctx.sink_batch.as_ref().is_some_and(|batch| {
         batch
             .group
@@ -119,6 +119,10 @@ pub(super) async fn enqueue<H: UnifiedTransformHandler>(
     let probe = match admission {
         Ok(close) => close,
         Err(error) => {
+            if error.is_held() {
+                flush(ctx, flow).await?;
+                return Ok(Some(TransformEvent::RecordingEnded));
+            }
             if let Some(fatal) = error.as_fatal() {
                 record_fatal(ctx, fatal, position, &parent).await?;
             }
@@ -136,7 +140,7 @@ pub(super) async fn enqueue<H: UnifiedTransformHandler>(
     if probe || batch.inputs.len() >= batch.size || batch.expired() {
         flush(ctx, flow).await?;
     }
-    Ok(())
+    Ok(None)
 }
 
 pub(super) async fn flush<H: UnifiedTransformHandler>(

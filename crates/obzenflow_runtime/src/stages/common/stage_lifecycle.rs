@@ -16,12 +16,23 @@ pub enum StageMilestone {
     Initialized,
     Ready,
     Started,
+    Held,
+    CaughtUp,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct StageSnapshot {
     pub accounting: Box<ExecutionAccounting>,
     pub causal_context: CausalFrontier,
+}
+
+impl StageSnapshot {
+    fn current(accounting: ExecutionAccounting) -> Self {
+        Self {
+            accounting: Box::new(accounting),
+            causal_context: publication::capture(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -73,6 +84,7 @@ pub enum LifecyclePhase {
     Initialized,
     Ready,
     Active,
+    Held,
     Finalizing,
     Failing(String),
     Cancelling(String),
@@ -86,9 +98,23 @@ pub(crate) struct Results {
     pub(crate) initialized: Option<MilestoneAck>,
     pub(crate) ready: Option<MilestoneAck>,
     pub(crate) started: Option<MilestoneAck>,
+    pub(crate) held: Option<MilestoneAck>,
+    pub(crate) caught_up: Option<MilestoneAck>,
     pub(crate) failure: Option<LifecycleFailure>,
     pub(crate) outcome: Option<LifecycleExit>,
     pub(crate) snapshot: StageSnapshot,
+}
+
+impl Results {
+    pub(crate) fn milestone(&self, milestone: StageMilestone) -> Option<MilestoneAck> {
+        match milestone {
+            StageMilestone::Initialized => self.initialized.clone(),
+            StageMilestone::Ready => self.ready.clone(),
+            StageMilestone::Started => self.started.clone(),
+            StageMilestone::Held => self.held.clone(),
+            StageMilestone::CaughtUp => self.caught_up.clone(),
+        }
+    }
 }
 
 pub(crate) struct LifecycleResults {
@@ -149,10 +175,7 @@ impl LifecycleResults {
         accounting: ExecutionAccounting,
         failure: Option<StageError>,
     ) {
-        let snapshot = StageSnapshot {
-            accounting: Box::new(accounting),
-            causal_context: publication::capture(),
-        };
+        let snapshot = StageSnapshot::current(accounting);
         let observed = CURRENT.try_with(|owner| {
             owner.tx.send_modify(|results| {
                 results.snapshot = snapshot.clone();
@@ -176,6 +199,12 @@ impl LifecycleResults {
                         });
                         results.started.get_or_insert(MilestoneAck {
                             milestone: StageMilestone::Started,
+                            snapshot,
+                        });
+                    }
+                    LifecyclePhase::Held => {
+                        results.held.get_or_insert(MilestoneAck {
+                            milestone: StageMilestone::Held,
                             snapshot,
                         });
                     }
@@ -207,6 +236,21 @@ impl LifecycleResults {
         });
         if observed.is_err() {
             tracing::debug!("stage lifecycle phase observed outside its owner");
+        }
+    }
+
+    pub(crate) fn retain_caught_up(accounting: ExecutionAccounting) {
+        let snapshot = StageSnapshot::current(accounting);
+        let retained = CURRENT.try_with(|owner| {
+            owner.tx.send_modify(|results| {
+                results.caught_up.get_or_insert(MilestoneAck {
+                    milestone: StageMilestone::CaughtUp,
+                    snapshot,
+                });
+            })
+        });
+        if retained.is_err() {
+            tracing::debug!("stage catch-up retained outside its owner");
         }
     }
 

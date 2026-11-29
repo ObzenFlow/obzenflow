@@ -14,7 +14,9 @@ use super::{
 use crate::pipeline::metrics::compute_flow_lifecycle_metrics;
 use crate::pipeline::termination::ExecutionOutcome;
 use crate::pipeline::FlowStopMode;
-use crate::stages::common::stage_handle::{StageError, StageMilestone, STOP_REASON_TIMEOUT};
+use crate::stages::common::stage_handle::{
+    StageAck, StageError, StageMilestone, STOP_REASON_RECORDING_ENDED, STOP_REASON_TIMEOUT,
+};
 use crate::stages::common::stage_lifecycle::{LifecycleExit, StageSnapshot};
 use crate::supervised_base::handler_supervised::SupervisorAction as H;
 use crate::supervised_base::publication;
@@ -83,6 +85,64 @@ pub(super) fn stages_crossed<'a>(state: &'a S, _: &'a E, ctx: &'a mut C) -> Deci
     decided(change(state.clone(), actions))
 }
 
+fn catch_up_progress(state: &S, ctx: &mut C) -> Vec<A> {
+    if !matches!(state, S::Running | S::Draining) {
+        return Vec::new();
+    }
+    let Some(sinks) = ctx.catch_up.as_mut() else {
+        return Vec::new();
+    };
+    let caught_up = sinks.take_caught_up();
+    let ends_run = sinks.ends_run();
+    let mut actions = Vec::new();
+    if let Some(stages) = caught_up {
+        actions.push(publish(
+            factory(ctx).pipeline_sinks_caught_up(stages),
+            PublicationStep::Evidence,
+        ));
+    }
+    if ends_run {
+        actions.push(A::Host(H::Emit(E::RecordingEnded)));
+    }
+    actions
+}
+
+fn observe_report(ctx: &mut C, ack: &StageAck) -> Result<(), FsmError> {
+    if ctx.outstanding_children.contains(&ack.stage_id) {
+        return observe(ctx, ack.stage_id, &ack.snapshot);
+    }
+    publication::incorporate(&ack.snapshot.causal_context)
+        .map_err(|error| FsmError::HandlerError(error.to_string()))
+}
+
+pub(super) fn child_held<'a>(state: &'a S, event: &'a E, ctx: &'a mut C) -> Decision<'a> {
+    Box::pin(async move {
+        let E::ChildHeld(ack) = event else {
+            return Err(invalid_input(state, event));
+        };
+        observe_report(ctx, ack)?;
+        if let Some(sinks) = ctx.catch_up.as_mut() {
+            sinks.hold(ack.stage_id);
+        }
+        let actions = catch_up_progress(state, ctx);
+        Ok(change(state.clone(), actions))
+    })
+}
+
+pub(super) fn child_caught_up<'a>(state: &'a S, event: &'a E, ctx: &'a mut C) -> Decision<'a> {
+    Box::pin(async move {
+        let E::ChildCaughtUp(ack) = event else {
+            return Err(invalid_input(state, event));
+        };
+        observe_report(ctx, ack)?;
+        if let Some(sinks) = ctx.catch_up.as_mut() {
+            sinks.catch_up(ack.stage_id);
+        }
+        let actions = catch_up_progress(state, ctx);
+        Ok(change(state.clone(), actions))
+    })
+}
+
 fn observe(ctx: &mut C, stage: StageId, snapshot: &StageSnapshot) -> Result<(), FsmError> {
     publication::incorporate(&snapshot.causal_context)
         .map_err(|error| FsmError::HandlerError(error.to_string()))?;
@@ -113,6 +173,9 @@ pub(super) fn unhandled<'a>(
             | E::RunningPublished
             | E::TerminalPublished
             | E::StagesCrossed
+            | E::RecordingEnded
+            | E::ChildHeld(_)
+            | E::ChildCaughtUp(_)
             | E::MetricsExited(_) => Ok(()),
             _ => Err(invalid_input(state, event)),
         }
@@ -192,7 +255,8 @@ pub(super) fn sources_started<'a>(state: &'a S, event: &'a E, ctx: &'a mut C) ->
 }
 pub(super) fn running_published<'a>(_: &'a S, _: &'a E, ctx: &'a mut C) -> Decision<'a> {
     // Sources may have crossed before the run was published as running.
-    let actions = reconstruction_progress(&S::Running, ctx);
+    let mut actions = reconstruction_progress(&S::Running, ctx);
+    actions.extend(catch_up_progress(&S::Running, ctx));
     decided(change(S::Running, actions))
 }
 pub(super) fn sources_completed<'a>(state: &'a S, event: &'a E, ctx: &'a mut C) -> Decision<'a> {
@@ -331,6 +395,10 @@ pub(super) fn stop<'a>(state: &'a S, event: &'a E, ctx: &'a mut C) -> Decision<'
         let (mode, reason) = match event {
             E::GracefulStop { timeout } => (FlowStopMode::Graceful { timeout: *timeout }, None),
             E::Cancel => (FlowStopMode::Cancel, None),
+            E::RecordingEnded => (
+                FlowStopMode::Cancel,
+                Some(STOP_REASON_RECORDING_ENDED.to_owned()),
+            ),
             E::GracefulStopExpired if ctx.stop_intent.timeout_due() => {
                 (FlowStopMode::Cancel, Some(STOP_REASON_TIMEOUT.to_owned()))
             }

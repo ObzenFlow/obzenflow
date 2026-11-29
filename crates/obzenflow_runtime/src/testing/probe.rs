@@ -595,6 +595,7 @@ mod tests {
             run_substrate: obzenflow_core::journal::factory::RunSubstrateState::Ephemeral,
             flow_effective_config: None,
             archive_flow_evidence: Default::default(),
+            feed_plan: Default::default(),
         };
 
         let handle = FlowHandle::new(standard_handle, extras);

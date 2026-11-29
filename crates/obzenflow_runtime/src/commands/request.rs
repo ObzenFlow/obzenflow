@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-use crate::effects::{CallSafety, EffectContext, EffectError, EffectOutcomeSemantics, KeyRule};
+use crate::effects::{CallGuarantee, EffectContext, EffectError, EffectOutcomeSemantics, KeyRule};
 use async_trait::async_trait;
 use serde::Serialize;
 
@@ -263,7 +263,7 @@ pub trait CallRequest: Clone + std::fmt::Debug + Serialize + Send + Sync + 'stat
     const EFFECT_TYPE: &'static str;
     const SCHEMA_VERSION: u32 = 1;
 
-    type Safety: CallSafety + KeyRule<Self>;
+    type Guarantee: CallGuarantee + KeyRule<Self>;
 
     type Port: ?Sized + Send + Sync + 'static;
 

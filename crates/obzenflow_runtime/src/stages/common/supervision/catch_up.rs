@@ -3,11 +3,12 @@
 // https://obzenflow.dev
 
 use crate::effects::{ActionDeparture, EffectHistory};
-use crate::execution::RuntimeExecution;
+use crate::execution::{InputEndCheck, RuntimeExecution};
 use crate::messaging::upstream_subscription::ReaderFrontier;
 use crate::messaging::UpstreamSubscription;
 use crate::metrics::instrumentation::StageInstrumentation;
 use crate::stages::common::handler_error::StageFatal;
+use obzenflow_core::event::payloads::flow_control_payload::{EofCause, EofKind};
 use obzenflow_core::event::provenance::FlowContext;
 use obzenflow_core::event::{ChainEventFactory, StageFatalCode, StageFatalReason};
 use obzenflow_core::journal::Journal;
@@ -27,15 +28,16 @@ pub(crate) enum CatchUpDisposition {
 
 #[derive(Clone, Debug, PartialEq, StateVariant)]
 pub(crate) enum CatchUpState {
-    Rebuilding { crossed: ReaderGeneration },
+    Reconstructing { crossed: ReaderGeneration },
     Live { crossed: ReaderGeneration },
+    CaughtUp { crossed: ReaderGeneration },
     Refused { fatal: StageFatal },
     Failed { fatal: StageFatal },
 }
 
 impl Default for CatchUpState {
     fn default() -> Self {
-        Self::Rebuilding {
+        Self::Reconstructing {
             crossed: ReaderGeneration(0),
         }
     }
@@ -44,7 +46,9 @@ impl Default for CatchUpState {
 impl CatchUpState {
     fn crossed(&self) -> Option<ReaderGeneration> {
         match self {
-            Self::Rebuilding { crossed } | Self::Live { crossed } => Some(*crossed),
+            Self::Reconstructing { crossed }
+            | Self::Live { crossed }
+            | Self::CaughtUp { crossed } => Some(*crossed),
             Self::Refused { .. } | Self::Failed { .. } => None,
         }
     }
@@ -56,7 +60,10 @@ pub(crate) enum CatchUpEvent {
         generation: ReaderGeneration,
         frontier: ReaderFrontier,
     },
-    InputsEnded,
+    InputsEnded {
+        kind: EofKind,
+        cause: EofCause,
+    },
     RecordedCrossingReached {
         generation: ReaderGeneration,
     },
@@ -72,12 +79,12 @@ pub(crate) enum CatchUpAction {
     RecordBoundary {
         generation: ReaderGeneration,
     },
+    RetainCaughtUp,
 }
 
 pub(crate) struct MarkerWriter {
     pub(crate) writer_id: WriterId,
     pub(crate) data_journal: Arc<dyn Journal<ChainEvent>>,
-    pub(crate) instrumentation: Arc<StageInstrumentation>,
     pub(crate) flow_context: FlowContext,
 }
 
@@ -90,6 +97,7 @@ pub(crate) struct CatchUpContext {
     stage_id: StageId,
     stage_key: StageKey,
     writer: Option<MarkerWriter>,
+    instrumentation: Arc<StageInstrumentation>,
     execution: RuntimeExecution,
     recorded: Recorded,
 }
@@ -109,7 +117,7 @@ pub(crate) fn frontier_step(
     ctx: &CatchUpContext,
 ) -> FrontierStep {
     match state {
-        CatchUpState::Rebuilding { crossed }
+        CatchUpState::Reconstructing { crossed }
             if generation > *crossed && frontier.caught_up(generation) =>
         {
             let Transition {
@@ -152,22 +160,29 @@ impl CatchUpContext {
         let writer = MarkerWriter {
             writer_id: WriterId::from(stage_id),
             data_journal,
-            instrumentation,
             flow_context,
         };
-        Self::new(stage_id, stage_key, Some(writer), execution)
+        Self::new(
+            stage_id,
+            stage_key,
+            Some(writer),
+            instrumentation,
+            execution,
+        )
     }
 
     fn new(
         stage_id: StageId,
         stage_key: StageKey,
         writer: Option<MarkerWriter>,
+        instrumentation: Arc<StageInstrumentation>,
         execution: RuntimeExecution,
     ) -> Self {
         Self {
             stage_id,
             stage_key,
             writer,
+            instrumentation,
             execution,
             recorded: Recorded::Nothing,
         }
@@ -191,6 +206,18 @@ impl CatchUpContext {
             return None;
         };
         let expected = history.actions().next_unreproduced()?;
+        Some(ActionDeparture::skipped(self.stage_key.clone(), None, expected).stage_fatal())
+    }
+
+    fn checks_settled(&self) -> bool {
+        self.execution.input_end_check(self.stage_id) == InputEndCheck::Settled
+    }
+
+    fn unreproduced_settled(&self) -> Option<StageFatal> {
+        let Recorded::Actions(history) = &self.recorded else {
+            return None;
+        };
+        let expected = history.actions().next_unreproduced_settled()?;
         Some(ActionDeparture::skipped(self.stage_key.clone(), None, expected).stage_fatal())
     }
 
@@ -238,7 +265,7 @@ impl CatchUpContext {
                 crossed: generation,
             }
         } else {
-            CatchUpState::Rebuilding {
+            CatchUpState::Reconstructing {
                 crossed: generation,
             }
         };
@@ -294,7 +321,7 @@ impl CatchUpContext {
                 ),
             }),
             _ if generation > crossed => self.crossing(crossed, generation, false),
-            _ => to(CatchUpState::Rebuilding { crossed }),
+            _ => to(CatchUpState::Reconstructing { crossed }),
         }
     }
 }
@@ -328,19 +355,33 @@ fn step(
             }
         }
         (
-            CatchUpState::Rebuilding { crossed },
+            CatchUpState::Reconstructing { crossed },
             CatchUpEvent::RecordedCrossingReached { generation },
         ) => ctx.recorded_crossing(*crossed, *generation),
-        (CatchUpState::Rebuilding { crossed }, CatchUpEvent::RecordedActionsExhausted) => {
+        (CatchUpState::Reconstructing { crossed }, CatchUpEvent::RecordedActionsExhausted) => {
             match resume {
                 Some(generation) if generation > *crossed => ctx.going_live(*crossed, generation),
                 _ => to(state.clone()),
             }
         }
-        (CatchUpState::Rebuilding { .. }, CatchUpEvent::InputsEnded) if resume.is_some() => {
+        (CatchUpState::Reconstructing { .. }, CatchUpEvent::InputsEnded { kind, .. })
+            if resume.is_some() && kind.is_natural() =>
+        {
             match ctx.unreproduced() {
                 Some(fatal) => to(CatchUpState::Refused { fatal }),
                 None => to(state.clone()),
+            }
+        }
+        (CatchUpState::Reconstructing { crossed }, CatchUpEvent::InputsEnded { cause, .. })
+            if ctx.checks_settled() =>
+        {
+            match ctx.unreproduced_settled() {
+                None => Transition {
+                    next_state: CatchUpState::CaughtUp { crossed: *crossed },
+                    actions: vec![CatchUpAction::RetainCaughtUp],
+                },
+                Some(fatal) if *cause == EofCause::Input => to(CatchUpState::Refused { fatal }),
+                Some(_) => to(state.clone()),
             }
         }
         _ => to(state.clone()),
@@ -394,7 +435,7 @@ impl FsmAction for CatchUpAction {
                     marker.flow_context = writer.flow_context.clone();
                     super::output_committer::commit_control_output(
                         &writer.data_journal,
-                        &writer.instrumentation,
+                        &ctx.instrumentation,
                         marker,
                     )
                     .await
@@ -418,6 +459,14 @@ impl FsmAction for CatchUpAction {
                 }
                 Ok(())
             }
+            Self::RetainCaughtUp => {
+                crate::stages::common::stage_lifecycle::LifecycleResults::retain_caught_up(
+                    crate::metrics::instrumentation::snapshot_stage_accounting(
+                        &ctx.instrumentation,
+                    ),
+                );
+                Ok(())
+            }
         }
     }
 }
@@ -432,7 +481,7 @@ fn machine(initial: CatchUpState) -> CatchUpMachine {
         action: CatchUpAction;
         initial: initial;
         unhandled => refuse_unhandled;
-        state CatchUpState::Rebuilding {
+        state CatchUpState::Reconstructing {
             on CatchUpEvent::FrontierReached => transition;
             on CatchUpEvent::InputsEnded => transition;
             on CatchUpEvent::RecordedCrossingReached => transition;
@@ -441,6 +490,12 @@ fn machine(initial: CatchUpState) -> CatchUpMachine {
         state CatchUpState::Live {
             on CatchUpEvent::FrontierReached => transition;
             on CatchUpEvent::InputsEnded => transition;
+            on CatchUpEvent::RecordedActionsExhausted => transition;
+        }
+        state CatchUpState::CaughtUp {
+            on CatchUpEvent::FrontierReached => transition;
+            on CatchUpEvent::InputsEnded => transition;
+            on CatchUpEvent::RecordedCrossingReached => transition;
             on CatchUpEvent::RecordedActionsExhausted => transition;
         }
     }
@@ -502,6 +557,11 @@ impl CatchUpHandle {
     #[cfg(test)]
     pub(crate) async fn crossed(&self) -> Option<ReaderGeneration> {
         self.0.lock().await.machine.state().crossed()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn state(&self) -> CatchUpState {
+        self.0.lock().await.machine.state().clone()
     }
 
     pub(crate) async fn watermark_delivered(
@@ -642,12 +702,27 @@ pub(crate) mod test_support {
         execution: RuntimeExecution,
         journal: Option<Arc<RecordingJournal>>,
     ) -> CatchUpContext {
+        context_with(
+            stage_id,
+            stage_key,
+            execution,
+            journal,
+            Arc::new(StageInstrumentation::new()),
+        )
+    }
+
+    pub(crate) fn context_with(
+        stage_id: StageId,
+        stage_key: &str,
+        execution: RuntimeExecution,
+        journal: Option<Arc<RecordingJournal>>,
+        instrumentation: Arc<StageInstrumentation>,
+    ) -> CatchUpContext {
         let writer = journal.map(|journal| {
             let data_journal: Arc<dyn Journal<ChainEvent>> = journal;
             MarkerWriter {
                 writer_id: WriterId::from(stage_id),
                 data_journal,
-                instrumentation: Arc::new(StageInstrumentation::new()),
                 flow_context: super::super::flow_context_factory::make_flow_context(
                     "flow",
                     "flow_k",
@@ -657,7 +732,13 @@ pub(crate) mod test_support {
                 ),
             }
         });
-        CatchUpContext::new(stage_id, StageKey::from(stage_key), writer, execution)
+        CatchUpContext::new(
+            stage_id,
+            StageKey::from(stage_key),
+            writer,
+            instrumentation,
+            execution,
+        )
     }
 
     pub(crate) fn caught_up_through(generation: u64) -> ReaderFrontier {
@@ -674,7 +755,9 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{caught_up_through, context, open_at, RecordingJournal};
+    use super::test_support::{
+        caught_up_through, context, context_with, open_at, RecordingJournal,
+    };
     use super::*;
     use crate::effects::{ActionRow, RecordedAction};
     use obzenflow_core::event::payloads::effect_payload::{
@@ -884,9 +967,17 @@ mod tests {
         let ended = self::stage(resumed(1), true);
         with_actions(&ended, vec![effect(4)]).await;
         assert!(matches!(
-            ended.catch_up.send(CatchUpEvent::InputsEnded).await,
+            ended.catch_up.send(input_end(EofKind::Natural)).await,
             CatchUpDisposition::Refused(_)
         ));
+    }
+
+    fn ends(kind: EofKind, cause: EofCause) -> CatchUpEvent {
+        CatchUpEvent::InputsEnded { kind, cause }
+    }
+
+    fn input_end(kind: EofKind) -> CatchUpEvent {
+        ends(kind, EofCause::Input)
     }
 
     #[tokio::test]
@@ -915,7 +1006,7 @@ mod tests {
         for repeat in [
             reached(2, caught_up_through(2)),
             CatchUpEvent::RecordedActionsExhausted,
-            CatchUpEvent::InputsEnded,
+            input_end(EofKind::Natural),
         ] {
             assert!(matches!(
                 stage.catch_up.send(repeat).await,
@@ -981,7 +1072,7 @@ mod tests {
         let stage = stage(resumed(1), true);
         with_actions(&stage, vec![effect(4)]).await;
         assert!(matches!(
-            stage.catch_up.send(CatchUpEvent::InputsEnded).await,
+            stage.catch_up.send(input_end(EofKind::Natural)).await,
             CatchUpDisposition::Refused(_)
         ));
         assert!(matches!(
@@ -1012,5 +1103,195 @@ mod tests {
             CatchUpDisposition::Consumed
         ));
         assert_eq!(stage.journal.markers(), vec![1, 2]);
+    }
+
+    fn rebuild(named: bool) -> Stage {
+        let id = StageId::new();
+        let execution = RuntimeExecution::new(
+            crate::execution::RuntimeMode::Rebuild {
+                stages: if named { vec![id] } else { Vec::new() },
+            },
+            None,
+        );
+        let journal = RecordingJournal::new();
+        let catch_up =
+            CatchUpHandle::with_context(context(id, "allocate_stock", execution.clone(), None));
+        Stage {
+            id,
+            journal,
+            execution,
+            catch_up,
+        }
+    }
+
+    fn in_doubt(input: u64) -> RecordedAction {
+        RecordedAction::Effect {
+            cursor: EffectCursor::new("flow_k", "allocate_stock", input, EffectOrdinal::new(0)),
+            effect_type: EffectType::from("allocation.reserve_stock"),
+            in_doubt: true,
+        }
+    }
+
+    const KINDS: [EofKind; 3] = [EofKind::Natural, EofKind::Truncated, EofKind::Poison];
+
+    #[tokio::test]
+    async fn rebuild_sink_short_input_refused() {
+        for kind in KINDS {
+            let stage = rebuild(true);
+            with_actions(&stage, vec![effect(4)]).await;
+            match stage.catch_up.send(input_end(kind)).await {
+                CatchUpDisposition::Refused(fatal) => {
+                    assert_eq!(fatal.reason, StageFatalReason::UnusedEffectHistory);
+                    assert!(fatal
+                        .departure
+                        .is_some_and(|departure| departure.offered.is_none()));
+                }
+                other => {
+                    panic!("{kind:?}: the catch-up machine must refuse a short input: {other:?}")
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rebuild_sink_stopped_end_consumed() {
+        for kind in KINDS {
+            let stage = rebuild(true);
+            with_actions(&stage, vec![effect(4)]).await;
+            assert!(
+                matches!(
+                    stage.catch_up.send(ends(kind, EofCause::Stop)).await,
+                    CatchUpDisposition::Consumed
+                ),
+                "{kind:?}"
+            );
+            assert_eq!(stage.catch_up.state().await, CatchUpState::default());
+        }
+    }
+
+    #[tokio::test]
+    async fn rebuild_sink_stopped_full_catches_up() {
+        for kind in KINDS {
+            let stage = rebuild(true);
+            with_actions(&stage, Vec::new()).await;
+            assert!(matches!(
+                stage.catch_up.send(ends(kind, EofCause::Stop)).await,
+                CatchUpDisposition::Consumed
+            ));
+            assert_eq!(
+                stage.catch_up.state().await,
+                CatchUpState::CaughtUp {
+                    crossed: ReaderGeneration(0)
+                },
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn catch_up_after_commit_captures_snapshot() {
+        use crate::metrics::instrumentation::snapshot_stage_accounting;
+        use crate::stages::common::stage_lifecycle::{
+            LifecyclePhase, LifecycleResults, StageMilestone,
+        };
+        use crate::supervised_base::publication::{self, PublicationScope};
+        use obzenflow_core::event::CausalFrontier;
+        let id = StageId::new();
+        let instrumentation = Arc::new(StageInstrumentation::new());
+        let execution = RuntimeExecution::new(
+            crate::execution::RuntimeMode::Rebuild { stages: vec![id] },
+            None,
+        );
+        let catch_up = CatchUpHandle::with_context(context_with(
+            id,
+            "case_register",
+            execution,
+            None,
+            instrumentation.clone(),
+        ));
+        let journal: Arc<dyn Journal<ChainEvent>> = RecordingJournal::new();
+        let results = LifecycleResults::new();
+        let owner = PublicationScope::new();
+        let record = results
+            .enter(owner.enter(async {
+                LifecycleResults::observe(
+                    &LifecyclePhase::Active,
+                    snapshot_stage_accounting(&instrumentation),
+                    None,
+                );
+                let record = publication::append(
+                    &journal,
+                    ChainEventFactory::data_event(
+                        WriterId::from(id),
+                        "test.case_row",
+                        std::num::NonZeroU32::MIN,
+                        serde_json::json!({}),
+                    ),
+                    Default::default(),
+                )
+                .await
+                .expect("the group commits");
+                instrumentation
+                    .events_processed_total
+                    .fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+                assert!(matches!(
+                    catch_up.send(input_end(EofKind::Natural)).await,
+                    CatchUpDisposition::Consumed
+                ));
+                record
+            }))
+            .await;
+        let retained = results
+            .current()
+            .milestone(StageMilestone::CaughtUp)
+            .expect("the catch-up is retained");
+        let written = CausalFrontier::from_record(&record).expect("an admitted record");
+        assert!(!written.clock().is_empty());
+        for (coordinate, counter) in &written.clock().clocks {
+            assert!(retained.snapshot.causal_context.clock().get(coordinate) >= *counter);
+        }
+        assert_eq!(retained.snapshot.accounting.events_processed_total, 2);
+    }
+
+    #[tokio::test]
+    async fn rebuild_sink_in_doubt_tail_consumed() {
+        let stage = rebuild(true);
+        with_actions(&stage, vec![in_doubt(4)]).await;
+        assert!(matches!(
+            stage.catch_up.send(input_end(EofKind::Truncated)).await,
+            CatchUpDisposition::Consumed
+        ));
+        assert_eq!(
+            stage.catch_up.state().await,
+            CatchUpState::CaughtUp {
+                crossed: ReaderGeneration(0)
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn rebuild_unnamed_stage_short_input_consumed() {
+        let stage = rebuild(false);
+        with_actions(&stage, vec![effect(4)]).await;
+        assert!(matches!(
+            stage.catch_up.send(input_end(EofKind::Truncated)).await,
+            CatchUpDisposition::Consumed
+        ));
+        assert_eq!(stage.catch_up.state().await, CatchUpState::default());
+    }
+
+    #[tokio::test]
+    async fn resume_truncated_input_end_consumed() {
+        for kind in [EofKind::Truncated, EofKind::Poison] {
+            let stage = stage(resumed(1), true);
+            with_actions(&stage, vec![effect(4)]).await;
+            assert!(
+                matches!(
+                    stage.catch_up.send(input_end(kind)).await,
+                    CatchUpDisposition::Consumed
+                ),
+                "{kind:?}"
+            );
+        }
     }
 }

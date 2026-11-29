@@ -22,7 +22,7 @@ use obzenflow_core::journal::archive::manifest::{
 use obzenflow_core::journal::archive::ReplayError;
 use obzenflow_core::journal::archive_actions::{
     decide, ArchiveEvidence, ArchiveOverrides, ArchiveRefusal, FailureEvidence, FlowEvidence,
-    ReplayVerb,
+    RebuildPermission, ReplayVerb,
 };
 use obzenflow_core::journal::ArchiveStatus;
 use thiserror::Error;
@@ -102,8 +102,9 @@ pub fn export_jsonl(run_dir: &Path, output: Option<&Path>) -> Result<(), Journal
 }
 
 /// `inspect` writes a summary of a run to `out`, and then a filtered list of the
-/// stage data journals of the run. The summary gives the state of the run and the
-/// answers of the recorded flow to a plain replay and a plain resume. `stage`
+/// stage data journals of the run. The summary gives the state of the run, and it
+/// tells if you can replay the run, resume it or rebuild from it. For a rebuild, the
+/// summary also gives the sink stages that a rebuild of the run can write to. `stage`
 /// selects one stage key, and `event_type` selects rows.
 pub async fn inspect<W: Write>(
     run_dir: &Path,
@@ -116,7 +117,7 @@ pub async fn inspect<W: Write>(
     let state = RunState::read(run_dir, &manifest)?;
     let flow = recorded_flow_evidence(run_dir, &manifest);
     let mut verdicts = Vec::new();
-    for verb in [ReplayVerb::Replay, ReplayVerb::Resume] {
+    for verb in [ReplayVerb::Replay, ReplayVerb::Resume, ReplayVerb::Rebuild] {
         verdicts.push((verb, verdict(verb, run_dir, &flow, &state).await));
     }
 
@@ -229,6 +230,8 @@ async fn verdict(
                 live_writer: true,
                 sources: Vec::new(),
                 failure: FailureEvidence::Other,
+                sinks: Vec::new(),
+                guarantees: Vec::new(),
             },
         ),
         RunState::UnprobedWriter { verdict, .. } => return verdict.clone(),
@@ -240,12 +243,17 @@ async fn verdict(
         }
     };
     let command = format!("--{}-from {}", verb.word(), shell_path(run_dir));
+    let run = admission_run(run_dir, &opened);
+    if verb == ReplayVerb::Rebuild {
+        return rebuild_verdict(&run, &command, &evidence, flow);
+    }
     match decide(
         verb,
-        &admission_run(run_dir, &opened),
+        &run,
         &evidence,
         flow,
         ArchiveOverrides::default(),
+        &[],
     ) {
         Ok(None) => format!("admitted: {command}"),
         Ok(Some(_)) => format!("admitted, with a warning: {command}"),
@@ -266,9 +274,62 @@ async fn verdict(
 fn opener_text(error: ApplicationError) -> String {
     match error {
         ApplicationError::InvalidConfiguration(message)
-        | ApplicationError::ResumeRefused(message) => message,
+        | ApplicationError::ResumeRefused(message)
+        | ApplicationError::RebuildRefused(message) => message,
         other => other.to_string(),
     }
+}
+
+fn rebuild_verdict(
+    run: &Path,
+    command: &str,
+    evidence: &ArchiveEvidence,
+    flow: &FlowEvidence,
+) -> String {
+    let admitted = |sinks: &[String]| {
+        format!(
+            "admitted: {command} --stage <stage>\nsink stages: {}\nEach stage also needs \
+             rebuild = \"allowed\" under [runtime.stages.<stage>] in the configuration of the flow.",
+            sinks.join(", ")
+        )
+    };
+    let flow = FlowEvidence {
+        rebuild_permissions: evidence
+            .sinks
+            .iter()
+            .map(|sink| (sink.clone(), RebuildPermission::Allowed))
+            .collect(),
+        ..flow.clone()
+    };
+    let refusal = match decide(
+        ReplayVerb::Rebuild,
+        run,
+        evidence,
+        &flow,
+        ArchiveOverrides::default(),
+        &evidence.sinks,
+    ) {
+        Ok(_) if evidence.sinks.is_empty() => {
+            return format!(
+                "ObzenFlow cannot rebuild from {}, because the run recorded no sink stage.",
+                run.display()
+            )
+        }
+        Ok(_) => return admitted(&evidence.sinks),
+        Err(refusal) => refusal,
+    };
+    if let ArchiveRefusal::Destinations { refusals, .. } = &refusal {
+        let rebuildable: Vec<String> = evidence
+            .sinks
+            .iter()
+            .filter(|sink| !refusals.iter().any(|(stage, _)| stage == *sink))
+            .cloned()
+            .collect();
+        if !rebuildable.is_empty() {
+            return admitted(&rebuildable);
+        }
+    }
+    ApplicationError::archive_refusal(&refusal, None).to_string()
 }
 
 fn recorded_flow_evidence(
@@ -292,9 +353,18 @@ fn recorded_flow_evidence(
     sources.sort_by(|(left, _), (right, _)| left.cmp(right));
     let mut cycle_members = manifest.cycle_members.clone();
     cycle_members.sort();
+    let mut guarantees: Vec<_> = manifest
+        .stages
+        .iter()
+        .filter(|(_, stage)| !stage.guarantees.is_empty())
+        .map(|(stage_key, stage)| (stage_key.clone(), stage.guarantees.clone()))
+        .collect();
+    guarantees.sort();
     Ok(FlowEvidence {
         cycle_members,
         sources,
+        guarantees,
+        rebuild_permissions: Vec::new(),
     })
 }
 
@@ -557,6 +627,7 @@ pub(crate) fn load_manifest(run_dir: &Path) -> Result<RunManifest, JournalInspec
 #[cfg(test)]
 mod tests {
     use super::*;
+    use obzenflow_core::event::EffectGuarantee;
     use obzenflow_core::journal::JournalReader;
     use obzenflow_runtime::runtime_config::JournalSync;
 
@@ -823,6 +894,7 @@ mod tests {
             flow_name: "inspected".into(),
             created_at: chrono::Utc::now(),
             replay: None,
+            rebuild: None,
             resume: None,
             interrupted_appends: Vec::new(),
             stages: Default::default(),
@@ -1053,6 +1125,7 @@ mod tests {
             ai_models: Vec::new(),
             max_open_keys: None,
             source_continuation,
+            guarantees: Vec::new(),
         };
         let manifest: RunManifest = serde_json::from_value(serde_json::json!({
             "journal_schema_version": JOURNAL_SCHEMA_VERSION,
@@ -1112,6 +1185,7 @@ mod tests {
                 ai_models: Vec::new(),
                 max_open_keys: None,
                 source_continuation: None,
+                guarantees: Vec::new(),
             },
         );
         let error = recorded_flow_evidence(Path::new("/runs/r1"), &manifest).unwrap_err();
@@ -1172,6 +1246,112 @@ mod tests {
                 !output.exists(),
                 "version refusal must precede output creation"
             );
+        }
+    }
+
+    fn sink_evidence(
+        sinks: &[&str],
+        guarantees: Vec<(&str, Vec<EffectGuarantee>)>,
+    ) -> (ArchiveEvidence, FlowEvidence) {
+        let guarantees: Vec<(String, Vec<EffectGuarantee>)> = guarantees
+            .into_iter()
+            .map(|(stage, listed)| (stage.to_string(), listed))
+            .collect();
+        (
+            ArchiveEvidence {
+                status: ArchiveStatus::Completed,
+                live_writer: false,
+                sources: Vec::new(),
+                failure: FailureEvidence::Other,
+                sinks: sinks.iter().map(|sink| sink.to_string()).collect(),
+                guarantees: guarantees.clone(),
+            },
+            FlowEvidence {
+                guarantees,
+                ..FlowEvidence::default()
+            },
+        )
+    }
+
+    fn rebuild_line(evidence: &(ArchiveEvidence, FlowEvidence)) -> String {
+        rebuild_verdict(
+            Path::new("/runs/r1"),
+            "--rebuild-from /runs/r1",
+            &evidence.0,
+            &evidence.1,
+        )
+    }
+
+    #[test]
+    fn rebuild_verdict_returns_admitted_sinks() {
+        let evidence = sink_evidence(
+            &["case_register", "output", "totals_report"],
+            vec![
+                (
+                    "case_register",
+                    vec![EffectGuarantee::ExactlyOnceIdempotent],
+                ),
+                ("totals_report", vec![EffectGuarantee::AtLeastOnce]),
+            ],
+        );
+        assert_eq!(
+            rebuild_line(&evidence),
+            "admitted: --rebuild-from /runs/r1 --stage <stage>\nsink stages: case_register, \
+             totals_report\nEach stage also needs rebuild = \"allowed\" under \
+             [runtime.stages.<stage>] in the configuration of the flow."
+        );
+    }
+
+    #[test]
+    fn rebuild_sink_list_omits_at_most_once_stage() {
+        let evidence = sink_evidence(
+            &["case_register", "notices"],
+            vec![
+                (
+                    "case_register",
+                    vec![EffectGuarantee::ExactlyOnceIdempotent],
+                ),
+                ("notices", vec![EffectGuarantee::AtMostOnce]),
+            ],
+        );
+        assert_eq!(
+            rebuild_line(&evidence),
+            "admitted: --rebuild-from /runs/r1 --stage <stage>\nsink stages: case_register\nEach \
+             stage also needs rebuild = \"allowed\" under [runtime.stages.<stage>] in the \
+             configuration of the flow."
+        );
+    }
+
+    #[test]
+    fn rebuild_verdict_without_admitted_sink_refused() {
+        let declared = sink_evidence(
+            &["notices"],
+            vec![("notices", vec![EffectGuarantee::AtMostOnce])],
+        );
+        assert_eq!(
+            rebuild_line(&declared),
+            "ObzenFlow cannot rebuild 'notices' from /runs/r1, because its port method declares \
+             at_most_once. A rebuild calls the port method again, so its guarantee must allow a \
+             second call. The guarantee at_most_once does not. ObzenFlow checks the method in \
+             this build and in the history of the run.\nRestore the destination of 'notices' \
+             from a copy."
+        );
+        let undeclared = sink_evidence(&["output"], Vec::new());
+        assert_eq!(
+            rebuild_line(&undeclared),
+            "ObzenFlow cannot rebuild 'output' from /runs/r1, because no port method of the \
+             stage declares a guarantee in this build. A rebuild calls the port method again, so \
+             its guarantee must allow a second call. The guarantee at_most_once does not. \
+             ObzenFlow checks the method in this build and in the history of the run.\nSelect a \
+             sink stage whose port method declares a guarantee."
+        );
+        let sinkless = sink_evidence(&[], Vec::new());
+        assert_eq!(
+            rebuild_line(&sinkless),
+            "ObzenFlow cannot rebuild from /runs/r1, because the run recorded no sink stage."
+        );
+        for evidence in [declared, undeclared, sinkless] {
+            assert!(!rebuild_line(&evidence).contains("admitted"));
         }
     }
 }

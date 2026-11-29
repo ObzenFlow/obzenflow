@@ -890,6 +890,48 @@ pub struct EffectProvenance {
 #[serde(transparent)]
 pub struct IdempotencyKey(pub String);
 
+/// `EffectGuarantee` tells how many times one call through a port method can
+/// change external data, such as a file or a database table. For an
+/// `exactly_once` method, it also tells if the method takes an idempotency key or
+/// a commit handle. `#[port]` selects it from the `#[effect]` attribute and the
+/// parameters of the method, and the run manifest records it for each effectful
+/// stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectGuarantee {
+    /// The port method declares `exactly_once` and takes no idempotency key and no
+    /// commit handle.
+    ExactlyOnceIdempotent,
+    /// The port method declares `exactly_once` and takes an idempotency key.
+    ExactlyOnceKeyed,
+    /// The port method declares `exactly_once` and takes a commit handle.
+    ExactlyOnceTransactional,
+    /// The port method declares `at_least_once`.
+    AtLeastOnce,
+    /// The port method declares `at_most_once`.
+    AtMostOnce,
+}
+
+impl EffectGuarantee {
+    /// `word` returns the guarantee as a port author writes it in `#[effect]`,
+    /// for example `exactly_once`.
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::ExactlyOnceIdempotent
+            | Self::ExactlyOnceKeyed
+            | Self::ExactlyOnceTransactional => "exactly_once",
+            Self::AtLeastOnce => "at_least_once",
+            Self::AtMostOnce => "at_most_once",
+        }
+    }
+}
+
+impl fmt::Display for EffectGuarantee {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.word())
+    }
+}
+
 impl EffectProvenance {
     pub fn from_record(record: &EffectRecord, fact_owner: EffectFactOwner) -> Self {
         Self {
@@ -1028,6 +1070,39 @@ pub fn is_framework_effect_event_type(event_type: &str) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn keyed_guarantee_serializes_exactly_once_keyed() {
+        let json = serde_json::to_value(EffectGuarantee::ExactlyOnceKeyed).unwrap();
+        assert_eq!(json, "exactly_once_keyed");
+        let read: EffectGuarantee = serde_json::from_value(json).unwrap();
+        assert_eq!(read, EffectGuarantee::ExactlyOnceKeyed);
+        assert_eq!(
+            serde_json::to_value(EffectGuarantee::ExactlyOnceIdempotent).unwrap(),
+            "exactly_once_idempotent"
+        );
+        assert_eq!(
+            serde_json::to_value(EffectGuarantee::ExactlyOnceTransactional).unwrap(),
+            "exactly_once_transactional"
+        );
+    }
+
+    #[test]
+    fn keyed_guarantee_word_returns_exactly_once() {
+        assert_eq!(EffectGuarantee::ExactlyOnceKeyed.word(), "exactly_once");
+        assert_eq!(
+            EffectGuarantee::ExactlyOnceIdempotent.word(),
+            "exactly_once"
+        );
+        assert_eq!(
+            EffectGuarantee::ExactlyOnceTransactional.word(),
+            "exactly_once"
+        );
+        assert_eq!(
+            EffectGuarantee::ExactlyOnceKeyed.to_string(),
+            "exactly_once"
+        );
+    }
 
     fn effect_record(cursor: EffectCursor) -> EffectRecord {
         EffectRecord {

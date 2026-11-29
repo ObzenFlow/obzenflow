@@ -129,6 +129,13 @@ impl SystemEventFactory {
         )
     }
 
+    pub fn pipeline_sinks_caught_up(&self, stages: Vec<crate::id::StageKey>) -> SystemEvent {
+        SystemEvent::new(
+            self.writer_id,
+            SystemPayload::PipelineLifecycle(PipelineLifecycleEvent::SinksCaughtUp { stages }),
+        )
+    }
+
     pub fn pipeline_ready_for_run(&self, stage_count: Option<usize>) -> SystemEvent {
         SystemEvent::new(
             self.writer_id,

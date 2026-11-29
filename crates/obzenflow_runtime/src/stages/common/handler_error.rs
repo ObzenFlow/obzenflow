@@ -67,6 +67,9 @@ pub enum HandlerError {
     /// on the error journal and fail the stage, never convert it into a normal
     /// error-marked domain input.
     Fatal(StageFatal),
+    /// A call of the stage reached the end of its recording, and the run holds the
+    /// stage. A path that cannot hold the stage records the fatal and fails.
+    Held(StageFatal),
     /// Timeout talking to a remote dependency.
     Timeout(String),
     /// Remote/transport failures (HTTP 5xx, connection refused, etc.).
@@ -104,7 +107,7 @@ impl HandlerError {
     /// Map this handler error to a structured ErrorKind.
     pub fn kind(&self) -> ErrorKind {
         match self {
-            HandlerError::Fatal(_) => ErrorKind::Unknown,
+            HandlerError::Fatal(_) | HandlerError::Held(_) => ErrorKind::Unknown,
             HandlerError::Timeout(_) => ErrorKind::Timeout,
             HandlerError::Remote(_) => ErrorKind::Remote,
             HandlerError::RateLimited { .. } => ErrorKind::RateLimited,
@@ -127,20 +130,24 @@ impl HandlerError {
     }
 
     pub fn is_fatal(&self) -> bool {
-        matches!(self, Self::Fatal(_))
+        matches!(self, Self::Fatal(_) | Self::Held(_))
     }
 
     pub fn as_fatal(&self) -> Option<&StageFatal> {
         match self {
-            Self::Fatal(fatal) => Some(fatal),
+            Self::Fatal(fatal) | Self::Held(fatal) => Some(fatal),
             _ => None,
         }
+    }
+
+    pub(crate) fn is_held(&self) -> bool {
+        matches!(self, Self::Held(_))
     }
 
     /// The message the handler gave, without its kind.
     pub fn message(&self) -> String {
         match self {
-            HandlerError::Fatal(fatal) => fatal.detail.clone(),
+            HandlerError::Fatal(fatal) | HandlerError::Held(fatal) => fatal.detail.clone(),
             HandlerError::Timeout(message)
             | HandlerError::Remote(message)
             | HandlerError::RateLimited { message, .. }
@@ -157,7 +164,7 @@ impl HandlerError {
 impl fmt::Display for HandlerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            HandlerError::Fatal(fatal) => {
+            HandlerError::Fatal(fatal) | HandlerError::Held(fatal) => {
                 write!(
                     f,
                     "Fatal {:?}/{:?}: {}",
@@ -201,6 +208,13 @@ impl From<EffectError> for HandlerError {
                 return Self::Fatal(StageFatal::new(
                     StageFatalCode::Replay,
                     StageFatalReason::DestinationChanged,
+                    message,
+                ));
+            }
+            EffectError::DestinationUnwritable { message } => {
+                return Self::Fatal(StageFatal::new(
+                    StageFatalCode::Resource,
+                    StageFatalReason::DestinationUnwritable,
                     message,
                 ));
             }
@@ -252,5 +266,19 @@ mod tests {
             error.to_string(),
             "Contract violation: one_fact_outcome: singleton reconstruction failed"
         );
+    }
+
+    #[test]
+    fn held_error_without_hold_row_fails() {
+        let fatal = StageFatal::new(
+            StageFatalCode::Replay,
+            StageFatalReason::RecordingEnded,
+            "replay reached the end of its recording at stage 'score', input 4",
+        );
+        let held = HandlerError::Held(fatal.clone());
+        assert!(held.is_held());
+        assert!(held.is_fatal());
+        assert_eq!(held.as_fatal(), Some(&fatal));
+        assert!(!HandlerError::Fatal(fatal).is_held());
     }
 }

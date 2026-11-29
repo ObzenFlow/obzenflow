@@ -2,13 +2,15 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! Execution modes for live runs, replay and resume.
+//! `execution` gives the runtime a strategy for each run mode.
 //!
 //! At startup, [`RuntimeExecution`] selects a strategy from the operator's
 //! [`RuntimeMode`]. [`Live`](RuntimeMode::Live) processes new work.
 //! [`Replay`](RuntimeMode::Replay) reconstructs the recording and drains at its
 //! end. [`Resume`](RuntimeMode::Resume) catches up to the recorded position
-//! for each stage, then continues live.
+//! for each stage, then continues live. [`Rebuild`](RuntimeMode::Rebuild)
+//! reconstructs the recording and writes again only to the destinations of the
+//! sink stages that the operator selects.
 
 use crate::metrics::observations::ObservationRegistry;
 use obzenflow_core::event::observability::ObservationRecorder;
@@ -16,18 +18,18 @@ use obzenflow_core::{FlowId, WriterId};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use obzenflow_core::journal::archive_actions::ArchiveOverrides;
+use obzenflow_core::journal::archive_actions::{ArchiveOverrides, ReplayVerb};
 use obzenflow_core::journal::ArchiveStatus;
 use obzenflow_core::{MiddlewareExecutionScope, ReaderGeneration, StageId};
 
-use crate::messaging::upstream_subscription::StageInputPosition;
+use crate::messaging::upstream_subscription::{AfterRecord, StageInputPosition};
 use obzenflow_core::journal::archive::ReplayArchive;
 
 /// The operator's run verb. This is the only input that picks a strategy.
 ///
 /// Distinct from the presentation `obzenflow_infra::RunMode`, which is a
 /// banner-and-footer surface and is never read for a runtime decision.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimeMode {
     /// No replay verb: do live work, reconstruct nothing.
     Live,
@@ -36,6 +38,31 @@ pub enum RuntimeMode {
     /// `Resume` resumes a recorded run from the last fact that it committed. The
     /// new run catches up on the recording and then continues with live work.
     Resume,
+    /// `Rebuild` reconstructs a recording and writes again only to the
+    /// destinations of the sink stages in `stages`.
+    Rebuild { stages: Vec<StageId> },
+}
+
+impl RuntimeMode {
+    /// `selected` returns the mode that the run verb `verb` and the opened archive
+    /// `archive` select. A rebuild names the sink stages that `rebuild_stages`
+    /// returns. When a verb has no opened archive, `selected` returns that verb as
+    /// the error.
+    pub fn selected(
+        verb: Option<ReplayVerb>,
+        archive: Option<&Arc<dyn ReplayArchive>>,
+        rebuild_stages: impl FnOnce() -> Vec<StageId>,
+    ) -> Result<Self, ReplayVerb> {
+        match (archive, verb) {
+            (None, Some(verb)) => Err(verb),
+            (None, None) => Ok(Self::Live),
+            (Some(_), Some(ReplayVerb::Resume)) => Ok(Self::Resume),
+            (Some(_), Some(ReplayVerb::Rebuild)) => Ok(Self::Rebuild {
+                stages: rebuild_stages(),
+            }),
+            (Some(_), Some(ReplayVerb::Replay) | None) => Ok(Self::Replay),
+        }
+    }
 }
 
 /// A positioned point of execution: a stage plus the merged delivery rank of
@@ -106,6 +133,52 @@ pub enum UnrecordedEffect {
     RecordingEnded,
 }
 
+/// `RecordedSuccess` tells what the effect runtime does at a position with a
+/// call whose recorded outcome is a success.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordedSuccess {
+    /// The runtime returns the recorded outcome to the stage and does not call the
+    /// system.
+    Reproduce,
+    /// The runtime calls the system again and compares the request and the reply
+    /// with the recorded call.
+    Execute,
+}
+
+/// `EndOfRecording` tells what a stage does when a call of the stage reaches the
+/// end of its recording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndOfRecording {
+    /// The stage stops with a stage fatal.
+    Stop,
+    /// The stage holds its input, writes a truncated end and waits for the
+    /// pipeline to cancel it.
+    Hold,
+}
+
+/// `InputEndCheck` tells which recorded actions the input of a stage must reach
+/// before the input ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputEndCheck {
+    /// The run gives the stage no recorded actions to reach.
+    Unchecked,
+    /// The input must reach each settled action of the stage.
+    Settled,
+}
+
+/// `BindingSource` tells where a stage takes the configured values that enter
+/// the identity of its calls, such as the model of an AI stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindingSource {
+    /// Each call takes the value that the archive recorded.
+    Recorded,
+    /// A call with history keeps the value that the archive recorded, and a new
+    /// call takes the value of the configuration.
+    Kept,
+    /// Each call takes the value of the configuration.
+    Configured,
+}
+
 /// `StageRecording` tells whether a stage's recording continues past a cursor
 /// that holds no recorded attempt, or ended before that cursor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,6 +225,31 @@ pub trait ExecutionStrategy: std::fmt::Debug + Send + Sync {
     /// continues past the cursor.
     fn missing_outcome(&self, at: ExecutionPosition, recording: StageRecording)
         -> UnrecordedEffect;
+    /// `recorded_success` tells what the effect runtime does at this position with
+    /// a call whose recorded outcome is a success.
+    fn recorded_success(&self, _at: ExecutionPosition) -> RecordedSuccess {
+        RecordedSuccess::Reproduce
+    }
+    /// `end_of_recording` tells what a stage does when a call of the stage reaches
+    /// the end of its recording.
+    fn end_of_recording(&self, _stage: StageId) -> EndOfRecording {
+        EndOfRecording::Stop
+    }
+    /// `input_end_check` tells which recorded actions the input of a stage must
+    /// reach before the input ends.
+    fn input_end_check(&self, _stage: StageId) -> InputEndCheck {
+        InputEndCheck::Unchecked
+    }
+    /// `after_recorded_fan_in` tells what a recorded fan-in does after it follows
+    /// each archived row.
+    fn after_recorded_fan_in(&self) -> AfterRecord {
+        AfterRecord::Record
+    }
+    /// `binding_source` tells where the stages take the configured values that
+    /// enter the identity of their calls.
+    fn binding_source(&self) -> BindingSource {
+        BindingSource::Configured
+    }
     /// Whether a durable Start without a terminal authorizes a new
     /// at-least-once attempt; otherwise the recording ends there.
     fn in_doubt_authorizes_attempt(&self) -> bool;
@@ -253,11 +351,73 @@ impl ExecutionStrategy for Replay {
             }
         }
     }
+    fn after_recorded_fan_in(&self) -> AfterRecord {
+        AfterRecord::Canonical
+    }
+    fn binding_source(&self) -> BindingSource {
+        BindingSource::Recorded
+    }
     fn in_doubt_authorizes_attempt(&self) -> bool {
         false
     }
     fn effect_port_registration_policy(&self) -> EffectPortRegistrationPolicy {
         EffectPortRegistrationPolicy::OptionalStrictReplay
+    }
+    fn source_phase_for(&self, _stage: StageId) -> SourceExecutionPhase {
+        SourceExecutionPhase::Replaying
+    }
+    fn heartbeat_policy_for(&self, _stage: StageId) -> HeartbeatExecutionPolicy {
+        HeartbeatExecutionPolicy::Suppressed
+    }
+}
+
+#[derive(Debug)]
+struct Rebuild {
+    named: std::collections::HashSet<StageId>,
+}
+
+impl ExecutionStrategy for Rebuild {
+    fn scope_at(&self, _at: ExecutionPosition) -> MiddlewareExecutionScope {
+        MiddlewareExecutionScope::StrictReplayHandler
+    }
+    fn stage_scope(&self, _stage: StageId) -> MiddlewareExecutionScope {
+        MiddlewareExecutionScope::StrictReplayHandler
+    }
+    fn missing_outcome(
+        &self,
+        _at: ExecutionPosition,
+        _recording: StageRecording,
+    ) -> UnrecordedEffect {
+        UnrecordedEffect::RecordingEnded
+    }
+    fn recorded_success(&self, at: ExecutionPosition) -> RecordedSuccess {
+        if self.named.contains(&at.stage_id) {
+            RecordedSuccess::Execute
+        } else {
+            RecordedSuccess::Reproduce
+        }
+    }
+    fn end_of_recording(&self, _stage: StageId) -> EndOfRecording {
+        EndOfRecording::Hold
+    }
+    fn input_end_check(&self, stage: StageId) -> InputEndCheck {
+        if self.named.contains(&stage) {
+            InputEndCheck::Settled
+        } else {
+            InputEndCheck::Unchecked
+        }
+    }
+    fn after_recorded_fan_in(&self) -> AfterRecord {
+        AfterRecord::Canonical
+    }
+    fn binding_source(&self) -> BindingSource {
+        BindingSource::Recorded
+    }
+    fn in_doubt_authorizes_attempt(&self) -> bool {
+        false
+    }
+    fn effect_port_registration_policy(&self) -> EffectPortRegistrationPolicy {
+        EffectPortRegistrationPolicy::Required
     }
     fn source_phase_for(&self, _stage: StageId) -> SourceExecutionPhase {
         SourceExecutionPhase::Replaying
@@ -380,6 +540,9 @@ struct Resume {
 }
 
 impl ExecutionStrategy for Resume {
+    fn binding_source(&self) -> BindingSource {
+        BindingSource::Kept
+    }
     fn scope_at(&self, at: ExecutionPosition) -> MiddlewareExecutionScope {
         if self.state.stage_is_live(at.stage_id) {
             return MiddlewareExecutionScope::LiveHandler;
@@ -508,6 +671,9 @@ impl RuntimeExecution {
                 resume = Some(ResumeControl(Arc::clone(&state)));
                 Arc::new(Resume { state })
             }
+            RuntimeMode::Rebuild { stages } => Arc::new(Rebuild {
+                named: stages.into_iter().collect(),
+            }),
         };
         Self {
             strategy,
@@ -668,6 +834,36 @@ impl RuntimeExecution {
         recording: StageRecording,
     ) -> UnrecordedEffect {
         self.strategy.missing_outcome(at, recording)
+    }
+
+    /// `recorded_success` tells what the effect runtime does at this position with
+    /// a call whose recorded outcome is a success.
+    pub fn recorded_success(&self, at: ExecutionPosition) -> RecordedSuccess {
+        self.strategy.recorded_success(at)
+    }
+
+    /// `end_of_recording` tells what a stage does when a call of the stage reaches
+    /// the end of its recording.
+    pub fn end_of_recording(&self, stage: StageId) -> EndOfRecording {
+        self.strategy.end_of_recording(stage)
+    }
+
+    /// `input_end_check` tells which recorded actions the input of a stage must
+    /// reach before the input ends.
+    pub fn input_end_check(&self, stage: StageId) -> InputEndCheck {
+        self.strategy.input_end_check(stage)
+    }
+
+    /// `after_recorded_fan_in` tells what a recorded fan-in does after it follows
+    /// each archived row.
+    pub fn after_recorded_fan_in(&self) -> AfterRecord {
+        self.strategy.after_recorded_fan_in()
+    }
+
+    /// `binding_source` tells where the stages take the configured values that
+    /// enter the identity of their calls.
+    pub fn binding_source(&self) -> BindingSource {
+        self.strategy.binding_source()
     }
 
     /// Whether an in-doubt attempt authorizes a new at-least-once attempt.
@@ -992,5 +1188,115 @@ mod tests {
             exec.handler_scope_for(ExecutionPositionSource::StageLifecycle { stage_id: sid }),
             Scope::LiveHandler
         );
+    }
+
+    #[test]
+    fn rebuild_end_of_recording_returns_hold() {
+        let (named, other) = (StageId::new(), StageId::new());
+        let execution = RuntimeExecution::new(
+            RuntimeMode::Rebuild {
+                stages: vec![named],
+            },
+            None,
+        );
+        for stage in [named, other] {
+            assert_eq!(execution.end_of_recording(stage), EndOfRecording::Hold);
+        }
+    }
+
+    #[test]
+    fn rebuild_recorded_fan_in_returns_canonical() {
+        for execution in [
+            RuntimeExecution::new(RuntimeMode::Replay, None),
+            RuntimeExecution::new(
+                RuntimeMode::Rebuild {
+                    stages: vec![StageId::new()],
+                },
+                None,
+            ),
+        ] {
+            assert_eq!(execution.after_recorded_fan_in(), AfterRecord::Canonical);
+        }
+    }
+
+    #[test]
+    fn resume_recorded_fan_in_returns_record() {
+        for execution in [
+            RuntimeExecution::new(RuntimeMode::Live, None),
+            RuntimeExecution::resume_for_test(ReaderGeneration(1)),
+        ] {
+            assert_eq!(execution.after_recorded_fan_in(), AfterRecord::Record);
+        }
+    }
+
+    #[test]
+    fn rebuild_binding_source_returns_recorded() {
+        for execution in [
+            RuntimeExecution::new(RuntimeMode::Replay, None),
+            RuntimeExecution::new(
+                RuntimeMode::Rebuild {
+                    stages: vec![StageId::new()],
+                },
+                None,
+            ),
+        ] {
+            assert_eq!(execution.binding_source(), BindingSource::Recorded);
+        }
+    }
+
+    #[test]
+    fn resume_binding_source_returns_kept() {
+        assert_eq!(
+            RuntimeExecution::resume_for_test(ReaderGeneration(1)).binding_source(),
+            BindingSource::Kept
+        );
+    }
+
+    #[test]
+    fn live_binding_source_returns_configured() {
+        assert_eq!(
+            RuntimeExecution::new(RuntimeMode::Live, None).binding_source(),
+            BindingSource::Configured
+        );
+    }
+
+    #[test]
+    fn mode_selection_without_archive_fails() {
+        assert_eq!(
+            RuntimeMode::selected(Some(ReplayVerb::Rebuild), None, Vec::new),
+            Err(ReplayVerb::Rebuild)
+        );
+    }
+
+    #[test]
+    fn replay_end_of_recording_returns_stop() {
+        let stage = StageId::new();
+        for execution in [
+            RuntimeExecution::new(RuntimeMode::Live, None),
+            RuntimeExecution::new(RuntimeMode::Replay, None),
+            RuntimeExecution::resume_for_test(ReaderGeneration(1)),
+        ] {
+            assert_eq!(execution.end_of_recording(stage), EndOfRecording::Stop);
+        }
+    }
+
+    #[test]
+    fn settled_check_requires_named_stage() {
+        let (named, other) = (StageId::new(), StageId::new());
+        let rebuild = RuntimeExecution::new(
+            RuntimeMode::Rebuild {
+                stages: vec![named],
+            },
+            None,
+        );
+        assert_eq!(rebuild.input_end_check(named), InputEndCheck::Settled);
+        assert_eq!(rebuild.input_end_check(other), InputEndCheck::Unchecked);
+        for execution in [
+            RuntimeExecution::new(RuntimeMode::Live, None),
+            RuntimeExecution::new(RuntimeMode::Replay, None),
+            RuntimeExecution::resume_for_test(ReaderGeneration(1)),
+        ] {
+            assert_eq!(execution.input_end_check(named), InputEndCheck::Unchecked);
+        }
     }
 }

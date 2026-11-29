@@ -49,6 +49,10 @@ pub enum StageFatalReason {
     UnusedFactHistory,
     /// The destination cannot continue from its last recorded state.
     DestinationChanged,
+    /// The run cannot write to the destination, so the stage stops before the
+    /// call settles. [`StageFatalReason::departs_from_archive`] returns `false` for
+    /// this reason.
+    DestinationUnwritable,
     ConfigurationInvariant,
     EffectTargetAssertionMismatch,
     EffectPortRegistrationMissing,

@@ -185,6 +185,7 @@ impl Supervisor for MergeSupervisor {
                             actions.push(MergeAction::ReleaseInputs);
                             MergeState::Draining(MergeDrain {
                                 worst_eof: inputs.worst_eof,
+                                worst_cause: inputs.worst_cause,
                                 eof_clock: eof.clock(),
                             })
                         };
@@ -230,6 +231,7 @@ impl Supervisor for MergeSupervisor {
                             actions.push(MergeAction::ReleaseInputs);
                             MergeState::Draining(MergeDrain {
                                 worst_eof: inputs.worst_eof,
+                                worst_cause: inputs.worst_cause,
                                 eof_clock: eof.clock(),
                             })
                         } else {
@@ -256,6 +258,7 @@ impl Supervisor for MergeSupervisor {
                             actions: vec![
                                 MergeAction::AuthorEof {
                                     kind: drain.worst_eof.unwrap_or(EofKind::Natural),
+                                    cause: drain.worst_cause.unwrap_or_default(),
                                     clock: drain.eof_clock.clone(),
                                 },
                                 MergeAction::SendCompletion,

@@ -65,6 +65,7 @@ impl Run {
             flow_name: "reader_test".into(),
             created_at: chrono::Utc::now(),
             replay: None,
+            rebuild: None,
             resume: None,
             interrupted_appends: Vec::new(),
             effective_config: None,
@@ -86,6 +87,7 @@ impl Run {
                     source_continuation: Some(
                         obzenflow_core::source::SourceContinuation::RecordedRead,
                     ),
+                    guarantees: Vec::new(),
                 },
             )]
             .into(),
@@ -870,4 +872,266 @@ async fn shown_repeats(shown: &Run, earlier: &[&Run]) -> Vec<Option<u64>> {
         }
     }
     repeats
+}
+
+fn rebuild_link(run: &mut Run, rebuilt: &Path) {
+    let rebuilt = rebuilt.display().to_string();
+    run.manifest.replay = Some(obzenflow_core::journal::RunManifestReplayConfig {
+        replay_from: rebuilt.clone(),
+        allow_incomplete_archive: false,
+    });
+    run.manifest.rebuild = Some(obzenflow_core::journal::archive::RunManifestRebuildConfig {
+        rebuilt_from: rebuilt,
+        stages: vec!["case_register".to_string()],
+    });
+    run.save_manifest();
+}
+
+#[tokio::test]
+async fn lineage_rebuild_run_returns_rebuild_standing() {
+    let original = Run::new();
+    let original_dir = std::fs::canonicalize(original.dir.path()).unwrap();
+    let mut rebuild = Run::new();
+    rebuild_link(&mut rebuild, &original_dir);
+    let lineage = read_run_lineage(rebuild.dir.path()).unwrap();
+    assert_eq!(
+        lineage.standing,
+        Standing::Rebuild {
+            rebuilt: original_dir.clone()
+        }
+    );
+    assert_eq!(
+        lineage
+            .evidence
+            .iter()
+            .map(|holder| holder.run.clone())
+            .collect::<Vec<_>>(),
+        vec![original_dir]
+    );
+}
+
+#[tokio::test]
+async fn lineage_replayed_rebuild_skips_rebuild_run() {
+    let original = Run::new();
+    let original_dir = std::fs::canonicalize(original.dir.path()).unwrap();
+    let mut rebuild = Run::new();
+    rebuild_link(&mut rebuild, &original_dir);
+    let rebuild_dir = std::fs::canonicalize(rebuild.dir.path()).unwrap();
+    let mut replay = Run::new();
+    replay.manifest.replay = Some(obzenflow_core::journal::RunManifestReplayConfig {
+        replay_from: rebuild_dir.display().to_string(),
+        allow_incomplete_archive: false,
+    });
+    replay.save_manifest();
+    let lineage = read_run_lineage(replay.dir.path()).unwrap();
+    assert_eq!(
+        lineage.standing,
+        Standing::Replay {
+            replayed: rebuild_dir
+        }
+    );
+    assert_eq!(
+        lineage
+            .evidence
+            .iter()
+            .map(|holder| holder.run.clone())
+            .collect::<Vec<_>>(),
+        vec![original_dir]
+    );
+}
+
+const OPENED: &str = "aml.case_opened";
+const UNAVAILABLE: &str = "aml.case_unavailable";
+
+fn with_alert_sink(run: &mut Run) {
+    let sink = StageId::new();
+    for file in ["alerts.log", "alerts_error.log"] {
+        DiskJournal::<ChainEvent>::with_owner_in_run(
+            run.dir.path().join(file),
+            JournalOwner::stage(sink),
+            run.manifest.flow_id.parse().unwrap(),
+            JournalSync::Off,
+        )
+        .unwrap();
+    }
+    run.manifest.stages.insert(
+        "unopened_alerts".into(),
+        RunManifestStage {
+            dsl_var: "unopened_alerts".into(),
+            stage_type: StageType::Sink,
+            is_effectful: true,
+            stage_id: sink.to_string(),
+            stage_logic_version: "1".into(),
+            data_journal_file: "alerts.log".into(),
+            error_journal_file: "alerts_error.log".into(),
+            inbound: vec!["source".into()],
+            delivery_order: obzenflow_core::journal::archive::DeliveryOrder::SingleInput,
+            ai_models: Vec::new(),
+            max_open_keys: None,
+            source_continuation: None,
+            guarantees: Vec::new(),
+        },
+    );
+    run.save_manifest();
+}
+
+fn case_fact(run: &Run, event_type: &str, index: u64) -> ChainEvent {
+    ChainEventFactory::data_event(
+        run.stage.into(),
+        event_type,
+        std::num::NonZeroU32::MIN,
+        serde_json::json!({"index": index}),
+    )
+}
+
+async fn case_facts(run: &Run, opened: u64, unavailable: u64) {
+    for index in 0..opened {
+        run.data
+            .append(case_fact(run, OPENED, index), Default::default())
+            .await
+            .unwrap();
+    }
+    for index in 0..unavailable {
+        run.data
+            .append(case_fact(run, UNAVAILABLE, index), Default::default())
+            .await
+            .unwrap();
+    }
+}
+
+fn unavailable_selection(run: &Run) -> rebuild::SelectedEventTypes {
+    [(
+        run.stage,
+        [obzenflow_core::EventDescriptor {
+            event_kind: obzenflow_core::event::EventKind::Fact,
+            event_type: UNAVAILABLE.into(),
+            payload_schema_version: std::num::NonZeroU32::MIN,
+        }]
+        .into(),
+    )]
+    .into()
+}
+
+async fn alert_tally(run: &Run, selected: rebuild::SelectedEventTypes) -> rebuild::SinkTally {
+    read_rebuild_tally(run.dir.path(), &["unopened_alerts".to_string()], &|_| {
+        selected.clone()
+    })
+    .await
+    .unwrap()
+    .sinks
+    .remove(0)
+}
+
+async fn end_run(run: &Run, cancelled: bool) {
+    use obzenflow_core::event::types::DurationMs;
+    let event = if cancelled {
+        run.factory.pipeline_cancelled(
+            obzenflow_runtime::stages::common::stage_handle::STOP_REASON_RECORDING_ENDED.into(),
+            DurationMs(1),
+            None,
+            None,
+        )
+    } else {
+        run.factory.pipeline_completed(
+            DurationMs(1),
+            obzenflow_core::metrics::FlowLifecycleMetricsSnapshot {
+                events_in_total: 0,
+                events_out_total: 0,
+                errors_total: 0,
+            },
+        )
+    };
+    run.system(event).await;
+    run.system(run.factory.pipeline_drained()).await;
+}
+
+#[tokio::test]
+async fn tally_unselected_upstream_facts_returns_zero() {
+    let mut run = Run::new();
+    with_alert_sink(&mut run);
+    case_facts(&run, 12, 0).await;
+    end_run(&run, false).await;
+    let selected = unavailable_selection(&run);
+    let tally = alert_tally(&run, selected).await;
+    assert_eq!((tally.made, tally.unsettled), (0, 0));
+}
+
+#[tokio::test]
+async fn tally_held_sink_returns_selected_inputs() {
+    let mut run = Run::new();
+    with_alert_sink(&mut run);
+    case_facts(&run, 9, 3).await;
+    end_run(&run, true).await;
+    let selected = unavailable_selection(&run);
+    assert_eq!(alert_tally(&run, selected).await.unsettled, 3);
+}
+
+#[tokio::test]
+async fn tally_untyped_upstream_returns_every_fact() {
+    let mut run = Run::new();
+    with_alert_sink(&mut run);
+    case_facts(&run, 9, 3).await;
+    end_run(&run, true).await;
+    assert_eq!(
+        alert_tally(&run, std::collections::HashMap::new())
+            .await
+            .unsettled,
+        12
+    );
+}
+
+async fn alert_catch_up(run: &Run) -> rebuild::CatchUp {
+    read_rebuild_tally(run.dir.path(), &["unopened_alerts".to_string()], &|_| {
+        std::collections::HashMap::new()
+    })
+    .await
+    .unwrap()
+    .catch_up
+}
+
+#[tokio::test]
+async fn tally_without_sinks_caught_up_returns_short() {
+    let mut run = Run::new();
+    with_alert_sink(&mut run);
+    case_facts(&run, 2, 0).await;
+    end_run(&run, false).await;
+    assert_eq!(alert_catch_up(&run).await, rebuild::CatchUp::Short);
+}
+
+#[tokio::test]
+async fn tally_sinks_caught_up_returns_caught_up() {
+    use obzenflow_core::event::types::DurationMs;
+    let mut run = Run::new();
+    with_alert_sink(&mut run);
+    case_facts(&run, 2, 0).await;
+    run.system(
+        run.factory
+            .pipeline_sinks_caught_up(vec![obzenflow_core::StageKey::from("unopened_alerts")]),
+    )
+    .await;
+    run.system(run.factory.pipeline_cancelled(
+        obzenflow_runtime::stages::common::stage_handle::STOP_REASON_USER_STOP.into(),
+        DurationMs(1),
+        None,
+        None,
+    ))
+    .await;
+    run.system(run.factory.pipeline_drained()).await;
+    assert_eq!(alert_catch_up(&run).await, rebuild::CatchUp::CaughtUp);
+}
+
+#[tokio::test]
+async fn tally_error_journal_fact_returns_zero() {
+    let mut run = Run::new();
+    with_alert_sink(&mut run);
+    run.error
+        .append(
+            case_fact(&run, UNAVAILABLE, 0).mark_as_error("invalid case", ErrorKind::Validation),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    end_run(&run, true).await;
+    let selected = unavailable_selection(&run);
+    assert_eq!(alert_tally(&run, selected).await.unsettled, 0);
 }

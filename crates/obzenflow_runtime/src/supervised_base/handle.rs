@@ -318,12 +318,7 @@ where
         let mut results = self.lifecycle.subscribe();
         loop {
             let current = results.borrow_and_update().clone();
-            let ack = match milestone {
-                StageMilestone::Initialized => current.initialized,
-                StageMilestone::Ready => current.ready,
-                StageMilestone::Started => current.started,
-            };
-            if let Some(ack) = ack {
+            if let Some(ack) = current.milestone(milestone) {
                 return Ok(ack);
             }
             if let Some(failure) = current.failure {
@@ -334,11 +329,7 @@ where
                 _ = results.changed() => {},
                 _ = self.completion.clone() => {
                     let current = self.lifecycle.current();
-                    let ack = match milestone {
-                        StageMilestone::Initialized => current.initialized,
-                StageMilestone::Ready => current.ready,
-                        StageMilestone::Started => current.started,
-                    };
+                    let ack = current.milestone(milestone);
                     return ack.ok_or_else(|| current.failure.map(|f| f.cause).unwrap_or(StageError::Aborted));
                 }
             }

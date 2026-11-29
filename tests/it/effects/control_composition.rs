@@ -817,7 +817,7 @@ async fn command_narrowed_port_builds() {
         effectful_transform!(CompositionInput -> CompositionFact => paid)
     }))
     .await
-    .expect("the port method declares at-least-once safety");
+    .expect("the port method declares the at_least_once guarantee");
 }
 
 #[obzenflow_runtime::effects::port]

@@ -11,7 +11,9 @@ use crate::messaging::DeliveredRecord;
 use crate::stages::common::supervision::flow_context_factory::make_flow_context;
 use crate::stages::observer::StageLifecyclePhase;
 use obzenflow_core::event::context::StageType;
-use obzenflow_core::event::payloads::flow_control_payload::{EofKind, FlowControlPayload};
+use obzenflow_core::event::payloads::flow_control_payload::{
+    EofCause, EofKind, FlowControlPayload,
+};
 use obzenflow_core::event::provenance::FlowContext;
 use obzenflow_core::event::{ChainEventFactory, ChainPayload};
 use obzenflow_core::journal::Journal;
@@ -81,6 +83,14 @@ pub enum StatefulState<H> {
     /// All events processed, final state emitted, EOF forwarded downstream
     Drained,
 
+    /// In a rebuild, a call of the stage reached the end of its recording. The
+    /// stage writes its truncated end and releases its inputs.
+    Holding,
+
+    /// In a rebuild, the stage holds an input whose call has no recorded outcome.
+    /// It wrote a truncated end and waits for the pipeline to cancel it.
+    Held,
+
     /// Unrecoverable error occurred
     Failed(String),
 
@@ -111,6 +121,8 @@ impl<H> Clone for StatefulState<H> {
             Self::EmittingDuringDrain => Self::EmittingDuringDrain,
             Self::Draining => Self::Draining,
             Self::Drained => Self::Drained,
+            Self::Holding => Self::Holding,
+            Self::Held => Self::Held,
             Self::Failed(msg) => Self::Failed(msg.clone()),
             Self::_Phantom(_) => Self::_Phantom(PhantomData),
         }
@@ -138,6 +150,8 @@ impl<H> std::fmt::Debug for StatefulState<H> {
             Self::Emitting => write!(f, "Emitting"),
             Self::EmittingDuringDrain => write!(f, "EmittingDuringDrain"),
             Self::Draining => write!(f, "Draining"),
+            Self::Holding => write!(f, "Holding"),
+            Self::Held => write!(f, "Held"),
             Self::Drained => write!(f, "Drained"),
             Self::Failed(msg) => write!(f, "Failed({msg:?})"),
             Self::_Phantom(_) => write!(f, "_Phantom"),
@@ -167,6 +181,8 @@ impl<H: Send + Sync> PartialEq for StatefulState<H> {
             (Self::EmittingDuringDrain, Self::EmittingDuringDrain) => true,
             (StatefulState::Draining, StatefulState::Draining) => true,
             (StatefulState::Drained, StatefulState::Drained) => true,
+            (StatefulState::Holding, StatefulState::Holding) => true,
+            (StatefulState::Held, StatefulState::Held) => true,
             (StatefulState::Failed(a), StatefulState::Failed(b)) => a == b,
             _ => false,
         }
@@ -191,7 +207,8 @@ impl<H> StatefulState<H> {
         match self {
             Self::Initializing => Phase::Initializing,
             Self::Initialized => Phase::Initialized,
-            Self::Accumulating | Self::Emitting => Phase::Active,
+            Self::Accumulating | Self::Emitting | Self::Holding => Phase::Active,
+            Self::Held => Phase::Held,
             Self::Finalizing => Phase::Finalizing,
             Self::Failing(cause) => Phase::Failing(cause.clone()),
             Self::Cancelling(reason) => Phase::Cancelling(reason.clone()),
@@ -244,6 +261,12 @@ pub enum StatefulEvent<H> {
     /// Draining complete
     DrainComplete,
 
+    /// In a rebuild, a call of the stage has no recorded outcome.
+    RecordingEnded,
+
+    /// The held stage wrote its truncated end and released its inputs.
+    HoldSettled,
+
     /// Unrecoverable error occurred
     Error(String),
 
@@ -274,6 +297,8 @@ impl<H> Clone for StatefulEvent<H> {
             Self::ReceivedEOF => Self::ReceivedEOF,
             Self::BeginDrain => Self::BeginDrain,
             Self::DrainComplete => Self::DrainComplete,
+            Self::RecordingEnded => Self::RecordingEnded,
+            Self::HoldSettled => Self::HoldSettled,
             Self::Error(msg) => Self::Error(msg.clone()),
             Self::_Phantom(_) => Self::_Phantom(PhantomData),
         }
@@ -302,6 +327,8 @@ impl<H> std::fmt::Debug for StatefulEvent<H> {
             Self::ReceivedEOF => write!(f, "ReceivedEOF"),
             Self::BeginDrain => write!(f, "BeginDrain"),
             Self::DrainComplete => write!(f, "DrainComplete"),
+            Self::RecordingEnded => write!(f, "RecordingEnded"),
+            Self::HoldSettled => write!(f, "HoldSettled"),
             Self::Error(msg) => write!(f, "Error({msg:?})"),
             Self::_Phantom(_) => write!(f, "_Phantom"),
         }
@@ -323,6 +350,7 @@ impl<H: Send + Sync + 'static> crate::supervised_base::with_external_events::Ext
             | Self::ActivationCompleted
             | Self::FinalizationCompleted
             | Self::TerminationSettled
+            | Self::HoldSettled
             | Self::DrainInputsCompleted
             | Self::TerminalValidated
             | Self::TerminalForwarded
@@ -335,7 +363,8 @@ impl<H: Send + Sync + 'static> crate::supervised_base::with_external_events::Ext
             | Self::EmitComplete
             | Self::ReceivedEOF
             | Self::BeginDrain
-            | Self::DrainComplete => None,
+            | Self::DrainComplete
+            | Self::RecordingEnded => None,
             Self::_Phantom(_) => unreachable!("PhantomData variant"),
         })
     }
@@ -382,6 +411,10 @@ pub enum StatefulAction<H> {
         message: String,
     },
 
+    TruncateEnd,
+
+    ReleaseInputs,
+
     /// Clean up all resources
     Cleanup,
 
@@ -413,6 +446,8 @@ impl<H> Clone for StatefulAction<H> {
             Self::SendFailure { message } => Self::SendFailure {
                 message: message.clone(),
             },
+            Self::TruncateEnd => Self::TruncateEnd,
+            Self::ReleaseInputs => Self::ReleaseInputs,
             Self::Cleanup => Self::Cleanup,
             Self::_Phantom(_) => Self::_Phantom(PhantomData),
         }
@@ -442,6 +477,8 @@ impl<H> std::fmt::Debug for StatefulAction<H> {
             Self::ForwardEOF => write!(f, "ForwardEOF"),
             Self::SendCompletion => write!(f, "SendCompletion"),
             Self::SendFailure { message } => write!(f, "SendFailure({message:?})"),
+            Self::TruncateEnd => write!(f, "TruncateEnd"),
+            Self::ReleaseInputs => write!(f, "ReleaseInputs"),
             Self::Cleanup => write!(f, "Cleanup"),
             Self::_Phantom(_) => write!(f, "_Phantom"),
         }
@@ -547,6 +584,8 @@ pub struct StatefulResources<H: UnifiedStatefulHandler> {
 
     /// Worst-wins join over the inputs' terminal EOF kinds (FLOWIP-095k).
     pub terminal_eof_kind: Option<EofKind>,
+
+    pub terminal_eof_cause: EofCause,
 
     /// Last upstream envelope consumed by this stage (with a vector-clock merged across all
     /// consumed inputs).
@@ -871,6 +910,7 @@ impl<H: UnifiedStatefulHandler + Clone + Send + Sync + 'static> StatefulAction<H
 
                 if let ChainPayload::FlowControl(FlowControlPayload::Eof {
                     writer_id: ref mut eof_writer,
+                    cause,
                     writer_seq,
                     writer_seq_by_event_type: eof_writer_seq_by_event_type,
                     writer_seq_by_event_type_complete,
@@ -880,6 +920,7 @@ impl<H: UnifiedStatefulHandler + Clone + Send + Sync + 'static> StatefulAction<H
                 }) = &mut eof_event.payload
                 {
                     *eof_writer = Some(writer_id);
+                    *cause = ctx.terminal_eof_cause;
                     *writer_seq = Some(authored_writer_seq);
                     *eof_writer_seq_by_event_type = writer_seq_by_event_type.clone();
                     *writer_seq_by_event_type_complete = true;
@@ -987,6 +1028,27 @@ impl<H: UnifiedStatefulHandler + Clone + Send + Sync + 'static> StatefulAction<H
                         )
                     },
                 );
+                Ok(())
+            }
+
+            StatefulAction::TruncateEnd => {
+                ctx.terminal_eof_kind = Some(
+                    ctx.terminal_eof_kind
+                        .unwrap_or(EofKind::Natural)
+                        .worst(EofKind::Truncated),
+                );
+                tracing::info!(
+                    stage_name = %ctx.stage_name,
+                    "The stage {} holds an input whose call has no recorded outcome",
+                    ctx.stage_name
+                );
+                Ok(())
+            }
+
+            StatefulAction::ReleaseInputs => {
+                for reader in ctx.backpressure_readers.values() {
+                    reader.release();
+                }
                 Ok(())
             }
 

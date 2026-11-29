@@ -201,6 +201,16 @@ fn acknowledge<H: UnifiedTransformHandler + Clone + std::fmt::Debug + Send + Syn
     }
 }
 
+async fn hold<H: UnifiedTransformHandler + Clone + std::fmt::Debug + Send + Sync + 'static>(
+    sup: &mut TransformSupervisor<H>,
+    continuation: DirectFactContinuation,
+) -> Result<EventLoopDirective<TransformEvent<H>>, Box<dyn std::error::Error + Send + Sync>> {
+    close_and_track(sup, &continuation).await?;
+    Ok(EventLoopDirective::Transition(
+        TransformEvent::RecordingEnded,
+    ))
+}
+
 async fn fail<H: UnifiedTransformHandler + Clone + std::fmt::Debug + Send + Sync + 'static>(
     sup: &mut TransformSupervisor<H>,
     ctx: &mut TransformResources<H>,
@@ -486,6 +496,12 @@ pub(super) async fn service<
                         return finish_success(sup, ctx, continuation, flow_context, events).await;
                     }
                     Poll::Ready(Err(error)) => {
+                        if error
+                            .downcast_ref::<HandlerError>()
+                            .is_some_and(HandlerError::is_held)
+                        {
+                            return hold(sup, continuation).await;
+                        }
                         let fatal = error
                             .downcast_ref::<HandlerError>()
                             .and_then(HandlerError::as_fatal)

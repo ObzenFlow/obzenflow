@@ -98,7 +98,7 @@ fn with_binding_request<T>(
                 MiddlewareSurface::Effect(EffectSurface {
                     stage_id: config.stage_id,
                     effect_type: EffectTypeKey::from(effect.effect_type()),
-                    safety: effect.safety(),
+                    guarantee: effect.guarantee(),
                 }),
                 ProtectedUnit::Effect(EffectUnitId {
                     effect_type: EffectTypeKey::from(effect.effect_type()),
@@ -284,7 +284,7 @@ pub(crate) fn bind_effect_policy(
     let surface = MiddlewareSurface::Effect(EffectSurface {
         stage_id: config.stage_id,
         effect_type: EffectTypeKey::from(effect_type),
-        safety: effect.safety(),
+        guarantee: effect.guarantee(),
     });
     let protected_unit = ProtectedUnitId {
         stage_id: config.stage_id,
@@ -330,7 +330,7 @@ pub(crate) fn materialize_effect_observer(
     let surface = MiddlewareSurface::Effect(EffectSurface {
         stage_id: config.stage_id,
         effect_type: EffectTypeKey::from(effect_type),
-        safety: effect.safety(),
+        guarantee: effect.guarantee(),
     });
     let protected_unit = ProtectedUnitId {
         stage_id: config.stage_id,

@@ -319,6 +319,7 @@ fn resolve_forward_control_event_notes_cycle_eof_before_resolving() {
         total_readers: 2,
         is_final: false,
         worst_kind: None,
+        worst_cause: None,
     };
 
     let mut guard = CycleGuard::new(

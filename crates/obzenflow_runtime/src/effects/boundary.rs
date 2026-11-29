@@ -12,7 +12,7 @@ use tokio::time::Instant;
 #[derive(Debug, Clone)]
 pub struct EffectIdentity {
     pub effect_type: &'static str,
-    pub safety: EffectSafety,
+    pub guarantee: EffectGuarantee,
     pub first: CallIdentity,
     /// Additional calls in a pre-admitted sink operation. A singleton sink group has an empty list.
     pub additional: Option<Vec<CallIdentity>>,
@@ -613,7 +613,7 @@ impl PreparedAffineEffectCall {
 impl AffineEffectOperation {
     pub(super) fn new_with_lifecycle<F, Fut>(
         highest_prior_attempt: u32,
-        safety: EffectSafety,
+        guarantee: EffectGuarantee,
         mut call: F,
     ) -> Self
     where
@@ -623,7 +623,7 @@ impl AffineEffectOperation {
         Self {
             call: AffineCall {
                 execute: Box::new(move |prior, lifecycle| Box::pin(call(prior, lifecycle))),
-                start_each_call: safety == EffectSafety::NonIdempotentAtMostOnce,
+                start_each_call: guarantee == EffectGuarantee::AtMostOnce,
             },
             provenance: SingleUseEffectProvenance::new(),
             highest_prior_attempt,
@@ -979,7 +979,7 @@ mod lifecycle_tests {
     async fn maybe_failure_returns_no_capability() {
         let calls = Arc::new(AtomicUsize::new(0));
         let operation =
-            AffineEffectOperation::new_with_lifecycle(0, EffectSafety::NonIdempotentAtLeastOnce, {
+            AffineEffectOperation::new_with_lifecycle(0, EffectGuarantee::AtLeastOnce, {
                 let calls = calls.clone();
                 move |_prior, lifecycle| {
                     let calls = calls.clone();

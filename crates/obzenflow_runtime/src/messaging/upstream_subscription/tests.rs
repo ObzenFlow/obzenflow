@@ -3131,6 +3131,48 @@ async fn eof_kind_fold_is_worst_wins_under_both_arrival_orders() {
 }
 
 #[tokio::test]
+async fn subscription_mixed_causes_returns_stop() {
+    use obzenflow_core::event::payloads::flow_control_payload::{EofCause, EofKind};
+    let ended = |writer: StageId, cause: EofCause| {
+        let mut event = merge_authored_eof_with_kind(writer, EofKind::Truncated);
+        if let ChainPayload::FlowControl(FlowControlPayload::Eof { cause: field, .. }) =
+            &mut event.payload
+        {
+            *field = cause;
+        }
+        event
+    };
+    for (cause_a, cause_b) in [
+        (EofCause::Stop, EofCause::Input),
+        (EofCause::Input, EofCause::Stop),
+        (EofCause::Input, EofCause::Input),
+    ] {
+        let (mut subscription, (stage_a, journal_a), (stage_b, journal_b)) =
+            canonical_pair("upstream_a", "upstream_b").await;
+        journal_a.append_with_clock(ended(stage_a, cause_a), VectorClock::new());
+        journal_b.append_with_clock(merge_data(stage_b, "b1"), VectorClock::new());
+        journal_b.append_with_clock(ended(stage_b, cause_b), VectorClock::new());
+        loop {
+            match subscription.poll_next_with_state("test_fsm", None).await {
+                PollResult::Event(_) => {}
+                PollResult::CursorAdvanced { .. } => {}
+                PollResult::NoEvents => break,
+                PollResult::Error(e) => panic!("unexpected poll error: {e:?}"),
+            }
+        }
+        let outcome = subscription
+            .take_last_eof_outcome()
+            .expect("final EOF outcome recorded");
+        assert!(outcome.is_final);
+        assert_eq!(
+            outcome.worst_cause,
+            Some(cause_a.worst(cause_b)),
+            "{cause_a:?} and {cause_b:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn eof_kind_fold_single_input_is_the_identity() {
     use obzenflow_core::event::payloads::flow_control_payload::EofKind;
 

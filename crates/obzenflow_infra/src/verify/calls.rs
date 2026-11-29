@@ -6,7 +6,7 @@
 //! against the lineage its runs' manifests record.
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
@@ -44,12 +44,30 @@ pub struct CallLogJudgment {
 /// What the check shows about one call log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallLogVerdict {
-    /// The log breaks no rule and holds a call from the lineage's first run.
+    /// The log breaks no rule, holds a call from the first run of the lineage and
+    /// holds no call from a rebuild run.
     Passed,
-    /// Holds no call from the lineage's first run, so the log cannot show it is complete.
-    Uncertified,
+    /// The log breaks no rule, but the check cannot certify it for the cause that
+    /// the payload gives.
+    Uncertified(CallLogLimit),
     /// The log breaks a rule.
     Violated(CallLogViolation),
+}
+
+/// `CallLogLimit` tells why the check cannot certify a call log that breaks no rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallLogLimit {
+    /// The log holds no call from the first run of the lineage, so the log cannot
+    /// show that it is complete.
+    NoFirstRunCall,
+    /// The log holds `calls` calls from the rebuild run `rebuild`, whose selected
+    /// sink stages are `stages`. A line of the log does not name the stage that
+    /// made its call.
+    RebuildCalled {
+        rebuild: String,
+        stages: Vec<String>,
+        calls: u64,
+    },
 }
 
 /// A rule a call log breaks.
@@ -78,7 +96,9 @@ impl CallLogCheck {
                 let verdicts = || logs.iter().map(|log| &log.verdict);
                 if verdicts().any(|verdict| matches!(verdict, CallLogVerdict::Violated(_))) {
                     1
-                } else if verdicts().any(|verdict| *verdict == CallLogVerdict::Uncertified) {
+                } else if verdicts()
+                    .any(|verdict| matches!(verdict, CallLogVerdict::Uncertified(_)))
+                {
                     2
                 } else {
                     0
@@ -92,8 +112,9 @@ impl CallLogCheck {
 /// any order.
 ///
 /// The lineage's first run is the manifests' shared `recorded_flow_id`, and
-/// its resumes are counted by their `resume` blocks. A call log that does not
-/// exist holds no calls.
+/// its resumes are counted by their `resume` blocks. A manifest with a `rebuild`
+/// block names a rebuild run, whose calls do not count against the resumes. A
+/// call log that does not exist holds no calls.
 ///
 /// # Errors
 ///
@@ -144,7 +165,7 @@ fn render_judgment(log: &CallLogJudgment, first_run: &str) -> String {
             "ok: {path} holds {} calls from this lineage, {} repeated by a resume.",
             log.calls, log.replayed_by_resumes
         ),
-        CallLogVerdict::Uncertified => {
+        CallLogVerdict::Uncertified(CallLogLimit::NoFirstRunCall) => {
             let holds = if log.path.exists() {
                 format!("{path} holds no calls")
             } else {
@@ -156,6 +177,26 @@ fn render_judgment(log: &CallLogJudgment, first_run: &str) -> String {
                  it. A resume never clears the ledger."
             )
         }
+        CallLogVerdict::Uncertified(CallLogLimit::RebuildCalled {
+            rebuild,
+            stages,
+            calls,
+        }) => format!(
+            "uncertified: the rebuild run {rebuild} made {calls} of the calls in {path}.\n  \
+             Each line of this log names the run that made its call. No line names the stage \
+             that made the call.\n  So this check cannot show that the {} {} made {}.",
+            if stages.len() == 1 {
+                "sink stage"
+            } else {
+                "sink stages"
+            },
+            quoted_and_list(stages),
+            if *calls == 1 {
+                "this call"
+            } else {
+                "these calls"
+            }
+        ),
         CallLogVerdict::Violated(CallLogViolation::OutsideLineage { flow_id, calls }) => format!(
             "error: {path} holds {calls} calls from {flow_id}, which is not part of the lineage \
              started by {first_run}. List every run of the lineage. A fresh run starts with an \
@@ -171,10 +212,20 @@ fn render_judgment(log: &CallLogJudgment, first_run: &str) -> String {
     }
 }
 
+fn quoted_and_list(names: &[String]) -> String {
+    let quoted: Vec<String> = names.iter().map(|name| format!("'{name}'")).collect();
+    match quoted.as_slice() {
+        [] => String::new(),
+        [only] => only.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
 struct Lineage {
     first_run: String,
     runs: BTreeSet<String>,
     resumes: u64,
+    rebuilds: BTreeMap<String, Vec<String>>,
 }
 
 impl Lineage {
@@ -192,16 +243,29 @@ impl Lineage {
         };
         let mut runs = BTreeSet::from([first_run.clone()]);
         let mut resumes = 0;
+        let mut rebuilds = BTreeMap::new();
         for manifest in manifests {
-            if runs.insert(manifest.flow_id.clone()) && manifest.resume.is_some() {
-                resumes += 1;
+            if !runs.insert(manifest.flow_id.clone()) {
+                continue;
+            }
+            match &manifest.rebuild {
+                Some(rebuild) => {
+                    rebuilds.insert(manifest.flow_id.clone(), rebuild.stages.clone());
+                }
+                None if manifest.resume.is_some() => resumes += 1,
+                None => {}
             }
         }
         Ok(Self {
             first_run,
             runs,
             resumes,
+            rebuilds,
         })
+    }
+
+    fn rebuilt(&self, flow_id: &str) -> bool {
+        self.rebuilds.contains_key(flow_id)
     }
 
     fn seen(&self, flow_id: &str, run: usize) -> Seen {
@@ -306,8 +370,20 @@ impl Judging {
                     replayed: evidence.replayed,
                 })
             }
-            Self::FirstRunCalled => CallLogVerdict::Passed,
-            Self::AwaitingFirstRunCall => CallLogVerdict::Uncertified,
+            Self::AwaitingFirstRunCall => CallLogVerdict::Uncertified(CallLogLimit::NoFirstRunCall),
+            Self::FirstRunCalled => evidence
+                .runs
+                .iter()
+                .find_map(|(flow_id, calls)| {
+                    lineage.rebuilds.get(flow_id).map(|stages| {
+                        CallLogVerdict::Uncertified(CallLogLimit::RebuildCalled {
+                            rebuild: flow_id.clone(),
+                            stages: stages.clone(),
+                            calls: *calls,
+                        })
+                    })
+                })
+                .unwrap_or(CallLogVerdict::Passed),
         }
     }
 }
@@ -345,7 +421,9 @@ impl Evidence {
                 lineage.seen(&self.runs[run].0, run)
             }
             CallLogLine::Replayed { flow_id, .. } => {
-                self.replayed += 1;
+                if !lineage.rebuilt(&flow_id) {
+                    self.replayed += 1;
+                }
                 let run = self.run(flow_id);
                 lineage.seen(&self.runs[run].0, run)
             }
@@ -388,6 +466,7 @@ mod tests {
             flow_name: "aml_overnight_monitoring".to_string(),
             created_at: Utc::now(),
             replay: None,
+            rebuild: None,
             resume: resumed.then(|| RunManifestResumeConfig {
                 resumed_from: PathBuf::from("killed"),
                 resume_generation: 1,
@@ -409,6 +488,104 @@ mod tests {
             manifest(FIRST, FIRST, false),
             manifest(RESUMED, FIRST, true),
         ]
+    }
+
+    const REBUILT: &str = "flow_01M50REBUILT";
+
+    fn rebuild_manifest(stages: &[&str]) -> RunManifest {
+        use obzenflow_core::journal::archive::manifest::{
+            RunManifestRebuildConfig, RunManifestReplayConfig,
+        };
+        RunManifest {
+            replay: Some(RunManifestReplayConfig {
+                replay_from: "killed".to_string(),
+                allow_incomplete_archive: false,
+            }),
+            rebuild: Some(RunManifestRebuildConfig {
+                rebuilt_from: "killed".to_string(),
+                stages: stages.iter().map(|stage| stage.to_string()).collect(),
+            }),
+            ..manifest(REBUILT, FIRST, false)
+        }
+    }
+
+    fn with_rebuild(mut manifests: Vec<RunManifest>) -> Vec<RunManifest> {
+        manifests.push(rebuild_manifest(&["ledger"]));
+        manifests
+    }
+
+    #[test]
+    fn rebuild_repeats_return_rebuild_called() {
+        let lines = [
+            decided("posting:1", FIRST),
+            decided("posting:2", FIRST),
+            replayed("posting:1", REBUILT),
+            replayed("posting:2", REBUILT),
+        ];
+        let judgment = judged(&with_rebuild(vec![manifest(FIRST, FIRST, false)]), &lines);
+        assert_eq!(
+            judgment.verdict,
+            CallLogVerdict::Uncertified(CallLogLimit::RebuildCalled {
+                rebuild: REBUILT.to_string(),
+                stages: vec!["ledger".to_string()],
+                calls: 2,
+            })
+        );
+        assert_eq!(judgment.replayed_by_resumes, 0);
+    }
+
+    #[test]
+    fn resume_and_rebuild_return_rebuild_called() {
+        let lines = [
+            decided("posting:1", FIRST),
+            decided("posting:2", FIRST),
+            replayed("posting:2", RESUMED),
+            replayed("posting:1", REBUILT),
+            replayed("posting:2", REBUILT),
+        ];
+        let judgment = judged(&with_rebuild(killed_and_resumed()), &lines);
+        assert!(matches!(
+            judgment.verdict,
+            CallLogVerdict::Uncertified(CallLogLimit::RebuildCalled { calls: 2, .. })
+        ));
+        assert_eq!(judgment.replayed_by_resumes, 1);
+    }
+
+    #[test]
+    fn extra_resume_repeat_beside_rebuild_fails() {
+        let lines = [
+            decided("posting:1", FIRST),
+            decided("posting:2", FIRST),
+            replayed("posting:1", RESUMED),
+            replayed("posting:2", RESUMED),
+            replayed("posting:1", REBUILT),
+        ];
+        assert_eq!(
+            verdict(&with_rebuild(killed_and_resumed()), &lines),
+            CallLogVerdict::Violated(CallLogViolation::TooManyRepeats { replayed: 2 })
+        );
+    }
+
+    #[test]
+    fn log_without_rebuild_call_returns_passed() {
+        let lines = [
+            decided("aml-score:1", FIRST),
+            decided("aml-score:2", FIRST),
+            replayed("aml-score:2", RESUMED),
+        ];
+        assert_eq!(
+            verdict(&with_rebuild(killed_and_resumed()), &lines),
+            CallLogVerdict::Passed
+        );
+    }
+
+    #[test]
+    fn cleared_log_with_rebuild_returns_uncertified() {
+        let lines = [replayed("posting:1", REBUILT)];
+        assert_eq!(
+            verdict(&with_rebuild(killed_and_resumed()), &lines),
+            CallLogVerdict::Uncertified(CallLogLimit::NoFirstRunCall)
+        );
     }
 
     fn decided(key: &str, flow_id: &str) -> String {
@@ -547,7 +724,7 @@ mod tests {
         let never_called = [decided("payment-authorize:W-01", RESUMED)];
         assert_eq!(
             verdict(&killed_and_resumed(), &never_called),
-            CallLogVerdict::Uncertified
+            CallLogVerdict::Uncertified(CallLogLimit::NoFirstRunCall)
         );
         let emptied_before_the_resume = [
             decided("aml-score:2", RESUMED),
@@ -555,7 +732,7 @@ mod tests {
         ];
         assert_eq!(
             verdict(&killed_and_resumed(), &emptied_before_the_resume),
-            CallLogVerdict::Uncertified,
+            CallLogVerdict::Uncertified(CallLogLimit::NoFirstRunCall),
             "an emptied log leaves the same evidence"
         );
     }
@@ -579,7 +756,10 @@ mod tests {
         let lineage = Lineage::of(&killed_and_resumed()).expect("one lineage");
         let judgment = judge(&path, &lineage).expect("the missing log is judged");
         assert_eq!(judgment.calls, 0);
-        assert_eq!(judgment.verdict, CallLogVerdict::Uncertified);
+        assert_eq!(
+            judgment.verdict,
+            CallLogVerdict::Uncertified(CallLogLimit::NoFirstRunCall)
+        );
         let check = CallLogCheck::Judged {
             first_run: FIRST.to_string(),
             logs: vec![judgment],
@@ -683,7 +863,31 @@ mod tests {
             .join("\n")
         );
 
-        let uncertified = judgment(CallLogVerdict::Uncertified, 0, 0);
+        let rebuilt = judgment(
+            CallLogVerdict::Uncertified(CallLogLimit::RebuildCalled {
+                rebuild: REBUILT.to_string(),
+                stages: vec!["case_register".to_string(), "cleared".to_string()],
+                calls: 1,
+            }),
+            280,
+            1,
+        );
+        assert_eq!(
+            render_call_log_check(&check(vec![rebuilt.clone()])),
+            format!(
+                "uncertified: the rebuild run {REBUILT} made 1 of the calls in \
+                 target/aml-risk-calls.jsonl.\n  Each line of this log names the run that made \
+                 its call. No line names the stage that made the call.\n  So this check cannot \
+                 show that the sink stages 'case_register' and 'cleared' made this call."
+            )
+        );
+        assert_eq!(check(vec![passed.clone(), rebuilt]).exit_code(), 2);
+
+        let uncertified = judgment(
+            CallLogVerdict::Uncertified(CallLogLimit::NoFirstRunCall),
+            0,
+            0,
+        );
         assert_eq!(check(vec![passed.clone()]).exit_code(), 0);
         assert_eq!(check(vec![passed, uncertified.clone()]).exit_code(), 2);
         assert_eq!(check(vec![repeats, uncertified]).exit_code(), 1);

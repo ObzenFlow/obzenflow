@@ -7,26 +7,7 @@ use super::*;
 use obzenflow_core::Outcome;
 use serde::de::DeserializeOwned;
 
-pub use obzenflow_core::event::IdempotencyKey;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EffectSafety {
-    Idempotent,
-    NonIdempotentRequiresKey,
-    /// May be repeated only as a new durable attempt after an in-doubt cut.
-    /// One runtime-minted affine capability authorises each attempt.
-    NonIdempotentAtLeastOnce,
-    /// Never repeated after an in-doubt cut: recovery records the attempt
-    /// abandoned instead of making it again.
-    NonIdempotentAtMostOnce,
-    Transactional,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IdempotencyKeyPolicy {
-    NotRequired,
-    Required,
-}
+pub use obzenflow_core::event::{EffectGuarantee, IdempotencyKey};
 
 /// Event-sourcing meaning of a successful effect outcome (FLOWIP-120j).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,7 +128,7 @@ where
 #[derive(Debug, Clone)]
 pub struct EffectDeclaration {
     effect_type: &'static str,
-    safety: EffectSafety,
+    guarantee: EffectGuarantee,
     pub(crate) binding: EffectDeclarationBinding,
     recorded: Vec<EffectDeclarationBinding>,
     /// Event-sourcing meaning selected by the effect type.
@@ -190,7 +171,7 @@ impl EffectDeclaration {
 
         Self {
             effect_type: E::EFFECT_TYPE,
-            safety: E::SAFETY,
+            guarantee: E::GUARANTEE,
             binding,
             recorded: Vec::new(),
             outcome_kind: <E::OutcomeSemantics as EffectOutcomeSemantics<E::Outcome>>::KIND,
@@ -204,15 +185,8 @@ impl EffectDeclaration {
         self.effect_type
     }
 
-    pub fn safety(&self) -> EffectSafety {
-        self.safety
-    }
-
-    pub fn idempotency_key_policy(&self) -> IdempotencyKeyPolicy {
-        match self.safety {
-            EffectSafety::NonIdempotentRequiresKey => IdempotencyKeyPolicy::Required,
-            _ => IdempotencyKeyPolicy::NotRequired,
-        }
+    pub fn guarantee(&self) -> EffectGuarantee {
+        self.guarantee
     }
 
     pub fn outcome_kind(&self) -> EffectOutcomeKind {
@@ -279,7 +253,7 @@ impl EffectDeclaration {
 pub trait Effect: Clone + std::fmt::Debug + Send + Sync + 'static {
     const EFFECT_TYPE: &'static str;
     const SCHEMA_VERSION: u32;
-    const SAFETY: EffectSafety;
+    const GUARANTEE: EffectGuarantee;
 
     /// Closed binding strategy for this effect contract.
     type BindingMode: EffectBindingMode<Self>;

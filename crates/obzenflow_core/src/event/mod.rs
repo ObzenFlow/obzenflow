@@ -43,10 +43,11 @@ pub use payloads::effect_payload::{
     effect_escape_controls_group_id, effect_recovery_progress_group_id, CanonicalInputHash,
     EffectAttemptOrdinal, EffectAttemptStarted, EffectCursor, EffectDescriptor,
     EffectDescriptorHash, EffectFactOrigin, EffectFactOwner, EffectFailureCause, EffectFailureCode,
-    EffectFailureDetail, EffectFailureKind, EffectFailureSource, EffectInputPosition, EffectLabel,
-    EffectOrdinal, EffectOutcomeGroupId, EffectOutcomePayload, EffectProvenance, EffectRecord,
-    EffectRecoveryAbandoned, EffectSchemaVersion, EffectStageKey, EffectType, IdempotencyKey,
-    OutcomeFactOrdinal, RecordedFlowId, RetryDisposition, SourceReadFailure, StageLogicVersion,
+    EffectFailureDetail, EffectFailureKind, EffectFailureSource, EffectGuarantee,
+    EffectInputPosition, EffectLabel, EffectOrdinal, EffectOutcomeGroupId, EffectOutcomePayload,
+    EffectProvenance, EffectRecord, EffectRecoveryAbandoned, EffectSchemaVersion, EffectStageKey,
+    EffectType, IdempotencyKey, OutcomeFactOrdinal, RecordedFlowId, RetryDisposition,
+    SourceReadFailure, StageLogicVersion,
 };
 pub use payloads::source_diagnostic::{
     FieldName, FieldSegment, SourceDiagnostic, SourceDiagnosticReason, SourceErrorCode,

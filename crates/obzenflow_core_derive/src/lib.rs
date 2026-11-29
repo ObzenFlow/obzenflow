@@ -70,6 +70,16 @@ pub fn runtime_command(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// versions the request's shape, and `records = reply` makes the method's
 /// answer a reply the runtime records and returns, which writes no fact.
 ///
+/// A rebuild that `--rebuild-from` starts calls the port method of a selected
+/// sink stage again for each recorded success. ObzenFlow refuses the rebuild if
+/// the method declares `at_most_once`, or if the configuration of the flow does
+/// not set `rebuild = "allowed"` for the stage.
+///
+/// In a rebuild, the runtime compares each new reply with the recorded reply.
+/// The runtime stops the rebuild at the first new reply that is different. A
+/// value that changes at each call, such as the time of the call, makes each new
+/// reply different.
+///
 /// Every sink or effectful row using the method inherits its guarantee.
 /// The guarantee describes the call at the other end:
 ///

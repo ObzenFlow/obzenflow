@@ -63,6 +63,28 @@ impl EofKind {
     }
 }
 
+/// `EofCause` tells whether a stop of the run that writes an end cut its input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EofCause {
+    /// The input had no more records, its recording ended, or a stage held it.
+    #[default]
+    Input,
+    /// A stop of the run cut the input.
+    Stop,
+}
+
+impl EofCause {
+    /// `worst` joins the causes of two ends. `Stop` wins, and `Input` is the identity.
+    pub const fn worst(self, other: Self) -> Self {
+        if matches!(other, Self::Stop) {
+            other
+        } else {
+            self
+        }
+    }
+}
+
 /// Source identifier attached to a watermark. This is a render/control label,
 /// not the canonical `StageId` newtype.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -137,6 +159,7 @@ pub enum FlowControlPayload {
     #[serde(rename = "eof")]
     Eof {
         kind: EofKind,
+        cause: EofCause,
         #[serde(default = "current_timestamp")]
         timestamp: u64,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -316,6 +339,15 @@ impl FlowControlPayload {
         }
     }
 
+    /// `eof_cause` returns the cause of an end signal. It returns `None` for any
+    /// other signal.
+    pub fn eof_cause(&self) -> Option<EofCause> {
+        match self {
+            Self::Eof { cause, .. } => Some(*cause),
+            _ => None,
+        }
+    }
+
     pub fn is_natural_eof(&self) -> bool {
         self.eof_kind().is_some_and(EofKind::is_natural)
     }
@@ -361,4 +393,34 @@ fn current_timestamp() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EofCause;
+
+    #[test]
+    fn eof_cause_fold_returns_stop() {
+        let causes = [EofCause::Input, EofCause::Stop];
+        for a in causes {
+            assert_eq!(a.worst(EofCause::Input), a);
+            assert_eq!(a.worst(a), a);
+            assert_eq!(a.worst(EofCause::Stop), EofCause::Stop);
+            for b in causes {
+                assert_eq!(a.worst(b), b.worst(a));
+                for c in causes {
+                    assert_eq!(a.worst(b).worst(c), a.worst(b.worst(c)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn eof_cause_serde_round_trips() {
+        for (cause, persisted) in [(EofCause::Input, "input"), (EofCause::Stop, "stop")] {
+            let value = serde_json::to_value(cause).unwrap();
+            assert_eq!(value, persisted);
+            assert_eq!(serde_json::from_value::<EofCause>(value).unwrap(), cause);
+        }
+    }
 }

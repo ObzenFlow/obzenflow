@@ -54,6 +54,6 @@ pub use obzenflow_infra::verify::{
 /// The lineage check: judge simulated systems' call logs against the lineage
 /// their runs' manifests record.
 pub use obzenflow_infra::verify::{
-    render_call_log_check, verify_call_logs, CallLogCheck, CallLogJudgment, CallLogVerdict,
-    CallLogViolation,
+    render_call_log_check, verify_call_logs, CallLogCheck, CallLogJudgment, CallLogLimit,
+    CallLogVerdict, CallLogViolation,
 };

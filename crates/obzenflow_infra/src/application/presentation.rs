@@ -3,6 +3,7 @@
 // https://obzenflow.dev
 
 use super::run_mode::RunMode;
+use crate::journal::read::CatchUp;
 use obzenflow_core::journal::factory::CurrentRunLocator;
 use std::fmt::Display;
 use std::io::IsTerminal;
@@ -255,6 +256,14 @@ impl Presentation {
                 "This run resumes {}. It catches up on the recorded facts, and then it continues with live work from the last fact that the recorded run committed.\n",
                 ctx.source_label()
             )),
+            RunMode::Rebuild(ctx) => rendered.text.push_str(&format!(
+                "This run rebuilds the {} of {} from {}. It calls only the {} of {}. It gives every other effect its recorded outcome.\n",
+                destinations(&ctx.stages),
+                and_list(&ctx.stages),
+                ctx.source.source_label(),
+                systems(&ctx.stages),
+                and_list(&ctx.stages),
+            )),
         }
         rendered
     }
@@ -320,6 +329,51 @@ impl RunPresentationOutcome {
                 }
                 if offers.replay {
                     lines.push(format!("Replay this replay with: --replay-from {operand}"));
+                }
+            }
+            RunMode::Rebuild(ctx) => {
+                let source = ctx.source.archive_path.display();
+                match &ctx.tally {
+                    Some(tally) if tally.catch_up == CatchUp::CaughtUp => {
+                        let stages = and_list(&ctx.stages);
+                        lines.push(format!(
+                            "{flow_name} reached the last recorded {} of {stages} (rebuild from {source}).",
+                            if ctx.stages.len() == 1 { "outcome" } else { "outcomes" }
+                        ));
+                        lines.push(format!(
+                            "The rebuild called only the {} of {stages}. It gave every other effect its recorded outcome.",
+                            systems(&ctx.stages)
+                        ));
+                        for sink in &tally.sinks {
+                            lines.push(made_calls_line(sink, CatchUp::CaughtUp));
+                            if sink.unsettled > 0 {
+                                lines.push(format!(
+                                    "The recording contains no outcome for {} of {}. A rebuild does not make the calls of {}.",
+                                    count(sink.unsettled, "more input", "more inputs"),
+                                    sink.stage,
+                                    if sink.unsettled == 1 { "this input" } else { "these inputs" }
+                                ));
+                            }
+                        }
+                        if tally.sinks.iter().any(|sink| sink.unsettled > 0) {
+                            lines.extend(ctx.advice.clone());
+                        }
+                        lines.push(format!("Journal: {location}"));
+                    }
+                    Some(tally) => {
+                        lines.push(format!("{flow_name} stopped (rebuild from {source})."));
+                        lines.extend(
+                            tally
+                                .sinks
+                                .iter()
+                                .map(|sink| made_calls_line(sink, CatchUp::Short)),
+                        );
+                        lines.push(format!("Journal: {location}"));
+                    }
+                    None => {
+                        lines.push(format!("{flow_name} {verb} (rebuild from {source})."));
+                        lines.push(format!("Journal: {location}"));
+                    }
                 }
             }
             RunMode::Resume(ctx) => {
@@ -399,7 +453,10 @@ impl RunPresentationOutcome {
                     RunMode::Resume(ctx) => {
                         prefix = format!("{prefix} (resumed from {})", ctx.source_label());
                     }
-                    _ => {}
+                    RunMode::Rebuild(ctx) => {
+                        prefix = format!("{prefix} (rebuild from {})", ctx.source.source_label());
+                    }
+                    RunMode::Live => {}
                 }
                 match location {
                     Some(location) => format!("{prefix}: {error}\nJournal: {location}"),
@@ -407,6 +464,54 @@ impl RunPresentationOutcome {
                 }
             }
         }
+    }
+}
+
+pub(crate) fn and_list(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [only] => only.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+fn count(n: u64, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+fn destinations(stages: &[String]) -> &'static str {
+    if stages.len() == 1 {
+        "destination"
+    } else {
+        "destinations"
+    }
+}
+
+pub(super) fn made_calls_line(sink: &crate::journal::read::SinkTally, catch_up: CatchUp) -> String {
+    let system = format!("the system of {}", sink.stage);
+    match (sink.made, catch_up) {
+        (0, CatchUp::CaughtUp) => format!("The rebuild made no successful call to {system}."),
+        (0, CatchUp::Short) => {
+            format!("The rebuild made no successful call to {system} before it stopped.")
+        }
+        (made, CatchUp::CaughtUp) => format!(
+            "The rebuild made {} to {system} again. {} had the recorded request hash and got the \
+             recorded reply.",
+            count(made, "successful call", "successful calls"),
+            if made == 1 { "The call" } else { "Each call" }
+        ),
+        (made, CatchUp::Short) => format!(
+            "The rebuild made {} to {system} again before it stopped.",
+            count(made, "successful call", "successful calls")
+        ),
+    }
+}
+
+fn systems(stages: &[String]) -> &'static str {
+    if stages.len() == 1 {
+        "system"
+    } else {
+        "systems"
     }
 }
 
@@ -771,6 +876,95 @@ mod tests {
         assert_eq!(
             failed_without_name.footer(),
             "Flow failed: err\nJournal: tmp/run"
+        );
+    }
+
+    fn rebuild_mode(catch_up: CatchUp, made: u64, unsettled: u64) -> RunMode {
+        RunMode::Rebuild(super::super::run_mode::RebuildRunContext {
+            source: super::super::run_mode::ReplayRunContext {
+                archive_path: PathBuf::from("runs/r1"),
+                archive_flow_id: None,
+                verify: false,
+            },
+            stages: vec!["case_register".to_string()],
+            tally: Some(crate::journal::read::RebuildTally {
+                catch_up,
+                sinks: vec![crate::journal::read::SinkTally {
+                    stage: "case_register".to_string(),
+                    made,
+                    unsettled,
+                }],
+            }),
+            advice: Some("Resume runs/r1 to complete the work of this run.".to_string()),
+        })
+    }
+
+    fn rebuild_footer(run_mode: RunMode) -> String {
+        RunPresentationOutcome::Stopped {
+            flow_name: "aml_overnight_monitoring".to_string(),
+            location: Some(CurrentRunLocator::new(PathBuf::from("runs/b"))),
+            run_mode,
+            offers: ArchiveOffers::default(),
+        }
+        .footer()
+    }
+
+    #[test]
+    fn completed_unreached_rebuild_prints_stopped() {
+        let footer = RunPresentationOutcome::Completed {
+            flow_name: "aml_overnight_monitoring".to_string(),
+            location: Some(CurrentRunLocator::new(PathBuf::from("runs/b"))),
+            run_mode: rebuild_mode(CatchUp::Short, 3, 2),
+            offers: ArchiveOffers::default(),
+        }
+        .footer();
+        assert_eq!(
+            footer,
+            "aml_overnight_monitoring stopped (rebuild from runs/r1).\n\
+             The rebuild made 3 successful calls to the system of case_register again before it \
+             stopped.\n\
+             Journal: runs/b"
+        );
+    }
+
+    #[test]
+    fn unfinished_rebuild_prints_stopped_footer() {
+        assert_eq!(
+            rebuild_footer(rebuild_mode(CatchUp::Short, 3, 2)),
+            "aml_overnight_monitoring stopped (rebuild from runs/r1).\n\
+             The rebuild made 3 successful calls to the system of case_register again before it \
+             stopped.\n\
+             Journal: runs/b"
+        );
+        assert_eq!(
+            rebuild_footer(rebuild_mode(CatchUp::CaughtUp, 3, 2)),
+            "aml_overnight_monitoring reached the last recorded outcome of case_register (rebuild \
+             from runs/r1).\n\
+             The rebuild called only the system of case_register. It gave every other effect its \
+             recorded outcome.\n\
+             The rebuild made 3 successful calls to the system of case_register again. Each call \
+             had the recorded request hash and got the recorded reply.\n\
+             The recording contains no outcome for 2 more inputs of case_register. A rebuild does \
+             not make the calls of these inputs.\n\
+             Resume runs/r1 to complete the work of this run.\n\
+             Journal: runs/b"
+        );
+        assert!(rebuild_footer(rebuild_mode(CatchUp::CaughtUp, 1, 2)).contains(
+            "The rebuild made 1 successful call to the system of case_register again. The call \
+             had the recorded request hash and got the recorded reply."
+        ));
+    }
+
+    #[test]
+    fn rebuild_footer_zero_pending_omits_advice() {
+        assert_eq!(
+            rebuild_footer(rebuild_mode(CatchUp::CaughtUp, 0, 0)),
+            "aml_overnight_monitoring reached the last recorded outcome of case_register (rebuild \
+             from runs/r1).\n\
+             The rebuild called only the system of case_register. It gave every other effect its \
+             recorded outcome.\n\
+             The rebuild made no successful call to the system of case_register.\n\
+             Journal: runs/b"
         );
     }
 

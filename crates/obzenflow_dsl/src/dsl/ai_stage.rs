@@ -27,8 +27,9 @@ use obzenflow_runtime::ai::{
     AiBinding, AiCollector, AiEffect, AiGrouping, AiInferHandler, AiKeying, AiMapHandler,
     AiModelSource, AiPartialMapHandler, AiReduceHandler, AiResolverPort, AiRole,
 };
-use obzenflow_runtime::bootstrap::{replay_archive, replay_bootstrap, ReplayVerb};
+use obzenflow_runtime::bootstrap::{replay_archive, replay_bootstrap};
 use obzenflow_runtime::effects::{Effect, EffectDeclaration};
+use obzenflow_runtime::execution::{BindingSource, RuntimeExecution, RuntimeMode};
 use obzenflow_runtime::run_context::FlowBuildContext;
 use obzenflow_runtime::runtime_config::DEFAULT_MAX_OPEN_KEYS;
 use serde::{de::DeserializeOwned, Serialize};
@@ -167,6 +168,7 @@ pub struct AiStageLowering<'a> {
     pub name: &'a str,
     pub binding: &'a str,
     pub build: &'a FlowBuildContext,
+    pub binding_source: BindingSource,
     pub middleware: Vec<Box<dyn MiddlewareFactory>>,
     pub typing: StageTypingMetadata,
 }
@@ -222,6 +224,13 @@ pub fn lower_ai_members(
     members: HashMap<String, FlowMember>,
     build: &FlowBuildContext,
 ) -> LoweringResult<HashMap<String, FlowMember>> {
+    if !members
+        .values()
+        .any(|member| matches!(member, FlowMember::Ai(_)))
+    {
+        return Ok(members);
+    }
+    let binding_source = binding_source()?;
     members
         .into_iter()
         .map(|(binding, member)| match member {
@@ -236,6 +245,7 @@ pub fn lower_ai_members(
                     name: &name,
                     binding: &binding,
                     build,
+                    binding_source,
                     middleware,
                     typing,
                 })?;
@@ -252,12 +262,20 @@ fn ai_error(message: impl Into<String>) -> Box<FlowBuildError> {
     Box::new(FlowBuildError::AiStage(message.into()))
 }
 
-fn strict_replay() -> bool {
-    replay_bootstrap().is_some_and(|replay| replay.verb == ReplayVerb::Replay)
-}
-
-fn resuming() -> bool {
-    replay_bootstrap().is_some_and(|replay| replay.verb == ReplayVerb::Resume)
+fn binding_source() -> LoweringResult<BindingSource> {
+    let archive = replay_archive();
+    let mode = RuntimeMode::selected(
+        replay_bootstrap().map(|replay| replay.verb),
+        archive.as_ref(),
+        Vec::new,
+    )
+    .map_err(|verb| {
+        ai_error(format!(
+            "{}: the AI stages need the recorded models of the run, but no archive is open",
+            verb.word()
+        ))
+    })?;
+    Ok(RuntimeExecution::new(mode, archive).binding_source())
 }
 
 #[derive(Clone)]
@@ -315,6 +333,7 @@ fn resolve_bindings<E: AiEffect>(
     stage: &str,
     recorded_members: &[String],
     build: &FlowBuildContext,
+    source: BindingSource,
 ) -> LoweringResult<AiStageBindings<E>> {
     let resolver = build.ai_models().resolver::<E::Resolver>().ok_or_else(|| {
         ai_error(format!(
@@ -322,8 +341,8 @@ fn resolve_bindings<E: AiEffect>(
             E::FAMILY
         ))
     })?;
-    if strict_replay() {
-        return replay_bindings(stage, recorded_members, resolver);
+    if source == BindingSource::Recorded {
+        return recorded_bindings(stage, recorded_members, resolver);
     }
     let resolved = build
         .runtime_config()
@@ -348,8 +367,8 @@ fn resolve_bindings<E: AiEffect>(
             resolver: resolver.clone(),
         },
     )?;
-    let recorded = if resuming() {
-        kept_bindings(
+    let recorded = match source {
+        BindingSource::Kept => kept_bindings(
             stage,
             recorded_members,
             &current.spec,
@@ -358,32 +377,31 @@ fn resolve_bindings<E: AiEffect>(
                 request_timeout,
             },
             build,
-        )?
-    } else {
-        Vec::new()
+        )?,
+        BindingSource::Recorded | BindingSource::Configured => Vec::new(),
     };
     Ok(AiStageBindings { current, recorded })
 }
 
-fn replay_bindings<E: AiEffect>(
+fn recorded_bindings<E: AiEffect>(
     stage: &str,
     recorded_members: &[String],
     resolver: Arc<E::Resolver>,
 ) -> LoweringResult<AiStageBindings<E>> {
     let archive = replay_archive().ok_or_else(|| {
         ai_error(format!(
-            "replay: stage `{stage}` needs its recorded model, but no archive is open"
+            "stage `{stage}`: the stage needs its recorded model, but no archive is open"
         ))
     })?;
     if archive.manifest_capability(AI_MODEL_SPECS_CAPABILITY) != Some(1) {
         return Err(ai_error(format!(
-            "replay: archive lacks run-manifest capability '{AI_MODEL_SPECS_CAPABILITY}: 1'; it was recorded before AI stages recorded their models and cannot be strictly replayed"
+            "stage `{stage}`: the archive lacks run-manifest capability '{AI_MODEL_SPECS_CAPABILITY}: 1', because ObzenFlow recorded it before AI stages recorded their models"
         )));
     }
     let mut specs = archived_specs(recorded_members, E::EFFECT_TYPE).into_iter();
     let current = specs.next().ok_or_else(|| {
         ai_error(format!(
-            "replay: the archive records no model for stage `{stage}` and {}",
+            "stage `{stage}`: the archive records no model for {}",
             E::EFFECT_TYPE
         ))
     })?;
@@ -471,20 +489,20 @@ fn resolve_max_open_keys(
     stage: &str,
     grouping_member: &str,
     build: &FlowBuildContext,
+    source: BindingSource,
 ) -> LoweringResult<NonZeroU64> {
-    let limit = if strict_replay() {
-        replay_archive()
+    let limit = match source {
+        BindingSource::Recorded => replay_archive()
             .and_then(|archive| archive.recorded_max_open_keys(grouping_member))
             .ok_or_else(|| {
                 ai_error(format!(
-                    "replay: the archive records no open-key limit for keyed stage `{stage}`"
+                    "stage `{stage}`: the archive records no open-key limit for the keyed stage"
                 ))
-            })?
-    } else {
-        build
+            })?,
+        BindingSource::Kept | BindingSource::Configured => build
             .runtime_config()
             .resolve_max_open_keys(stage)
-            .map_err(|error| FlowBuildError::ConfigResolution(Box::new(error)))?
+            .map_err(|error| FlowBuildError::ConfigResolution(Box::new(error)))?,
     };
     NonZeroU64::new(limit)
         .ok_or_else(|| ai_error(format!("stage `{stage}`: max_open_keys must be 1 or more")))
@@ -601,8 +619,12 @@ where
 {
     fn lower(self: Box<Self>, stage: AiStageLowering<'_>) -> LoweringResult<FlowMember> {
         let middleware = row_middleware(stage.name, &[R::Effect::EFFECT_TYPE], stage.middleware)?;
-        let bindings =
-            resolve_bindings::<R::Effect>(stage.name, &[stage.name.to_string()], stage.build)?;
+        let bindings = resolve_bindings::<R::Effect>(
+            stage.name,
+            &[stage.name.to_string()],
+            stage.build,
+            stage.binding_source,
+        )?;
         let descriptor = EffectfulTransformDescriptor::generated_for_surface::<In>(
             AI_SURFACE,
             "stage",
@@ -655,12 +677,13 @@ fn keying<T, K: AiKeySpec<T>>(
     stage: &str,
     key: K,
     build: &FlowBuildContext,
+    source: BindingSource,
 ) -> LoweringResult<AiKeying<T, K::Key>> {
     match key.key_fn() {
         None => Ok(AiKeying::Unkeyed),
         Some(key) => Ok(AiKeying::Keyed {
             key,
-            max_open_keys: resolve_max_open_keys(stage, &format!("{stage}__chunk"), build)?,
+            max_open_keys: resolve_max_open_keys(stage, &format!("{stage}__chunk"), build, source)?,
         }),
     }
 }
@@ -676,9 +699,14 @@ where
         let name = stage.binding;
         let chunk_size = chunk_size(name, self.chunk_size)?;
         let middleware = row_middleware(name, &[R::Effect::EFFECT_TYPE], stage.middleware)?;
-        let keying = keying(name, self.key, stage.build)?;
+        let keying = keying(name, self.key, stage.build, stage.binding_source)?;
         let max_open_keys = keying.max_open_keys();
-        let bindings = resolve_bindings::<R::Effect>(name, &[format!("{name}__map")], stage.build)?;
+        let bindings = resolve_bindings::<R::Effect>(
+            name,
+            &[format!("{name}__map")],
+            stage.build,
+            stage.binding_source,
+        )?;
         Ok(FlowMember::Composite(Box::new(AiMapComposite::<
             R,
             T,
@@ -838,15 +866,25 @@ where
             vec![R::Effect::EFFECT_TYPE, S::Effect::EFFECT_TYPE]
         };
         let middleware = shared_middleware(row_middleware(name, &effects, stage.middleware)?);
-        let keying = keying(name, self.key, stage.build)?;
+        let keying = keying(name, self.key, stage.build, stage.binding_source)?;
         let max_open_keys = keying.max_open_keys();
         let max_open_windows = NonZeroU64::new(max_open_keys.unwrap_or(DEFAULT_MAX_OPEN_KEYS))
             .ok_or_else(|| ai_error(format!("stage `{name}`: max_open_keys must be 1 or more")))?;
         let recorded_members = [format!("{name}__map"), format!("{name}__reduce")];
-        let map_binding = resolve_bindings::<R::Effect>(name, &recorded_members, stage.build)?;
+        let map_binding = resolve_bindings::<R::Effect>(
+            name,
+            &recorded_members,
+            stage.build,
+            stage.binding_source,
+        )?;
         let reduce_binding = match same_bindings::<R::Effect, S::Effect>(&map_binding) {
             Some(bindings) => bindings,
-            None => resolve_bindings::<S::Effect>(name, &recorded_members, stage.build)?,
+            None => resolve_bindings::<S::Effect>(
+                name,
+                &recorded_members,
+                stage.build,
+                stage.binding_source,
+            )?,
         };
         Ok(FlowMember::Composite(Box::new(AiMapReduceComposite::<
             R,

@@ -215,7 +215,7 @@ impl<H: UnifiedJoinHandler + Clone + Debug + Send + Sync + 'static> Supervisor
                                 actions.push(JoinAction::ReleaseInputs);
                                 JoinState::Draining(JoinDrain {
                                     step: DrainStep::Flush,
-                                    worst_eof: reading.worst_eof,
+                                    worst_eof: reading.worst_eof, worst_cause: reading.worst_cause,
                                     clock: None,
                                 })
                             }
@@ -306,7 +306,7 @@ impl<H: UnifiedJoinHandler + Clone + Debug + Send + Sync + 'static> Supervisor
                                     step: DrainStep::Finalize {
                                         final_eof: eof.envelope.clone(),
                                     },
-                                    worst_eof: reading.worst_eof,
+                                    worst_eof: reading.worst_eof, worst_cause: reading.worst_cause,
                                     clock: eof.clock(),
                                 })
                             }
@@ -331,7 +331,7 @@ impl<H: UnifiedJoinHandler + Clone + Debug + Send + Sync + 'static> Supervisor
                                         actions.push(JoinAction::ReleaseInputs);
                                         JoinState::Draining(JoinDrain {
                                             step: DrainStep::Flush,
-                                            worst_eof: reading.worst_eof,
+                                            worst_eof: reading.worst_eof, worst_cause: reading.worst_cause,
                                             clock: eof.clock(),
                                         })
                                     }
@@ -350,7 +350,7 @@ impl<H: UnifiedJoinHandler + Clone + Debug + Send + Sync + 'static> Supervisor
                                             step: DrainStep::Finalize {
                                                 final_eof: eof.envelope.clone(),
                                             },
-                                            worst_eof: reading.worst_eof,
+                                            worst_eof: reading.worst_eof, worst_cause: reading.worst_cause,
                                             clock: eof.clock(),
                                         })
                                     }
@@ -429,7 +429,7 @@ impl<H: UnifiedJoinHandler + Clone + Debug + Send + Sync + 'static> Supervisor
                                 step: DrainStep::Finalize {
                                     final_eof: eof.envelope.clone(),
                                 },
-                                worst_eof: reading.worst_eof,
+                                worst_eof: reading.worst_eof, worst_cause: reading.worst_cause,
                                 clock: eof.clock(),
                             })
                         } else {
@@ -481,6 +481,7 @@ impl<H: UnifiedJoinHandler + Clone + Debug + Send + Sync + 'static> Supervisor
                             actions: vec![
                                 JoinAction::AuthorEof {
                                     kind: drain.worst_eof.unwrap_or(EofKind::Natural),
+                                    cause: drain.worst_cause.unwrap_or_default(),
                                     clock: drain.clock.clone(),
                                 },
                                 JoinAction::SendCompletion,

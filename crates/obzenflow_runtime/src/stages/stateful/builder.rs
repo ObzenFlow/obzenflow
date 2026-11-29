@@ -186,6 +186,7 @@ impl<H: UnifiedStatefulHandler + Clone + std::fmt::Debug + Send + Sync + 'static
             buffered_eof: None,
             terminal_envelope: None,
             terminal_eof_kind: None,
+            terminal_eof_cause: Default::default(),
             last_consumed_envelope: None,
             instrumentation,
             upstream_subscription_factory: self.resources.upstream_subscription_factory,

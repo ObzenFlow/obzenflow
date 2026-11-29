@@ -6,9 +6,10 @@ use super::presentation::shell_path;
 use crate::journal::disk::inspect::load_manifest;
 use crate::journal::disk::replay_archive::DiskReplayArchive;
 use crate::journal::read::{
-    compare_with_runs, read_configuration_refusals, read_logic_version_changes, ConfigChanges,
-    LogicVersionChange, RunConfigChanges,
+    compare_with_runs, read_configuration_refusals, read_logic_version_changes, read_stage_stops,
+    ConfigChanges, LogicVersionChange, RunConfigChanges,
 };
+use obzenflow_core::event::StageFatalReason;
 use obzenflow_core::journal::archive_actions::{
     decide, ArchiveEvidence, ArchiveOverrides, ArchiveWarning, FailureEvidence, FlowEvidence,
     ReplayVerb,
@@ -113,18 +114,20 @@ pub(super) async fn resume_remedy(
 ) -> Option<String> {
     let run = locator.path();
     let manifest = load_manifest(run).ok()?;
-    if crate::journal::disk::replay_archive::replayed_run(&manifest).is_some() {
+    if crate::journal::disk::replay_archive::run_link(&manifest).is_some() {
         return None;
     }
     let resumed_from = manifest.resume.map(|resume| resume.resumed_from);
     let evidence = DiskReplayArchive::written_run_evidence(run.to_path_buf(), ReplayVerb::Resume)
         .await
         .ok()?;
+    let stops = read_stage_stops(run).await.unwrap_or_default();
     remedy_line(
         &evidence,
         flow.archive_flow_evidence(),
         resumed_from.as_deref(),
         run,
+        &stops,
     )
 }
 
@@ -133,6 +136,7 @@ fn remedy_line(
     flow: &FlowEvidence,
     resumed_from: Option<&Path>,
     run: &Path,
+    stops: &[(String, StageFatalReason)],
 ) -> Option<String> {
     let command = shell_path(run);
     match decide(
@@ -141,6 +145,7 @@ fn remedy_line(
         evidence,
         flow,
         ArchiveOverrides::default(),
+        &[],
     ) {
         Ok(Some(ArchiveWarning::Failed { .. })) => Some(format!(
             "To continue this run, remove the cause of the failure. Then add --resume-from \
@@ -149,14 +154,98 @@ fn remedy_line(
         Ok(None) if evidence.failure == FailureEvidence::DepartedFromArchive => {
             resumed_from.map(|parent| {
                 format!(
-                    "To continue this run, restore what {} recorded. Then add --resume-from \
+                    "To continue this run, make the build, the configuration and the \
+                     destinations agree with the records of {}.{} Then add --resume-from \
                      {command}.",
-                    parent.display()
+                    parent.display(),
+                    rebuild_clause(evidence, flow, run, stops)
                 )
             })
         }
         Ok(None) | Err(_) => None,
     }
+}
+
+fn rebuild_clause(
+    evidence: &ArchiveEvidence,
+    flow: &FlowEvidence,
+    run: &Path,
+    stops: &[(String, StageFatalReason)],
+) -> String {
+    let mut stages: Vec<String> = stops
+        .iter()
+        .filter(|(_, reason)| *reason == StageFatalReason::DestinationChanged)
+        .map(|(stage, _)| stage.clone())
+        .collect();
+    stages.sort();
+    stages.dedup();
+    if stages.is_empty()
+        || decide(
+            ReplayVerb::Rebuild,
+            run,
+            evidence,
+            flow,
+            ArchiveOverrides::default(),
+            &stages,
+        )
+        .is_err()
+    {
+        return String::new();
+    }
+    let flags: Vec<String> = stages
+        .iter()
+        .map(|stage| format!("--stage {stage}"))
+        .collect();
+    format!(
+        " To restore the {} of {}, you can also start the flow with --rebuild-from {} {}.",
+        if stages.len() == 1 {
+            "destination"
+        } else {
+            "destinations"
+        },
+        and_list(&stages),
+        shell_path(run),
+        flags.join(" ")
+    )
+}
+
+fn and_list(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [only] => only.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+pub(super) fn rebuild_stop_lines(
+    stops: &[(String, StageFatalReason)],
+    named: &[String],
+    tally: Option<&crate::journal::read::RebuildTally>,
+) -> Vec<String> {
+    let mut lines: Vec<String> = tally
+        .map(|tally| {
+            tally
+                .sinks
+                .iter()
+                .map(|sink| {
+                    super::presentation::made_calls_line(sink, crate::journal::read::CatchUp::Short)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    for (stage, reason) in stops.iter().filter(|(stage, _)| named.contains(stage)) {
+        if reason.departs_from_archive() {
+            lines.push(format!(
+                "Rebuild {stage} with the build and the configuration of the run that recorded \
+                 this call."
+            ));
+        } else if *reason == StageFatalReason::DestinationUnwritable {
+            lines.push(format!(
+                "Remove the cause of the failure. Then rebuild {stage} again."
+            ));
+        }
+    }
+    lines
 }
 
 fn footer_lines(changes: &[RunConfigChanges], logic: &[LogicVersionChange]) -> Vec<String> {
@@ -189,6 +278,7 @@ fn footer_lines(changes: &[RunConfigChanges], logic: &[LogicVersionChange]) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+    use obzenflow_core::journal::archive_actions::RebuildPermission;
     use obzenflow_runtime::runtime_config::ConfigDifference;
     use serde_json::json;
 
@@ -293,6 +383,8 @@ mod tests {
             live_writer: false,
             sources: Vec::new(),
             failure,
+            sinks: Vec::new(),
+            guarantees: Vec::new(),
         };
         let line = |evidence: &ArchiveEvidence, flow: &FlowEvidence, parent: Option<&str>| {
             remedy_line(
@@ -300,6 +392,7 @@ mod tests {
                 flow,
                 parent.map(Path::new),
                 Path::new("runs/refused"),
+                &[],
             )
         };
         let flow = FlowEvidence::default();
@@ -311,8 +404,8 @@ mod tests {
             )
             .as_deref(),
             Some(
-                "To continue this run, restore what /runs/killed recorded. Then add \
-                 --resume-from runs/refused."
+                "To continue this run, make the build, the configuration and the destinations \
+                 agree with the records of /runs/killed. Then add --resume-from runs/refused."
             )
         );
         for parent in [Some("/runs/killed"), None] {
@@ -335,5 +428,251 @@ mod tests {
                 "a command Core refuses is never offered"
             );
         }
+    }
+
+    fn departed_register_run() -> (ArchiveEvidence, FlowEvidence) {
+        use obzenflow_core::event::EffectGuarantee;
+        use obzenflow_core::journal::ArchiveStatus;
+        let guarantees = vec![
+            (
+                "case_register".to_string(),
+                vec![EffectGuarantee::ExactlyOnceIdempotent],
+            ),
+            (
+                "totals_report".to_string(),
+                vec![EffectGuarantee::AtLeastOnce],
+            ),
+            (
+                "unopened_alerts".to_string(),
+                vec![EffectGuarantee::ExactlyOnceIdempotent],
+            ),
+        ];
+        let evidence = ArchiveEvidence {
+            status: ArchiveStatus::Failed,
+            live_writer: false,
+            sources: Vec::new(),
+            failure: FailureEvidence::DepartedFromArchive,
+            sinks: vec![
+                "case_register".to_string(),
+                "totals_report".to_string(),
+                "unopened_alerts".to_string(),
+            ],
+            guarantees: guarantees.clone(),
+        };
+        let flow = FlowEvidence {
+            guarantees,
+            rebuild_permissions: vec![
+                ("case_register".to_string(), RebuildPermission::Allowed),
+                ("totals_report".to_string(), RebuildPermission::Refused),
+                ("unopened_alerts".to_string(), RebuildPermission::Allowed),
+            ],
+            ..FlowEvidence::default()
+        };
+        (evidence, flow)
+    }
+
+    fn departed_line(stops: &[(&str, StageFatalReason)]) -> Option<String> {
+        let (evidence, flow) = departed_register_run();
+        departed_line_over(&evidence, &flow, stops)
+    }
+
+    fn departed_line_over(
+        evidence: &ArchiveEvidence,
+        flow: &FlowEvidence,
+        stops: &[(&str, StageFatalReason)],
+    ) -> Option<String> {
+        let stops: Vec<(String, StageFatalReason)> = stops
+            .iter()
+            .map(|(stage, reason)| (stage.to_string(), *reason))
+            .collect();
+        remedy_line(
+            evidence,
+            flow,
+            Some(Path::new("/runs/killed")),
+            Path::new("runs/refused"),
+            &stops,
+        )
+    }
+
+    const REMEDY_WITHOUT_REBUILD: &str = "To continue this run, make the build, the configuration \
+                                          and the destinations agree with the records of \
+                                          /runs/killed. Then add --resume-from runs/refused.";
+
+    #[test]
+    fn remedy_at_most_once_stage_omits_rebuild() {
+        use obzenflow_core::event::EffectGuarantee;
+        let (mut evidence, mut flow) = departed_register_run();
+        for guarantees in [&mut evidence.guarantees, &mut flow.guarantees] {
+            for (stage, listed) in guarantees.iter_mut() {
+                if stage == "case_register" {
+                    *listed = vec![EffectGuarantee::AtMostOnce];
+                }
+            }
+        }
+        assert_eq!(
+            departed_line_over(
+                &evidence,
+                &flow,
+                &[("case_register", StageFatalReason::DestinationChanged)]
+            )
+            .as_deref(),
+            Some(REMEDY_WITHOUT_REBUILD)
+        );
+    }
+
+    #[test]
+    fn remedy_unrecorded_guarantee_omits_rebuild() {
+        let (mut evidence, flow) = departed_register_run();
+        evidence
+            .guarantees
+            .retain(|(stage, _)| stage != "case_register");
+        assert_eq!(
+            departed_line_over(
+                &evidence,
+                &flow,
+                &[("case_register", StageFatalReason::DestinationChanged)]
+            )
+            .as_deref(),
+            Some(REMEDY_WITHOUT_REBUILD)
+        );
+    }
+
+    #[test]
+    fn rebuild_remedy_two_sinks_lists_stages() {
+        assert_eq!(
+            departed_line(&[
+                ("unopened_alerts", StageFatalReason::DestinationChanged),
+                ("case_register", StageFatalReason::DestinationChanged),
+            ])
+            .as_deref(),
+            Some(
+                "To continue this run, make the build, the configuration and the destinations \
+                 agree with the records of /runs/killed. To restore the destinations of \
+                 case_register and unopened_alerts, you can also start the flow with \
+                 --rebuild-from runs/refused --stage case_register --stage unopened_alerts. Then \
+                 add --resume-from runs/refused."
+            )
+        );
+    }
+
+    #[test]
+    fn remedy_stage_not_allowed_omits_rebuild() {
+        assert_eq!(
+            departed_line(&[("totals_report", StageFatalReason::DestinationChanged)]).as_deref(),
+            Some(
+                "To continue this run, make the build, the configuration and the destinations \
+                 agree with the records of /runs/killed. Then add --resume-from runs/refused."
+            ),
+            "the footer contains no rebuild that decide refuses"
+        );
+    }
+
+    #[test]
+    fn rebuild_clause_requires_destination_changed() {
+        for reason in [
+            StageFatalReason::DescriptorMismatch,
+            StageFatalReason::MissingRecordedEffect,
+            StageFatalReason::UnusedEffectHistory,
+            StageFatalReason::MissingRecordedFact,
+            StageFatalReason::UnusedFactHistory,
+            StageFatalReason::DestinationChanged,
+        ] {
+            assert!(reason.departs_from_archive());
+            let line = departed_line(&[("case_register", reason)]).unwrap();
+            assert_eq!(
+                line.contains("--rebuild-from"),
+                reason == StageFatalReason::DestinationChanged,
+                "{reason:?}: {line}"
+            );
+        }
+    }
+
+    fn tally(sinks: &[(&str, u64)]) -> crate::journal::read::RebuildTally {
+        crate::journal::read::RebuildTally {
+            catch_up: crate::journal::read::CatchUp::Short,
+            sinks: sinks
+                .iter()
+                .map(|(stage, made)| crate::journal::read::SinkTally {
+                    stage: stage.to_string(),
+                    made: *made,
+                    unsettled: 0,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn rebuild_unused_history_prints_stop_lines() {
+        let named = ["case_register".to_string()];
+        let made = tally(&[("case_register", 1)]);
+        assert_eq!(
+            rebuild_stop_lines(
+                &[(
+                    "case_register".to_string(),
+                    StageFatalReason::UnusedEffectHistory
+                )],
+                &named,
+                Some(&made)
+            ),
+            [
+                "The rebuild made 1 successful call to the system of case_register again before \
+                 it stopped.",
+                "Rebuild case_register with the build and the configuration of the run that \
+                 recorded this call.",
+            ]
+        );
+        assert_eq!(
+            rebuild_stop_lines(
+                &[("score".to_string(), StageFatalReason::UnusedEffectHistory)],
+                &named,
+                Some(&made)
+            ),
+            ["The rebuild made 1 successful call to the system of case_register again before it \
+              stopped."],
+            "the footer prints no remedy for a stage outside the selected sink stages"
+        );
+    }
+
+    #[test]
+    fn unwritable_rebuild_stop_omits_departure_lines() {
+        assert_eq!(
+            rebuild_stop_lines(
+                &[(
+                    "case_register".to_string(),
+                    StageFatalReason::DestinationUnwritable
+                )],
+                &["case_register".to_string()],
+                Some(&tally(&[("case_register", 0)]))
+            ),
+            [
+                "The rebuild made no successful call to the system of case_register before it \
+                 stopped.",
+                "Remove the cause of the failure. Then rebuild case_register again.",
+            ]
+        );
+    }
+
+    #[test]
+    fn rebuild_stop_lines_list_each_sink() {
+        let lines = rebuild_stop_lines(
+            &[(
+                "case_register".to_string(),
+                StageFatalReason::DescriptorMismatch,
+            )],
+            &["case_register".to_string(), "unopened_alerts".to_string()],
+            Some(&tally(&[("case_register", 0), ("unopened_alerts", 2)])),
+        );
+        assert_eq!(
+            lines,
+            [
+                "The rebuild made no successful call to the system of case_register before it \
+                 stopped.",
+                "The rebuild made 2 successful calls to the system of unopened_alerts again \
+                 before it stopped.",
+                "Rebuild case_register with the build and the configuration of the run that \
+                 recorded this call.",
+            ]
+        );
+        assert!(lines.iter().all(|line| !line.contains("contains only")));
     }
 }

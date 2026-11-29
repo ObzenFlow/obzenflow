@@ -798,25 +798,35 @@ impl EffectHistory {
         cursor: EffectCursor,
         history: EffectCursorHistory,
     ) -> Result<Self, EffectError> {
-        validate_cursor_history(&cursor, &history)?;
-        let action = super::RecordedAction::Effect {
-            cursor: cursor.clone(),
-            effect_type: history
-                .attempts
-                .first()
-                .map(|started| started.effect_type.clone())
-                .or_else(|| {
-                    history
-                        .records
-                        .first()
-                        .map(|record| record.descriptor.effect_type.clone())
-                })
-                .unwrap_or_else(|| EffectType::from("")),
-            in_doubt: history.records.is_empty(),
-        };
-        let mut built =
-            Self::from_cursor_histories(recorded_flow_id.into(), vec![(cursor, history)]);
-        built.actions = Arc::new(super::RecordedActions::new(vec![action], HashMap::new()));
+        Self::from_cursor_histories_for_test(recorded_flow_id, vec![(cursor, history)])
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_cursor_histories_for_test(
+        recorded_flow_id: impl Into<RecordedFlowId>,
+        histories: Vec<(EffectCursor, EffectCursorHistory)>,
+    ) -> Result<Self, EffectError> {
+        let mut actions = Vec::new();
+        for (cursor, history) in &histories {
+            validate_cursor_history(cursor, history)?;
+            actions.push(super::RecordedAction::Effect {
+                cursor: cursor.clone(),
+                effect_type: history
+                    .attempts
+                    .first()
+                    .map(|started| started.effect_type.clone())
+                    .or_else(|| {
+                        history
+                            .records
+                            .first()
+                            .map(|record| record.descriptor.effect_type.clone())
+                    })
+                    .unwrap_or_else(|| EffectType::from("")),
+                in_doubt: history.records.is_empty(),
+            });
+        }
+        let mut built = Self::from_cursor_histories(recorded_flow_id.into(), histories);
+        built.actions = Arc::new(super::RecordedActions::new(actions, HashMap::new()));
         Ok(built)
     }
 

@@ -10,7 +10,9 @@
 use crate::messaging::DeliveredRecord;
 use crate::stages::common::supervision::flow_context_factory::make_flow_context;
 use crate::stages::observer::StageLifecyclePhase;
-use obzenflow_core::event::payloads::flow_control_payload::{EofKind, FlowControlPayload};
+use obzenflow_core::event::payloads::flow_control_payload::{
+    EofCause, EofKind, FlowControlPayload,
+};
 use obzenflow_core::event::provenance::FlowContext;
 use obzenflow_core::event::{ChainEventFactory, ChainPayload};
 use obzenflow_core::journal::Journal;
@@ -422,6 +424,14 @@ pub enum TransformState<H> {
     /// All events processed, EOF forwarded downstream
     Drained,
 
+    /// In a rebuild, a call of the stage reached the end of its recording. The
+    /// stage writes its truncated end and releases its inputs.
+    Holding,
+
+    /// In a rebuild, the stage holds an input whose call has no recorded outcome.
+    /// It wrote a truncated end and waits for the pipeline to cancel it.
+    Held,
+
     /// Unrecoverable error occurred
     Failed(String),
 
@@ -446,6 +456,8 @@ impl<H> Clone for TransformState<H> {
             Self::Draining => Self::Draining,
             Self::ClosingCycle => Self::ClosingCycle,
             Self::Drained => Self::Drained,
+            Self::Holding => Self::Holding,
+            Self::Held => Self::Held,
             Self::Failed(msg) => Self::Failed(msg.clone()),
             Self::_Phantom(_) => Self::_Phantom(PhantomData),
         }
@@ -468,6 +480,8 @@ impl<H> std::fmt::Debug for TransformState<H> {
             Self::Draining => write!(f, "Draining"),
             Self::ClosingCycle => write!(f, "ClosingCycle"),
             Self::Drained => write!(f, "Drained"),
+            Self::Holding => write!(f, "Holding"),
+            Self::Held => write!(f, "Held"),
             Self::Failed(msg) => write!(f, "Failed({msg:?})"),
             Self::_Phantom(_) => write!(f, "_Phantom"),
         }
@@ -490,6 +504,8 @@ impl<H: Send + Sync> PartialEq for TransformState<H> {
             (TransformState::Draining, TransformState::Draining) => true,
             (TransformState::ClosingCycle, TransformState::ClosingCycle) => true,
             (TransformState::Drained, TransformState::Drained) => true,
+            (TransformState::Holding, TransformState::Holding) => true,
+            (TransformState::Held, TransformState::Held) => true,
             (TransformState::Failed(a), TransformState::Failed(b)) => a == b,
             _ => false,
         }
@@ -514,7 +530,8 @@ impl<H> TransformState<H> {
         match self {
             Self::Initializing => Phase::Initializing,
             Self::Initialized => Phase::Initialized,
-            Self::Running => Phase::Active,
+            Self::Running | Self::Holding => Phase::Active,
+            Self::Held => Phase::Held,
             Self::Finalizing => Phase::Finalizing,
             Self::Failing(cause) => Phase::Failing(cause.clone()),
             Self::Cancelling(reason) => Phase::Cancelling(reason.clone()),
@@ -558,6 +575,12 @@ pub enum TransformEvent<H> {
     /// Every input from inside the cycle reached its end
     CycleClosed,
 
+    /// In a rebuild, a call of the stage has no recorded outcome.
+    RecordingEnded,
+
+    /// The held stage wrote its truncated end and released its inputs.
+    HoldSettled,
+
     /// Unrecoverable error occurred
     Error(String),
 
@@ -581,6 +604,8 @@ impl<H> Clone for TransformEvent<H> {
             Self::DrainComplete => Self::DrainComplete,
             Self::CycleDrained => Self::CycleDrained,
             Self::CycleClosed => Self::CycleClosed,
+            Self::RecordingEnded => Self::RecordingEnded,
+            Self::HoldSettled => Self::HoldSettled,
             Self::Error(msg) => Self::Error(msg.clone()),
             Self::_Phantom(_) => Self::_Phantom(PhantomData),
         }
@@ -602,6 +627,8 @@ impl<H> std::fmt::Debug for TransformEvent<H> {
             Self::DrainComplete => write!(f, "DrainComplete"),
             Self::CycleDrained => write!(f, "CycleDrained"),
             Self::CycleClosed => write!(f, "CycleClosed"),
+            Self::RecordingEnded => write!(f, "RecordingEnded"),
+            Self::HoldSettled => write!(f, "HoldSettled"),
             Self::Error(msg) => write!(f, "Error({msg:?})"),
             Self::_Phantom(_) => write!(f, "_Phantom"),
         }
@@ -622,14 +649,16 @@ impl<H: Send + Sync + 'static> crate::supervised_base::with_external_events::Ext
             Self::InitializationCompleted
             | Self::ActivationCompleted
             | Self::FinalizationCompleted
-            | Self::TerminationSettled => None,
+            | Self::TerminationSettled
+            | Self::HoldSettled => None,
             Self::Initialize
             | Self::Ready
             | Self::ReceivedEOF
             | Self::BeginDrain
             | Self::DrainComplete
             | Self::CycleDrained
-            | Self::CycleClosed => None,
+            | Self::CycleClosed
+            | Self::RecordingEnded => None,
             Self::_Phantom(_) => unreachable!("PhantomData variant"),
         })
     }
@@ -662,6 +691,10 @@ pub(crate) enum TransformAction<H> {
         message: String,
     },
 
+    TruncateEnd,
+
+    ReleaseInputs,
+
     /// Clean up all resources
     Cleanup,
 
@@ -683,6 +716,8 @@ impl<H> Clone for TransformAction<H> {
             Self::SendFailure { message } => Self::SendFailure {
                 message: message.clone(),
             },
+            Self::TruncateEnd => Self::TruncateEnd,
+            Self::ReleaseInputs => Self::ReleaseInputs,
             Self::Cleanup => Self::Cleanup,
             Self::_Phantom(_) => Self::_Phantom(PhantomData),
         }
@@ -700,6 +735,8 @@ impl<H> std::fmt::Debug for TransformAction<H> {
             Self::DrainHandler => write!(f, "DrainHandler"),
             Self::SendCompletion => write!(f, "SendCompletion"),
             Self::SendFailure { message } => write!(f, "SendFailure({message:?})"),
+            Self::TruncateEnd => write!(f, "TruncateEnd"),
+            Self::ReleaseInputs => write!(f, "ReleaseInputs"),
             Self::Cleanup => write!(f, "Cleanup"),
             Self::_Phantom(_) => write!(f, "_Phantom"),
         }
@@ -786,6 +823,8 @@ pub(crate) struct TransformResources<H: UnifiedTransformHandler> {
 
     /// Worst-wins join over the inputs' terminal EOF kinds (FLOWIP-095k).
     pub terminal_eof_kind: Option<EofKind>,
+
+    pub terminal_eof_cause: EofCause,
 
     /// Stage instrumentation for metrics tracking
     pub instrumentation: Arc<StageInstrumentation>,
@@ -1085,6 +1124,7 @@ impl<H: UnifiedTransformHandler + Send + Sync + 'static> TransformAction<H> {
 
                 if let ChainPayload::FlowControl(FlowControlPayload::Eof {
                     writer_id: ref mut eof_writer,
+                    cause,
                     writer_seq,
                     writer_seq_by_event_type: eof_writer_seq_by_event_type,
                     writer_seq_by_event_type_complete,
@@ -1094,6 +1134,7 @@ impl<H: UnifiedTransformHandler + Send + Sync + 'static> TransformAction<H> {
                 }) = &mut eof_event.payload
                 {
                     *eof_writer = Some(writer_id);
+                    *cause = ctx.terminal_eof_cause;
                     *writer_seq = Some(authored_writer_seq);
                     *eof_writer_seq_by_event_type = writer_seq_by_event_type.clone();
                     *writer_seq_by_event_type_complete = true;
@@ -1202,6 +1243,27 @@ impl<H: UnifiedTransformHandler + Send + Sync + 'static> TransformAction<H> {
                         )
                     },
                 );
+                Ok(())
+            }
+
+            TransformAction::TruncateEnd => {
+                ctx.terminal_eof_kind = Some(
+                    ctx.terminal_eof_kind
+                        .unwrap_or(EofKind::Natural)
+                        .worst(EofKind::Truncated),
+                );
+                tracing::info!(
+                    stage_name = %ctx.stage_name,
+                    "The stage {} holds an input whose call has no recorded outcome",
+                    ctx.stage_label()
+                );
+                Ok(())
+            }
+
+            TransformAction::ReleaseInputs => {
+                for reader in ctx.backpressure_readers.values() {
+                    reader.release();
+                }
                 Ok(())
             }
 

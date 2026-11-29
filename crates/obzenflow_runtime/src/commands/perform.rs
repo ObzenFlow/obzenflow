@@ -81,7 +81,7 @@ impl<F, In, R: CallRequest> PerformRequest<F, In, R> {
     ///
     /// ```
     /// # use obzenflow_runtime::commands::{perform, CallRequest};
-    /// # use obzenflow_runtime::effects::{DomainFacts, EffectContext, EffectError, Idempotent};
+    /// # use obzenflow_runtime::effects::{DomainFacts, EffectContext, EffectError, ExactlyOnceIdempotent};
     /// # use obzenflow_runtime::systems::Port;
     /// # #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
     /// # struct Ticket;
@@ -98,7 +98,7 @@ impl<F, In, R: CallRequest> PerformRequest<F, In, R> {
     /// # #[obzenflow_runtime::effects::__async_trait]
     /// # impl CallRequest for Read {
     /// #     const EFFECT_TYPE: &'static str = "doc.read";
-    /// #     type Safety = Idempotent;
+    /// #     type Guarantee = ExactlyOnceIdempotent;
     /// #     type Port = dyn TicketDesk;
     /// #     type Outcome = Ticket;
     /// #     type Records = DomainFacts;
@@ -240,7 +240,7 @@ where
 mod tests {
     use super::*;
     use crate::commands::effectful_transform_effects;
-    use crate::effects::{EffectError, EffectSafety, EffectSet};
+    use crate::effects::{EffectError, EffectGuarantee, EffectSet};
     use obzenflow_core::Outcome;
     use serde::{Deserialize, Serialize};
 
@@ -350,17 +350,17 @@ mod tests {
             <<Perform<fn(&Invoice) -> ChargeRequest, Invoice, ChargeRequest> as Command>::AllowedEffects as EffectSet>::effect_types(),
             ["perform_test.charge"],
         );
-        assert_eq!(declarations[0].safety(), EffectSafety::Idempotent);
+        assert_eq!(
+            declarations[0].guarantee(),
+            EffectGuarantee::ExactlyOnceIdempotent
+        );
     }
 
     #[test]
-    fn perform_at_least_once_preserves_safety() {
+    fn perform_at_least_once_preserves_guarantee() {
         let resend = perform(|_: &Invoice| ResendRequest).through(Port::to(Scripted));
         let declarations = effectful_transform_effects(&resend).expect("one declaration");
-        assert_eq!(
-            declarations[0].safety(),
-            EffectSafety::NonIdempotentAtLeastOnce
-        );
+        assert_eq!(declarations[0].guarantee(), EffectGuarantee::AtLeastOnce);
     }
 
     #[test]
