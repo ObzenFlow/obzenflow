@@ -283,6 +283,7 @@ enum Hold {
     AiCall(String),
     PartnerNotice(String),
     RegisterWrite(usize),
+    Entry(String),
     Ticket(String),
     Processor,
 }
@@ -498,6 +499,7 @@ fn build_flow(scenario: &Scenario, hold: Option<Hold>, web: WebOrders) -> FlowDe
             | Hold::AiCall(_)
             | Hold::PartnerNotice(_)
             | Hold::RegisterWrite(_)
+            | Hold::Entry(_)
             | Hold::Ticket(_)
             | Hold::Processor,
         )
@@ -7134,11 +7136,26 @@ mod csv_register {
     }
 
     #[derive(Clone, Debug)]
-    struct EntryYaml;
+    struct EntryYaml {
+        hold: Option<(String, PathBuf)>,
+    }
+
     impl YamlDecoder for EntryYaml {
         type Output = LedgerEntry;
         fn decode(&self, record: YamlRecord<'_>) -> Result<LedgerEntry, YamlDecodeError> {
-            record.deserialize()
+            let entry: LedgerEntry = record.deserialize()?;
+            if let Some((_, release)) = self
+                .hold
+                .as_ref()
+                .filter(|(held, _)| *held == entry.entry_id)
+            {
+                tokio::task::block_in_place(|| {
+                    while !release.exists() {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                });
+            }
+            Ok(entry)
         }
     }
 
@@ -7199,15 +7216,17 @@ mod csv_register {
             let write = self.writes.fetch_add(1, Ordering::SeqCst) + 1;
             if let Some((_, release)) = self.hold.as_ref().filter(|(ordinal, _)| *ordinal == write)
             {
-                while !release.exists() {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
+                tokio::task::block_in_place(|| {
+                    while !release.exists() {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                });
             }
         }
     }
 
-    fn entries_source(path: PathBuf) -> YamlSource<EntryYaml> {
-        YamlSource::builder(EntryYaml)
+    fn entries_source(path: PathBuf, hold: Option<(String, PathBuf)>) -> YamlSource<EntryYaml> {
+        YamlSource::builder(EntryYaml { hold })
             .path(path)
             .selection(YamlSelection::SequenceAt("/entries".into()))
             .batch_size(1)
@@ -7233,8 +7252,8 @@ mod csv_register {
     }
 
     pub(super) fn fan_in_flow(scenario: &Scenario, hold: Option<Hold>) -> FlowDefinition {
-        let left_input = entries_source(side_input(scenario, "left"));
-        let right_input = entries_source(side_input(scenario, "right"));
+        let left_input = entries_source(side_input(scenario, "left"), None);
+        let right_input = entries_source(side_input(scenario, "right"), None);
         let (register_csv, hold_after_write) = register_parts(scenario, hold);
         let journals = scenario.journals();
         FlowDefinition::materialize(move |_runtime_config| {
@@ -7257,7 +7276,11 @@ mod csv_register {
     }
 
     pub(super) fn build_flow(scenario: &Scenario, hold: Option<Hold>) -> FlowDefinition {
-        let entries_input = entries_source(input(scenario));
+        let entry_hold = match &hold {
+            Some(Hold::Entry(entry)) => Some((entry.clone(), scenario.release())),
+            _ => None,
+        };
+        let entries_input = entries_source(input(scenario), entry_hold);
         let (register_csv, hold_after_write) = register_parts(scenario, hold);
         let journals = scenario.journals();
         FlowDefinition::materialize(move |_runtime_config| {
@@ -8198,13 +8221,12 @@ mod csv_register {
     async fn rebuild_sigterm_prints_stopped_footer() {
         let scenario = fresh("rebuild_sigterm");
         let file = register_file(&scenario);
-        let config = scenario.root.join("held-register.toml");
+        let config = scenario.root.join("rebuild.toml");
         std::fs::write(
             &config,
             format!(
                 "[runtime.sink_batches.flow]\nsize = 1\nmax_wait_ms = 30000\n\n\
-                 [runtime.backpressure.flow]\nmode = \"enforce\"\nwindow = 1\n\
-                 stall_timeout_ms = 120000\n\n{ALLOW_REGISTER_REBUILD}"
+                 {ALLOW_REGISTER_REBUILD}"
             ),
         )
         .unwrap();
@@ -8215,15 +8237,23 @@ mod csv_register {
         let child = Child::spawn(
             &scenario,
             [rebuild(&recorded, &["register"]), config_args(&config)].concat(),
-            Some(Hold::RegisterWrite(1)),
+            Some(Hold::Entry(ENTRIES[1].into())),
         );
         let rebuilt = child.run().await;
-        until(&rebuilt, "first rebuilt row", |archive| {
-            archive.eof("entries").is_none()
-                && std::fs::read_to_string(&file).unwrap_or_default() == rows(&ENTRIES[..1])
+        until(&rebuilt, "first rebuilt row", |_| {
+            std::fs::read_to_string(&file).unwrap_or_default() == rows(&ENTRIES[..1])
         })
         .await;
         child.signal(Signal::Term);
+        until(&rebuilt, "stop admission", |archive| {
+            archive.system().any(|payload| {
+                matches!(
+                    payload,
+                    SystemPayload::PipelineLifecycle(PipelineLifecycleEvent::StopAdmitted { .. })
+                )
+            })
+        })
+        .await;
         std::fs::write(scenario.release(), b"").unwrap();
         let log = child.log.clone();
         assert!(child.exit().await.success(), "{}", log_tail(&log));
