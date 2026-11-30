@@ -575,6 +575,11 @@ mod tests {
             metrics_journals: None,
             stage_journals: vec![],
             system_journals: vec![],
+            run_journals: crate::pipeline::RunJournals {
+                flow_id: obzenflow_core::FlowId::new(),
+                stage_journals: Vec::new(),
+                system_journals: Vec::new(),
+            },
             ingress_evidence: None,
             source_phases: None,
             observations: Arc::new(ObservationRegistry::default()),

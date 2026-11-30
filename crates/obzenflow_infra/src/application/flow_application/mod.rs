@@ -30,6 +30,7 @@ use crate::web::host_config::{HostConfig, HostCorsConfig, HostCorsMode};
 use crate::web::surface_metrics::{HttpSurfaceMetricsCollector, HttpSurfaceMetricsEmitter};
 #[cfg(feature = "warp-server")]
 use crate::web::RuntimeInstanceId;
+use journal_health::JournalHealthSampler;
 use obzenflow_adapters::monitoring::MetricsReadModel;
 use obzenflow_core::ingress::HostedIngressBindingSlot;
 use obzenflow_core::journal::factory::CurrentRunLocator;
@@ -127,6 +128,7 @@ struct HostLifecycle {
     shutdown: watch::Sender<bool>,
 }
 
+mod journal_health;
 #[cfg(all(test, feature = "warp-server"))]
 mod tests;
 
@@ -988,11 +990,19 @@ impl FlowApplication {
 
             if let Some(exporter) = metrics_exporter.clone() {
                 let liveness = flow_handle.liveness_snapshots();
-                Self::publish_infra_snapshot(&exporter, liveness.as_ref());
+                let effective = flow_handle
+                    .flow_effective_config()
+                    .map(|effective| effective.as_ref());
+                let journals = JournalHealthSampler::new(
+                    flow_handle.run_journals(),
+                    journal_health::journal_sync(flow_handle.run_substrate(), effective),
+                );
+                Self::publish_infra_snapshot(&exporter, liveness.as_ref(), &journals);
                 let collector = Self::spawn_infra_metrics_collector(
                     exporter,
                     liveness,
-                    config.runtime.surface_metrics_interval,
+                    journals,
+                    journal_health::export_interval(effective),
                 );
                 application.metrics_collector = Some(ApplicationTask(collector));
             }
@@ -1441,8 +1451,12 @@ impl FlowApplication {
 
     fn build_infra_snapshot(
         liveness_snapshots: Option<&LivenessSnapshots>,
+        journals: &JournalHealthSampler,
     ) -> InfraMetricsSnapshot {
-        let mut snapshot = InfraMetricsSnapshot::default();
+        let mut snapshot = InfraMetricsSnapshot {
+            journal_metrics: journals.sample(),
+            ..InfraMetricsSnapshot::default()
+        };
         if let Some(liveness_snapshots) = liveness_snapshots {
             liveness_snapshots.with_read(|guard| {
                 for (stage_id, stage) in guard.iter() {
@@ -1478,21 +1492,23 @@ impl FlowApplication {
     fn publish_infra_snapshot(
         exporter: &Arc<dyn MetricsSnapshotExporter>,
         liveness_snapshots: Option<&LivenessSnapshots>,
+        journals: &JournalHealthSampler,
     ) {
-        let snapshot = Self::build_infra_snapshot(liveness_snapshots);
+        let snapshot = Self::build_infra_snapshot(liveness_snapshots, journals);
         exporter.publish_infra_snapshot(snapshot);
     }
 
     fn spawn_infra_metrics_collector(
         exporter: Arc<dyn MetricsSnapshotExporter>,
         liveness_snapshots: Option<LivenessSnapshots>,
+        journals: JournalHealthSampler,
         interval: Duration,
     ) -> JoinHandle<()> {
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval);
             loop {
                 ticker.tick().await;
-                let snapshot = Self::build_infra_snapshot(liveness_snapshots.as_ref());
+                let snapshot = Self::build_infra_snapshot(liveness_snapshots.as_ref(), &journals);
                 exporter.publish_infra_snapshot(snapshot);
             }
         })

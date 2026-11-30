@@ -9,6 +9,7 @@ use obzenflow_core::event::chain_event::{ChainEvent, ChainEventFactory};
 use obzenflow_core::id::{JournalId, StageId};
 use obzenflow_core::journal::journal_owner::JournalOwner;
 use obzenflow_core::journal::{Journal, JournalConfig, ObservabilityPolicy};
+use obzenflow_core::metrics::JournalWriteHealth;
 use obzenflow_core::{FlowId, WriterId};
 use tokio::sync::Barrier;
 
@@ -58,11 +59,12 @@ fn ordinary_reader_lock_wait_leaves_blocking_worker_available_for_append() {
                     journal
                         .append_records("reports", vec![make_report(), make_report()], &frontier)
                         .await
+                        .map(|frame| frame.records)
                 } else {
                     journal
                         .append_record(make_report(), &frontier)
                         .await
-                        .map(|row| vec![row])
+                        .map(|frame| frame.records)
                 }
             });
             assert!(futures::poll!(append.as_mut()).is_pending());
@@ -358,13 +360,18 @@ async fn confirmed_observation_prefix_does_not_cross_an_indeterminate_frame() {
     let complete_frame = crate::journal::disk::log_record::serialize_record(&uncertain).unwrap();
     let failing = first.clone();
     // Retain a complete frame, then panic before commitment bookkeeping.
-    let result = retain_commit::<()>(first.poisoned.clone(), async move {
-        let _guard = failing.read_write_lock.write().await;
-        let mut file = failing.write_file.lock().unwrap();
-        FrameSink::write_all(&mut *file, &complete_frame).unwrap();
-        FrameSink::sync(&mut *file).unwrap();
-        panic!("commit bookkeeping fault after complete frame write");
-    })
+    let result = retain_commit::<obzenflow_core::event::ChainPayload>(
+        first.poisoned.clone(),
+        first.health.clone(),
+        1,
+        async move {
+            let _guard = failing.read_write_lock.write().await;
+            let mut file = failing.write_file.lock().unwrap();
+            FrameSink::write_all(&mut *file, &complete_frame).unwrap();
+            FrameSink::sync(&mut *file).unwrap();
+            panic!("commit bookkeeping fault after complete frame write");
+        },
+    )
     .await;
     assert!(matches!(
         result,
@@ -790,4 +797,295 @@ async fn poisoned_journal_rejects_appends() {
     );
 
     std::fs::remove_dir_all(&test_dir).unwrap();
+}
+
+fn health_journal(path: &std::path::Path, stage: StageId) -> DiskJournal<ChainEvent> {
+    DiskJournal::with_owner(
+        path.to_owned(),
+        JournalOwner::stage(stage),
+        JournalSync::Off,
+    )
+    .unwrap()
+}
+
+fn settled(health: &JournalWriteHealth) -> u64 {
+    health.committed_appends + health.failed_appends + health.indeterminate_appends
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disk_append_waiter_dropped_records_committed() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("dropped.log");
+    let stage = StageId::new();
+    let journal = health_journal(&path, stage);
+    let index_guard = journal.index.write().await;
+    let pending = journal.clone();
+    let mut receipt = Box::pin(async move {
+        pending
+            .append(
+                crate::journal::observability::tests::event(stage, 1),
+                Default::default(),
+            )
+            .await
+    });
+    assert!(futures::poll!(receipt.as_mut()).is_pending());
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while std::fs::metadata(&path).unwrap().len() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(receipt);
+    assert_eq!(settled(&journal.write_health().unwrap()), 0);
+    drop(index_guard);
+    let health = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let health = journal.write_health().unwrap();
+            if settled(&health) > 0 {
+                return health;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(health.committed_appends, 1);
+    assert_eq!(settled(&health), 1);
+    assert_eq!(health.committed_records, 1);
+    assert_eq!(
+        health.committed_frame_bytes,
+        Some(std::fs::metadata(&path).unwrap().len())
+    );
+    assert_eq!(journal.committed_position().await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn disk_append_unwritable_file_records_indeterminate() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("unwritable.log");
+    let stage = StageId::new();
+    let journal = health_journal(&path, stage);
+    journal
+        .append(
+            crate::journal::observability::tests::event(stage, 1),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let committed_end = std::fs::metadata(&path).unwrap().len();
+    *journal.write_file.lock().unwrap() = StdFile::open(&path).unwrap();
+    let failed = journal
+        .append(
+            crate::journal::observability::tests::event(stage, 2),
+            Default::default(),
+        )
+        .await;
+    assert!(matches!(
+        failed,
+        Err(JournalError::CommitIndeterminate { .. })
+    ));
+    let health = journal.write_health().unwrap();
+    assert_eq!(health.committed_appends, 1);
+    assert_eq!(health.indeterminate_appends, 1);
+    assert_eq!(health.failed_appends, 0);
+    assert_eq!(health.committed_records, 1);
+    assert_eq!(health.committed_frame_bytes, Some(committed_end));
+    assert_eq!(health.appended_frame_bytes, Some(committed_end));
+}
+
+#[tokio::test]
+async fn disk_append_poisoned_journal_records_failed() {
+    let directory = tempfile::tempdir().unwrap();
+    let stage = StageId::new();
+    let journal = health_journal(&directory.path().join("poisoned.log"), stage);
+    journal.poisoned.store(true, Ordering::SeqCst);
+    let refused = journal
+        .append_group(
+            "refused",
+            vec![
+                crate::journal::observability::tests::event(stage, 1),
+                crate::journal::observability::tests::event(stage, 2),
+            ],
+            Default::default(),
+        )
+        .await;
+    assert!(matches!(refused, Err(JournalError::Implementation { .. })));
+    let health = journal.write_health().unwrap();
+    assert_eq!(health.failed_appends, 1);
+    assert_eq!(settled(&health), 1);
+    assert_eq!(health.committed_records, 0);
+    assert_eq!(health.append_duration_buckets.iter().sum::<u64>(), 1);
+}
+
+#[tokio::test]
+async fn retain_commit_panic_records_indeterminate() {
+    let directory = tempfile::tempdir().unwrap();
+    let stage = StageId::new();
+    let journal = health_journal(&directory.path().join("panic.log"), stage);
+    let result = retain_commit::<obzenflow_core::event::ChainPayload>(
+        journal.poisoned.clone(),
+        journal.health.clone(),
+        2,
+        async { panic!("commit task fault") },
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(JournalError::CommitIndeterminate { .. })
+    ));
+    assert!(journal.poisoned.load(Ordering::SeqCst));
+    let health = journal.write_health().unwrap();
+    assert_eq!(health.indeterminate_appends, 1);
+    assert_eq!(settled(&health), 1);
+    assert_eq!(health.committed_records, 0);
+    assert_eq!(health.appended_records, 0);
+    assert_eq!(health.committed_frame_bytes, Some(0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_commit_duration_includes_storage_delay() {
+    use obzenflow_core::time::MetricsDuration;
+    use std::time::Duration;
+
+    let directory = tempfile::tempdir().unwrap();
+    let stage = StageId::new();
+    let journal = health_journal(&directory.path().join("held.log"), stage);
+    let credit_wait = Duration::from_millis(100);
+    tokio::time::sleep(credit_wait).await;
+    journal
+        .append(
+            crate::journal::observability::tests::event(stage, 1),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let after_wait = journal.write_health().unwrap();
+    assert!(after_wait.append_duration_sum < MetricsDuration::from_std(credit_wait));
+
+    let storage_delay = Duration::from_millis(60);
+    let read_guard = journal.read_write_lock.read().await;
+    let mut append = Box::pin(journal.append(
+        crate::journal::observability::tests::event(stage, 2),
+        Default::default(),
+    ));
+    assert!(futures::poll!(append.as_mut()).is_pending());
+    tokio::time::sleep(storage_delay).await;
+    drop(read_guard);
+    append.await.unwrap();
+    let health = journal.write_health().unwrap();
+    assert_eq!(health.committed_appends, 2);
+    let held_duration = health.append_duration_sum - after_wait.append_duration_sum;
+    assert!(held_duration >= MetricsDuration::from_std(storage_delay));
+    let held_bucket = health
+        .append_duration_buckets
+        .iter()
+        .zip(after_wait.append_duration_buckets)
+        .position(|(now, before)| *now > before)
+        .unwrap();
+    assert!(
+        JournalWriteHealth::DURATION_BOUNDS[held_bucket]
+            >= MetricsDuration::from_std(storage_delay)
+    );
+}
+
+#[tokio::test]
+async fn reopened_writer_returns_zero_counters() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("reopened.log");
+    let stage = StageId::new();
+    let journal = health_journal(&path, stage);
+    journal
+        .append_group(
+            "first",
+            vec![
+                crate::journal::observability::tests::event(stage, 1),
+                crate::journal::observability::tests::event(stage, 2),
+            ],
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    journal
+        .append(
+            crate::journal::observability::tests::event(stage, 3),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    drop(journal);
+    let reopened = health_journal(&path, stage);
+    assert_eq!(
+        reopened.write_health().unwrap(),
+        JournalWriteHealth {
+            committed_records: 3,
+            committed_frame_bytes: Some(std::fs::metadata(&path).unwrap().len()),
+            appended_frame_bytes: Some(0),
+            ..JournalWriteHealth::default()
+        }
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disk_sample_during_appends_matches_outcomes() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("sampled.log");
+    let stage = StageId::new();
+    let journal = health_journal(&path, stage);
+    for seq in 1..=2 {
+        journal
+            .append(
+                crate::journal::observability::tests::event(stage, seq),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+    }
+    drop(journal);
+    let recovered_bytes = std::fs::metadata(&path).unwrap().len();
+    let journal = health_journal(&path, stage);
+    let writers: Vec<_> = (0..4)
+        .map(|writer| {
+            let journal = journal.clone();
+            tokio::spawn(async move {
+                for seq in 0..25 {
+                    journal
+                        .append(
+                            crate::journal::observability::tests::event(stage, 100 * writer + seq),
+                            Default::default(),
+                        )
+                        .await
+                        .unwrap();
+                }
+            })
+        })
+        .collect();
+    let mut samples = 0;
+    while writers.iter().any(|writer| !writer.is_finished()) {
+        let health = journal.write_health().unwrap();
+        assert_eq!(health.committed_records - health.appended_records, 2);
+        assert_eq!(
+            health.committed_frame_bytes.unwrap() - health.appended_frame_bytes.unwrap(),
+            recovered_bytes
+        );
+        assert_eq!(health.appended_records, health.committed_appends);
+        assert_eq!(
+            health.append_duration_buckets.iter().sum::<u64>(),
+            settled(&health)
+        );
+        samples += 1;
+        tokio::task::yield_now().await;
+    }
+    for writer in writers {
+        writer.await.unwrap();
+    }
+    let health = journal.write_health().unwrap();
+    assert!(samples > 0);
+    assert_eq!(health.committed_appends, 100);
+    assert_eq!(health.committed_records, 102);
+    assert_eq!(
+        health.committed_frame_bytes,
+        Some(std::fs::metadata(&path).unwrap().len())
+    );
+    assert_eq!(journal.committed_position().await.unwrap(), 102);
 }

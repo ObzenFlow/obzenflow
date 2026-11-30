@@ -7,9 +7,10 @@
 use crate::monitoring::read_model::MetricsReadView;
 use obzenflow_core::event::provenance::RetryCallOutcome;
 use obzenflow_core::event::status::processing_status::ErrorKind;
+use obzenflow_core::journal::read::{RunJournal, RunJournalKind};
 use obzenflow_core::metrics::{
     AppMetricsSnapshot, ContractMetricEdgeKey, ControlUnit, HistogramSnapshot,
-    InfraMetricsSnapshot, StageMetadata,
+    InfraMetricsSnapshot, JournalMetricsSnapshot, JournalWriteHealth, StageMetadata,
 };
 use obzenflow_core::{FlowId, StageId, StageKey};
 use std::error::Error;
@@ -2344,68 +2345,7 @@ impl PrometheusProjection {
         output: &mut String,
         snapshot: &InfraMetricsSnapshot,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        // Journal metrics
-        let journal = &snapshot.journal_metrics;
-
-        writeln!(
-            output,
-            "# HELP obzenflow_journal_writes_total Total number of journal write operations"
-        )?;
-        writeln!(output, "# TYPE obzenflow_journal_writes_total counter")?;
-        writeln!(
-            output,
-            "obzenflow_journal_writes_total {}",
-            journal.writes_total
-        )?;
-        writeln!(output)?;
-
-        writeln!(
-            output,
-            "# HELP obzenflow_journal_bytes_written_total Total bytes written to journal"
-        )?;
-        writeln!(
-            output,
-            "# TYPE obzenflow_journal_bytes_written_total counter"
-        )?;
-        writeln!(
-            output,
-            "obzenflow_journal_bytes_written_total {}",
-            journal.bytes_written
-        )?;
-        writeln!(output)?;
-
-        writeln!(
-            output,
-            "# HELP obzenflow_journal_throughput_events_per_second Current journal throughput"
-        )?;
-        writeln!(
-            output,
-            "# TYPE obzenflow_journal_throughput_events_per_second gauge"
-        )?;
-        writeln!(
-            output,
-            "obzenflow_journal_throughput_events_per_second {}",
-            journal.throughput
-        )?;
-        writeln!(output)?;
-
-        // Journal write latency histogram
-        writeln!(
-            output,
-            "# HELP obzenflow_journal_write_duration_seconds Journal write latency in seconds"
-        )?;
-        writeln!(
-            output,
-            "# TYPE obzenflow_journal_write_duration_seconds histogram"
-        )?;
-        self.render_histogram(
-            output,
-            "obzenflow_journal_write_duration_seconds",
-            &[],
-            &journal.write_latency,
-            0.000001, // Convert microseconds to seconds
-        )?;
-        writeln!(output)?;
+        self.render_journal_metrics(output, &snapshot.journal_metrics)?;
 
         // Stage infrastructure metrics
         if !snapshot.stage_metrics.is_empty() {
@@ -2487,6 +2427,202 @@ impl PrometheusProjection {
         Ok(())
     }
 
+    fn render_journal_metrics(
+        &self,
+        output: &mut String,
+        snapshot: &JournalMetricsSnapshot,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let Some(flow_id) = snapshot.flow_id else {
+            return Ok(());
+        };
+        let mut journals: Vec<(&RunJournal, &JournalWriteHealth)> = snapshot
+            .run_journals
+            .iter()
+            .filter_map(|journal| Some((journal, snapshot.journals.get(&journal.id)?)))
+            .collect();
+        if journals.is_empty() {
+            return Ok(());
+        }
+        journals.sort_by_key(|(journal, _)| journal.id);
+        let flow_id = escape_label(&flow_id.to_string());
+        let labels = |journal: &RunJournal| {
+            format!(
+                "flow_id=\"{flow_id}\",journal_id=\"{}\"",
+                escape_label(&journal.id.to_string())
+            )
+        };
+
+        writeln!(
+            output,
+            "# HELP obzenflow_journal_info The identity and the role of a journal. The value is always 1."
+        )?;
+        writeln!(output, "# TYPE obzenflow_journal_info gauge")?;
+        for (journal, _) in &journals {
+            let mut info = format!(
+                "{},kind=\"{}\"",
+                labels(journal),
+                journal_kind_label(journal.kind)
+            );
+            if let Some(stage) = &journal.stage {
+                write!(
+                    info,
+                    ",stage_id=\"{}\"",
+                    escape_label(&stage.id.to_string())
+                )?;
+            }
+            if let Some(sync) = &snapshot.sync {
+                write!(info, ",sync=\"{}\"", escape_label(sync))?;
+            }
+            writeln!(output, "obzenflow_journal_info{{{info}}} 1")?;
+        }
+        writeln!(output)?;
+
+        writeln!(
+            output,
+            "# HELP obzenflow_journal_committed_records The number of committed records in a journal. This number includes the records that recovery found."
+        )?;
+        writeln!(output, "# TYPE obzenflow_journal_committed_records gauge")?;
+        for (journal, health) in &journals {
+            writeln!(
+                output,
+                "obzenflow_journal_committed_records{{{}}} {}",
+                labels(journal),
+                health.committed_records
+            )?;
+        }
+        writeln!(output)?;
+
+        if journals
+            .iter()
+            .any(|(_, health)| health.committed_frame_bytes.is_some())
+        {
+            writeln!(
+                output,
+                "# HELP obzenflow_journal_committed_frame_bytes The length in bytes of the committed frames of a disk journal."
+            )?;
+            writeln!(
+                output,
+                "# TYPE obzenflow_journal_committed_frame_bytes gauge"
+            )?;
+            for (journal, health) in &journals {
+                if let Some(bytes) = health.committed_frame_bytes {
+                    writeln!(
+                        output,
+                        "obzenflow_journal_committed_frame_bytes{{{}}} {bytes}",
+                        labels(journal)
+                    )?;
+                }
+            }
+            writeln!(output)?;
+        }
+
+        writeln!(
+            output,
+            "# HELP obzenflow_journal_appends_total The number of settled appends after the writer opened, for each outcome."
+        )?;
+        writeln!(output, "# TYPE obzenflow_journal_appends_total counter")?;
+        for (journal, health) in &journals {
+            for (outcome, total) in [
+                ("committed", health.committed_appends),
+                ("failed", health.failed_appends),
+                ("indeterminate", health.indeterminate_appends),
+            ] {
+                writeln!(
+                    output,
+                    "obzenflow_journal_appends_total{{{},outcome=\"{outcome}\"}} {total}",
+                    labels(journal)
+                )?;
+            }
+        }
+        writeln!(output)?;
+
+        writeln!(
+            output,
+            "# HELP obzenflow_journal_appended_records_total The number of records that committed appends added after the writer opened."
+        )?;
+        writeln!(
+            output,
+            "# TYPE obzenflow_journal_appended_records_total counter"
+        )?;
+        for (journal, health) in &journals {
+            writeln!(
+                output,
+                "obzenflow_journal_appended_records_total{{{}}} {}",
+                labels(journal),
+                health.appended_records
+            )?;
+        }
+        writeln!(output)?;
+
+        if journals
+            .iter()
+            .any(|(_, health)| health.appended_frame_bytes.is_some())
+        {
+            writeln!(
+                output,
+                "# HELP obzenflow_journal_appended_frame_bytes_total The number of frame bytes that committed appends added to a disk journal after the writer opened."
+            )?;
+            writeln!(
+                output,
+                "# TYPE obzenflow_journal_appended_frame_bytes_total counter"
+            )?;
+            for (journal, health) in &journals {
+                if let Some(bytes) = health.appended_frame_bytes {
+                    writeln!(
+                        output,
+                        "obzenflow_journal_appended_frame_bytes_total{{{}}} {bytes}",
+                        labels(journal)
+                    )?;
+                }
+            }
+            writeln!(output)?;
+        }
+
+        writeln!(
+            output,
+            "# HELP obzenflow_journal_append_duration_seconds The time in seconds from the start of a settled append to its storage result."
+        )?;
+        writeln!(
+            output,
+            "# TYPE obzenflow_journal_append_duration_seconds histogram"
+        )?;
+        for (journal, health) in &journals {
+            let labels = labels(journal);
+            let mut cumulative = 0u64;
+            for (bound, count) in JournalWriteHealth::DURATION_BOUNDS
+                .iter()
+                .zip(health.append_duration_buckets)
+            {
+                cumulative = cumulative.saturating_add(count);
+                writeln!(
+                    output,
+                    "obzenflow_journal_append_duration_seconds_bucket{{{labels},le=\"{}\"}} {cumulative}",
+                    bound.as_secs_f64()
+                )?;
+            }
+            let settled = health
+                .committed_appends
+                .saturating_add(health.failed_appends)
+                .saturating_add(health.indeterminate_appends);
+            writeln!(
+                output,
+                "obzenflow_journal_append_duration_seconds_bucket{{{labels},le=\"+Inf\"}} {settled}"
+            )?;
+            writeln!(
+                output,
+                "obzenflow_journal_append_duration_seconds_sum{{{labels}}} {}",
+                health.append_duration_sum.as_secs_f64()
+            )?;
+            writeln!(
+                output,
+                "obzenflow_journal_append_duration_seconds_count{{{labels}}} {settled}"
+            )?;
+        }
+        writeln!(output)?;
+
+        Ok(())
+    }
+
     /// Render a histogram in Prometheus format
     fn render_histogram(
         &self,
@@ -2550,6 +2686,16 @@ impl PrometheusProjection {
         )?;
 
         Ok(())
+    }
+}
+
+fn journal_kind_label(kind: RunJournalKind) -> &'static str {
+    match kind {
+        RunJournalKind::System => "system",
+        RunJournalKind::MetricsCoordination => "metrics_coordination",
+        RunJournalKind::MetricsExport => "metrics_export",
+        RunJournalKind::Data => "data",
+        RunJournalKind::Error => "error",
     }
 }
 
@@ -3543,5 +3689,116 @@ mod tests {
         assert!(!output.contains("obzenflow_composite_events_in_total"));
         assert!(!output.contains("obzenflow_composite_errors_total"));
         assert!(!output.contains("obzenflow_composite_boundary_latency_ms"));
+    }
+
+    struct RenderedJournal {
+        output: String,
+        series: String,
+        info: String,
+    }
+
+    fn render_journal(sync: Option<&str>, health: JournalWriteHealth) -> RenderedJournal {
+        let flow_id = FlowId::new();
+        let stage_id = StageId::new();
+        let journal = RunJournal {
+            id: obzenflow_core::id::JournalId::new(),
+            kind: RunJournalKind::Data,
+            stage: Some(obzenflow_core::journal::read::RunStage {
+                key: "authorize_payment".into(),
+                id: stage_id,
+                stage_type: obzenflow_core::event::context::StageType::Transform,
+                is_effectful: true,
+            }),
+        };
+        let snapshot = InfraMetricsSnapshot {
+            journal_metrics: JournalMetricsSnapshot {
+                flow_id: Some(flow_id),
+                run_journals: vec![journal.clone()],
+                journals: HashMap::from([(journal.id, health)]),
+                sync: sync.map(str::to_owned),
+            },
+            ..InfraMetricsSnapshot::default()
+        };
+        let view = MetricsReadView {
+            infra: Some(std::sync::Arc::new(snapshot)),
+            ..Default::default()
+        };
+        let identity = format!("flow_id=\"{flow_id}\",journal_id=\"{}\"", journal.id);
+        RenderedJournal {
+            output: PrometheusProjection::new().render(&view).unwrap(),
+            info: format!(
+                "obzenflow_journal_info{{{identity},kind=\"data\",stage_id=\"{stage_id}\""
+            ),
+            series: identity,
+        }
+    }
+
+    #[test]
+    fn histogram_with_slow_append_renders_cumulative() {
+        let mut buckets = [0; 10];
+        buckets[0] = 1;
+        buckets[2] = 2;
+        let health = JournalWriteHealth {
+            committed_records: 7,
+            committed_appends: 3,
+            failed_appends: 1,
+            appended_records: 3,
+            append_duration_buckets: buckets,
+            append_duration_sum: obzenflow_core::time::MetricsDuration::from_millis(6_001),
+            ..JournalWriteHealth::default()
+        };
+        let RenderedJournal { output, series, .. } = render_journal(None, health);
+        let name = "obzenflow_journal_append_duration_seconds";
+        for (le, count) in [
+            ("0.0001", 1),
+            ("0.0005", 1),
+            ("0.001", 3),
+            ("0.005", 3),
+            ("0.01", 3),
+            ("0.05", 3),
+            ("0.1", 3),
+            ("0.5", 3),
+            ("1", 3),
+            ("5", 3),
+            ("+Inf", 4),
+        ] {
+            let line = format!("{name}_bucket{{{series},le=\"{le}\"}} {count}");
+            assert!(output.contains(&line), "{line}\n{output}");
+        }
+        assert!(output.contains(&format!("{name}_count{{{series}}} 4")));
+        assert!(output.contains(&format!("{name}_sum{{{series}}} 6.001")));
+        assert!(output.contains(&format!(
+            "obzenflow_journal_appends_total{{{series},outcome=\"failed\"}} 1"
+        )));
+        assert!(output.contains(&format!(
+            "obzenflow_journal_committed_records{{{series}}} 7"
+        )));
+        assert!(!output.contains("obzenflow_journal_committed_frame_bytes"));
+        for retired in [
+            "obzenflow_journal_writes_total",
+            "obzenflow_journal_bytes_written_total",
+            "obzenflow_journal_throughput_events_per_second",
+            "obzenflow_journal_write_duration_seconds",
+        ] {
+            assert!(!output.contains(retired), "{retired}");
+        }
+    }
+
+    #[test]
+    fn journal_info_absent_sync_omits_label() {
+        let RenderedJournal { output, info, .. } =
+            render_journal(None, JournalWriteHealth::default());
+        assert!(output.contains(&format!("{info}}} 1")), "{info}\n{output}");
+        assert!(!output.contains("sync="));
+    }
+
+    #[test]
+    fn journal_info_configured_sync_renders_token() {
+        let RenderedJournal { output, info, .. } =
+            render_journal(Some("off"), JournalWriteHealth::default());
+        assert!(
+            output.contains(&format!("{info},sync=\"off\"}} 1")),
+            "{info}\n{output}"
+        );
     }
 }

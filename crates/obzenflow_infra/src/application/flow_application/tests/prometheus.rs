@@ -5,8 +5,9 @@
 use super::*;
 use obzenflow_core::event::payloads::execution_payload::{ExecutionPayload, StageLifecycleFact};
 use obzenflow_core::event::ChainPayload;
+use obzenflow_core::journal::read::RunJournalKind;
 use obzenflow_core::journal::Journal;
-use obzenflow_core::{ChainEvent, StageId};
+use obzenflow_core::{ChainEvent, JournalId, StageId};
 use std::net::SocketAddr;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -211,6 +212,63 @@ enabled = true
             series(&response, "obzenflow_events_emitted_total", &label),
             Some(emitted),
             "{stage}: {response}"
+        );
+    }
+
+    let run = flow.run_journals();
+    let mut stage_records = Vec::new();
+    for (role, journal) in &run.stage_journals {
+        let records = journal.read_all_unordered().await.unwrap().len() as u64;
+        stage_records.push((role.clone(), records));
+    }
+    let committed = |response: &str, journal: &JournalId| {
+        series(
+            response,
+            "obzenflow_journal_committed_records",
+            &format!("journal_id=\"{journal}\""),
+        )
+    };
+    let response = scrape_until(address, |response| {
+        stage_records
+            .iter()
+            .all(|(role, records)| committed(response, &role.id) == Some(*records))
+    })
+    .await;
+    let flow_id = run.flow_id;
+    for (role, _) in &stage_records {
+        let kind = match role.kind {
+            RunJournalKind::Data => "data",
+            RunJournalKind::Error => "error",
+            other => panic!("{other:?} is not a stage journal"),
+        };
+        let stage = role.stage.as_ref().expect("a stage journal has its stage");
+        let info = format!(
+            "obzenflow_journal_info{{flow_id=\"{flow_id}\",journal_id=\"{}\",kind=\"{kind}\",stage_id=\"{}\"}} 1",
+            role.id, stage.id
+        );
+        assert!(response.contains(&info), "{info}: {response}");
+    }
+    for (role, _) in &run.system_journals {
+        assert!(
+            committed(&response, &role.id).is_some(),
+            "{role:?}: {response}"
+        );
+    }
+    assert!(!response.contains("sync="), "{response}");
+    for retired in [
+        "obzenflow_journal_writes_total",
+        "obzenflow_journal_bytes_written_total",
+        "obzenflow_journal_throughput_events_per_second",
+        "obzenflow_journal_write_duration_seconds",
+    ] {
+        assert!(!response.contains(retired), "{retired}: {response}");
+    }
+    scrape(address).await;
+    for ((_, journal), (role, records)) in run.stage_journals.iter().zip(&stage_records) {
+        assert_eq!(
+            journal.read_all_unordered().await.unwrap().len() as u64,
+            *records,
+            "{role:?}"
         );
     }
 

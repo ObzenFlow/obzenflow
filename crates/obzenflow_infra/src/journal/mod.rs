@@ -6,6 +6,7 @@
 //!
 //! This module provides concrete implementations of the core Journal trait
 
+mod append_health;
 pub mod disk;
 pub mod factory;
 pub mod memory;

@@ -9,7 +9,7 @@
 
 use super::{
     fsm::{PipelineContext, PipelineFsmEvent, PipelineFsmState},
-    handle::{FlowHandle, FlowHandleExtras},
+    handle::{FlowHandle, FlowHandleExtras, RunJournals},
     metrics::prepare_metrics,
     supervisor::PipelineSupervisor,
     PipelineState,
@@ -28,6 +28,7 @@ use obzenflow_core::event::vocabulary::supervisor::PIPELINE_NAME;
 use obzenflow_core::event::{ChainEvent, SystemEvent, WriterId};
 use obzenflow_core::id::{FlowId, SystemId};
 use obzenflow_core::journal::factory::RunSubstrateState;
+use obzenflow_core::journal::read::{RunJournal, RunJournalKind, RunStage};
 use obzenflow_core::journal::Journal;
 use obzenflow_core::metrics::MetricsSnapshotExporter;
 use obzenflow_core::{StageId, TransportContract};
@@ -38,6 +39,49 @@ use std::{
 };
 
 type StageJournalList = Vec<(StageId, Arc<dyn Journal<ChainEvent>>)>;
+
+fn run_journals(
+    flow_id: FlowId,
+    system_journal: &Arc<dyn Journal<SystemEvent>>,
+    metrics_journals: Option<&crate::metrics::builder::MetricsJournals>,
+    stage_journals: [(RunJournalKind, &StageJournalList); 2],
+    stages: &[RunStage],
+) -> RunJournals {
+    let system = |kind, journal: &Arc<dyn Journal<SystemEvent>>| {
+        let role = RunJournal {
+            id: *journal.id(),
+            kind,
+            stage: None,
+        };
+        (role, journal.clone())
+    };
+    let mut system_journals = vec![system(RunJournalKind::System, system_journal)];
+    if let Some(metrics) = metrics_journals {
+        system_journals.push(system(
+            RunJournalKind::MetricsCoordination,
+            &metrics.coordination,
+        ));
+        system_journals.push(system(RunJournalKind::MetricsExport, &metrics.export));
+    }
+    let stage_journals = stage_journals
+        .into_iter()
+        .flat_map(|(kind, journals)| {
+            journals.iter().map(move |(stage_id, journal)| {
+                let role = RunJournal {
+                    id: *journal.id(),
+                    kind,
+                    stage: stages.iter().find(|stage| stage.id == *stage_id).cloned(),
+                };
+                (role, journal.clone())
+            })
+        })
+        .collect();
+    RunJournals {
+        flow_id,
+        stage_journals,
+        system_journals,
+    }
+}
 
 fn derive_expected_contract_keys(topology: &Topology, feed_plan: &FeedPlan) -> HashSet<FeedKey> {
     let mut keys: HashSet<FeedKey> = feed_plan
@@ -93,6 +137,7 @@ pub struct PipelineBuilder {
     metrics_journals: Option<crate::metrics::builder::MetricsJournals>,
     stage_journals: Option<StageJournalList>,
     error_journals: Option<StageJournalList>,
+    run_stages: Vec<RunStage>,
     flow_name: Option<String>,
     contract_attachments: Option<HashMap<(StageId, StageId), Vec<String>>>,
     backpressure_registry: Option<Arc<BackpressureRegistry>>,
@@ -156,6 +201,7 @@ impl PipelineBuilder {
             metrics_journals: None,
             stage_journals: None,
             error_journals: None,
+            run_stages: Vec::new(),
             flow_name: None,
             contract_attachments: None,
             backpressure_registry: None,
@@ -223,6 +269,13 @@ impl PipelineBuilder {
     /// Add error journals for error sink
     pub fn with_error_journals(mut self, journals: StageJournalList) -> Self {
         self.error_journals = Some(journals);
+        self
+    }
+
+    /// Attach the key, type and effectful flag of each stage, which the journal
+    /// inventory of the run gives the data and error journals of that stage.
+    pub fn with_run_stages(mut self, stages: Vec<RunStage>) -> Self {
+        self.run_stages = stages;
         self
     }
 
@@ -443,6 +496,19 @@ impl PipelineBuilder {
             system_journals.push(metrics.coordination.clone());
             system_journals.push(metrics.export.clone());
         }
+        let run_journals = run_journals(
+            self.flow_id,
+            &self.system_journal,
+            pipeline_context.metrics_journals.as_ref(),
+            [
+                (RunJournalKind::Data, &pipeline_context.stage_data_journals),
+                (
+                    RunJournalKind::Error,
+                    &pipeline_context.stage_error_journals,
+                ),
+            ],
+            &self.run_stages,
+        );
         let published_outcome = pipeline_context.termination.published.clone();
         let metrics = pipeline_context.resources.metrics.clone();
         let operational_failure = pipeline_context.resources.failure.clone();
@@ -490,6 +556,7 @@ impl PipelineBuilder {
                 system_journal: Some(self.system_journal.clone()),
                 stage_journals,
                 system_journals,
+                run_journals,
                 metrics_journals: self.metrics_journals.clone(),
                 ingress_evidence: Some(super::ingress::IngressEvidenceWriter {
                     journal: self.system_journal.clone(),

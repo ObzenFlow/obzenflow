@@ -343,6 +343,7 @@ pub(crate) struct ResolvedStudioConfig {
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedStartupRuntimeConfig {
     pub shutdown_timeout: Duration,
+    #[cfg(feature = "warp-server")]
     pub surface_metrics_interval: Duration,
 }
 
@@ -1145,6 +1146,7 @@ impl FlowConfig {
                 )?,
                 30,
             )),
+            #[cfg(feature = "warp-server")]
             surface_metrics_interval: Duration::from_secs(resolve_scalar(
                 None,
                 parse_non_negative_u64(

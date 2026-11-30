@@ -199,3 +199,14 @@ async fn invalid_success_receipts_are_indeterminate_and_groups_return_no_members
     ));
     assert_private(&storage, 2);
 }
+
+#[test]
+fn write_health_default_returns_none() {
+    let storage = Storage {
+        id: JournalId::new(),
+        outcome: Outcome::Rejected,
+        candidates: Mutex::default(),
+    };
+    assert_eq!(storage.storage_write_health(), None);
+    assert_eq!(Journal::write_health(&storage), None);
+}

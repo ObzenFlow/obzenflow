@@ -21,6 +21,6 @@ pub(crate) mod tests;
 
 pub use builder::PipelineBuilder;
 pub use config::{ObserverConfig, StageConfig as PipelineStageConfig, StageHandlerType};
-pub use handle::FlowHandle;
+pub use handle::{FlowHandle, RunJournals};
 pub use lifecycle::{FlowStartControlOutcome, FlowStopMode, PipelineControl, PipelineState};
 pub use max_iterations::MaxIterations;

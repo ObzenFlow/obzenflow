@@ -97,7 +97,7 @@ pub(super) struct Reservation(Option<JournalObservability>);
 impl Reservation {
     pub(super) fn finish<T: JournalEvent>(
         self,
-        result: &Result<Vec<JournalRecord<T::Payload>>, JournalError>,
+        result: Result<&[JournalRecord<T::Payload>], &JournalError>,
     ) {
         let Some(gate) = self.0 else { return };
         if matches!(result, Err(JournalError::CommitIndeterminate { .. })) {
@@ -105,7 +105,7 @@ impl Reservation {
         }
         let mut state = gate.0.lock().unwrap_or_else(|error| error.into_inner());
         state.reserved = false;
-        if result.as_ref().is_ok_and(|records| {
+        if result.is_ok_and(|records| {
             records
                 .iter()
                 .any(|record| record.envelope.observability.is_some())
@@ -428,12 +428,12 @@ pub(crate) mod tests {
         let result = journal
             .append_group("commit", events, Default::default())
             .await;
-        reservation.finish::<ChainEvent>(&result);
+        reservation.finish::<ChainEvent>(result.as_deref());
         let (denied, _) = gate.prepare(vec![event(stage, 3)], JournalCapture::default());
         assert!(denied[0].envelope.observability.is_none());
         tokio::time::advance(Duration::from_millis(250)).await;
         let (_, reservation) = gate.prepare(vec![event(stage, 4)], JournalCapture::default());
-        reservation.finish::<ChainEvent>(&Err(JournalError::CommitIndeterminate {
+        reservation.finish::<ChainEvent>(Err(&JournalError::CommitIndeterminate {
             source: "uncertain commit".into(),
         }));
         tokio::time::advance(Duration::from_secs(100)).await;

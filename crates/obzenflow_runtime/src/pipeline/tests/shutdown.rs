@@ -151,6 +151,11 @@ pub async fn application_abort_does_not_turn_owned_child_cancellation_into_failu
             metrics_journals: None,
             stage_journals: vec![],
             system_journals: vec![journal.clone()],
+            run_journals: crate::pipeline::RunJournals {
+                flow_id: obzenflow_core::FlowId::new(),
+                stage_journals: Vec::new(),
+                system_journals: Vec::new(),
+            },
             system_journal: Some(journal.clone()),
             pipeline_writer_id: system_id.into(),
             observations: context.observations.clone(),

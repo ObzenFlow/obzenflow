@@ -17,7 +17,8 @@ use crate::event::payloads::system_payload::{
 };
 use crate::event::provenance::RetryAccounting;
 use crate::event::status::processing_status::ErrorKind;
-use crate::id::{FlowId, StageId, StageKey};
+use crate::id::{FlowId, JournalId, StageId, StageKey};
+use crate::journal::read::RunJournal;
 use crate::metrics::composite::{
     CompositeContract, CompositeDurationHistogram, CompositeDurationInvalid, CompositeMemberHealth,
     CompositePortTraffic,
@@ -488,20 +489,51 @@ pub struct FlowLifecycleMetricsSnapshot {
     pub errors_total: u64,
 }
 
-/// Journal performance metrics
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// The write health of each journal of one run that reports it. It also holds
+/// the identity and role of each of these journals, and the configured
+/// `journal.sync` of a durable run.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct JournalMetricsSnapshot {
-    /// Total write operations
-    pub writes_total: u64,
+    pub flow_id: Option<FlowId>,
+    pub run_journals: Vec<RunJournal>,
+    pub journals: HashMap<JournalId, JournalWriteHealth>,
+    pub sync: Option<String>,
+}
 
-    /// Write latency histogram (in microseconds)
-    pub write_latency: HistogramSnapshot,
+/// The committed contents of one journal and the appends that settled after
+/// its writer opened. The record and frame totals include the history that
+/// recovery found. The other fields are zero when the writer opens. A settled
+/// append is in all fields or in no field.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JournalWriteHealth {
+    pub committed_records: u64,
+    pub committed_frame_bytes: Option<u64>,
+    pub committed_appends: u64,
+    pub failed_appends: u64,
+    pub indeterminate_appends: u64,
+    pub appended_records: u64,
+    pub appended_frame_bytes: Option<u64>,
+    pub append_duration_buckets: [u64; 10],
+    pub append_duration_sum: MetricsDuration,
+}
 
-    /// Current throughput (events per second)
-    pub throughput: f64,
-
-    /// Total bytes written
-    pub bytes_written: u64,
+impl JournalWriteHealth {
+    /// The upper bound of each duration bucket, shortest first. A settled
+    /// append counts in the first bucket whose bound is equal to or longer
+    /// than its duration. An append that is longer than the last bound counts
+    /// in no bucket.
+    pub const DURATION_BOUNDS: [MetricsDuration; 10] = [
+        MetricsDuration::from_micros(100),
+        MetricsDuration::from_micros(500),
+        MetricsDuration::from_millis(1),
+        MetricsDuration::from_millis(5),
+        MetricsDuration::from_millis(10),
+        MetricsDuration::from_millis(50),
+        MetricsDuration::from_millis(100),
+        MetricsDuration::from_millis(500),
+        MetricsDuration::from_secs(1),
+        MetricsDuration::from_secs(5),
+    ];
 }
 
 /// Stage-specific infrastructure metrics
@@ -636,17 +668,6 @@ impl Default for HistogramSnapshot {
             min: f64::INFINITY,
             max: f64::NEG_INFINITY,
             percentiles: HashMap::new(),
-        }
-    }
-}
-
-impl Default for JournalMetricsSnapshot {
-    fn default() -> Self {
-        Self {
-            writes_total: 0,
-            write_latency: HistogramSnapshot::default(),
-            throughput: 0.0,
-            bytes_written: 0,
         }
     }
 }

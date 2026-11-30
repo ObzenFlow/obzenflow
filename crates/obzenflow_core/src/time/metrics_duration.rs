@@ -45,13 +45,13 @@ impl MetricsDuration {
 
     /// Create a duration from nanoseconds
     #[inline]
-    pub fn from_nanos(nanos: u64) -> Self {
+    pub const fn from_nanos(nanos: u64) -> Self {
         Self { nanos }
     }
 
     /// Create a duration from microseconds
     #[inline]
-    pub fn from_micros(micros: u64) -> Self {
+    pub const fn from_micros(micros: u64) -> Self {
         Self {
             nanos: micros.saturating_mul(1_000),
         }
@@ -59,7 +59,7 @@ impl MetricsDuration {
 
     /// Create a duration from milliseconds
     #[inline]
-    pub fn from_millis(millis: u64) -> Self {
+    pub const fn from_millis(millis: u64) -> Self {
         Self {
             nanos: millis.saturating_mul(1_000_000),
         }
@@ -67,7 +67,7 @@ impl MetricsDuration {
 
     /// Create a duration from seconds
     #[inline]
-    pub fn from_secs(secs: u64) -> Self {
+    pub const fn from_secs(secs: u64) -> Self {
         Self {
             nanos: secs.saturating_mul(1_000_000_000),
         }

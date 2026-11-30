@@ -4,18 +4,26 @@
 
 use super::super::codec;
 use super::DiskJournal;
+use crate::journal::append_health::{AppendHealth, AppendOutcome};
 use chrono::Utc;
 use obzenflow_core::event::identity::JournalWriterId;
 use obzenflow_core::event::journal_record::JournalRecord;
 use obzenflow_core::event::provenance::{JournalGroupMember, JournalProvenance};
 use obzenflow_core::event::{CausalCoordinate, JournalClock, JournalEvent};
 use obzenflow_core::journal::journal_error::JournalError;
+use obzenflow_core::JournalPayload;
 use obzenflow_runtime::runtime_config::JournalSync;
 use std::fs::File as StdFile;
 use std::io::SeekFrom;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
+
+pub(super) struct AppendedFrame<P: JournalPayload> {
+    pub(super) records: Vec<JournalRecord<P>>,
+    pub(super) frame_bytes: u64,
+}
 
 /// A successfully committed append: the byte offset the record was written at
 /// and the resulting end-of-file offset.
@@ -118,13 +126,19 @@ fn append_frame<S: FrameSink>(
 
 // The complete commit unit outlives a cancelled waiter. Runtime retains its
 // own receipt until this task has finalized clocks and indexes as well as bytes.
-pub(super) async fn retain_commit<R: Send + 'static>(
+// The task settles a nonempty append once, after it handles a panic or a rollback.
+pub(super) async fn retain_commit<P: JournalPayload + Send + 'static>(
     poisoned: Arc<AtomicBool>,
-    operation: impl std::future::Future<Output = Result<R, JournalError>> + Send + 'static,
-) -> Result<R, JournalError> {
+    health: AppendHealth,
+    members: u64,
+    operation: impl std::future::Future<Output = Result<AppendedFrame<P>, JournalError>>
+        + Send
+        + 'static,
+) -> Result<Vec<JournalRecord<P>>, JournalError> {
     use futures::FutureExt;
+    let started = Instant::now();
     tokio::spawn(async move {
-        match std::panic::AssertUnwindSafe(operation).catch_unwind().await {
+        let result = match std::panic::AssertUnwindSafe(operation).catch_unwind().await {
             Ok(result) => result,
             Err(_) => {
                 poisoned.store(true, Ordering::SeqCst);
@@ -132,7 +146,12 @@ pub(super) async fn retain_commit<R: Send + 'static>(
                     source: std::io::Error::other("journal commit task panicked").into(),
                 })
             }
+        };
+        if members > 0 {
+            let frame_bytes = result.as_ref().ok().map(|frame| frame.frame_bytes);
+            health.settle(started, AppendOutcome::of(&result, members, frame_bytes));
         }
+        result.map(|frame| frame.records)
     })
     .await
     .map_err(|error| JournalError::CommitIndeterminate {
@@ -145,10 +164,9 @@ impl<T: JournalEvent + 'static> DiskJournal<T> {
         &self,
         event: T,
         frontier: &obzenflow_core::journal::AppendFrontiers,
-    ) -> Result<JournalRecord<T::Payload>, JournalError> {
+    ) -> Result<AppendedFrame<T::Payload>, JournalError> {
         crate::journal::ensure_owned(self.owner.as_ref())?;
-        let mut records = self.commit_frame(None, vec![event], frontier).await?;
-        Ok(records.pop().expect("one record"))
+        self.commit_frame(None, vec![event], frontier).await
     }
 
     pub(super) async fn append_records(
@@ -156,11 +174,14 @@ impl<T: JournalEvent + 'static> DiskJournal<T> {
         group_id: &str,
         events: Vec<T>,
         frontier: &obzenflow_core::journal::AppendFrontiers,
-    ) -> Result<Vec<JournalRecord<T::Payload>>, JournalError> {
+    ) -> Result<AppendedFrame<T::Payload>, JournalError> {
         crate::journal::ensure_owned(self.owner.as_ref())?;
         obzenflow_core::journal::limits::validate_group_size(events.len())?;
         if events.is_empty() {
-            return Ok(Vec::new());
+            return Ok(AppendedFrame {
+                records: Vec::new(),
+                frame_bytes: 0,
+            });
         }
         if group_id.is_empty() {
             return Err(JournalError::Implementation {
@@ -176,7 +197,7 @@ impl<T: JournalEvent + 'static> DiskJournal<T> {
         group_id: Option<&str>,
         events: Vec<T>,
         frontier: &obzenflow_core::journal::AppendFrontiers,
-    ) -> Result<Vec<JournalRecord<T::Payload>>, JournalError> {
+    ) -> Result<AppendedFrame<T::Payload>, JournalError> {
         if self.poisoned.load(Ordering::SeqCst) {
             return Err(JournalError::Implementation {
                 message: format!(
@@ -338,7 +359,10 @@ impl<T: JournalEvent + 'static> DiskJournal<T> {
             observation_crc,
         );
 
-        Ok(envelopes)
+        Ok(AppendedFrame {
+            records: envelopes,
+            frame_bytes: committed.next_offset - committed.offset,
+        })
     }
 }
 

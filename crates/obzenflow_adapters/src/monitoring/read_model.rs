@@ -63,7 +63,8 @@ impl MetricsSnapshotExporter for MetricsReadModel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use obzenflow_core::id::StageId;
+    use obzenflow_core::id::{JournalId, StageId};
+    use obzenflow_core::metrics::JournalWriteHealth;
     use std::sync::{mpsc, Barrier};
     use std::time::Duration;
 
@@ -75,8 +76,23 @@ mod tests {
 
     fn infra(count: u64) -> InfraMetricsSnapshot {
         let mut value = InfraMetricsSnapshot::default();
-        value.journal_metrics.writes_total = count;
+        value.journal_metrics.journals.insert(
+            JournalId::new(),
+            JournalWriteHealth {
+                committed_records: count,
+                ..JournalWriteHealth::default()
+            },
+        );
         value
+    }
+
+    fn committed(snapshot: &InfraMetricsSnapshot) -> u64 {
+        snapshot
+            .journal_metrics
+            .journals
+            .values()
+            .map(|health| health.committed_records)
+            .sum()
     }
 
     #[test]
@@ -91,15 +107,7 @@ mod tests {
             "new subscribers must explicitly read the initial view"
         );
         assert_eq!(rx.borrow().app.as_ref().unwrap().event_counts[&stage], 7);
-        assert_eq!(
-            rx.borrow()
-                .infra
-                .as_ref()
-                .unwrap()
-                .journal_metrics
-                .writes_total,
-            11
-        );
+        assert_eq!(committed(rx.borrow().infra.as_ref().unwrap()), 11);
         drop(rx);
         model.publish_app_snapshot(app(stage, 8));
         assert_eq!(model.snapshot().app.unwrap().event_counts[&stage], 8);
@@ -126,10 +134,7 @@ mod tests {
         });
         let final_view = model.snapshot();
         assert_eq!(final_view.app.unwrap().event_counts[&stage], 10_000);
-        assert_eq!(
-            final_view.infra.unwrap().journal_metrics.writes_total,
-            10_000
-        );
+        assert_eq!(committed(&final_view.infra.unwrap()), 10_000);
     }
 
     #[test]
@@ -180,7 +185,7 @@ mod tests {
         model.publish_app_snapshot(app(stage, 3));
         model.publish_infra_snapshot(infra(4));
         assert_eq!(held.app.as_ref().unwrap().event_counts[&stage], 1);
-        assert_eq!(held.infra.as_ref().unwrap().journal_metrics.writes_total, 2);
+        assert_eq!(committed(held.infra.as_ref().unwrap()), 2);
         assert_eq!(held.app.as_ref().unwrap().timestamp, app_time);
         assert_eq!(held.infra.as_ref().unwrap().timestamp, infra_time);
         assert_eq!(model.snapshot().app.unwrap().event_counts[&stage], 3);
@@ -193,10 +198,7 @@ mod tests {
         let second = MetricsReadModel::default();
         assert!(second.snapshot().app.is_none());
         assert!(second.snapshot().infra.is_none());
-        assert_eq!(
-            first.snapshot().infra.unwrap().journal_metrics.writes_total,
-            12
-        );
+        assert_eq!(committed(&first.snapshot().infra.unwrap()), 12);
     }
 
     #[test]
