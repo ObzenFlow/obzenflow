@@ -376,10 +376,11 @@ pub(crate) async fn record_source_stage_fatal(
 
 pub(crate) async fn around_source_boundary<'a>(
     boundary: Option<Arc<dyn SourceBoundary>>,
+    holds: crate::effects::InputHolds,
     execute: SourcePollExecution<'a>,
 ) -> SourceBoundaryReport {
     match boundary {
-        Some(boundary) => boundary.around_poll(execute).await,
+        Some(boundary) => boundary.around_poll(execute, holds).await,
         None => SourceBoundaryReport {
             outcome: SourceBoundaryOutcome::Polled(execute.await),
             control_events: Vec::new(),

@@ -161,6 +161,8 @@ pub async fn application_abort_does_not_turn_owned_child_cancellation_into_failu
             observations: context.observations.clone(),
             host_observations: Arc::new(NoObservations),
             liveness_snapshots: None,
+            reader_positions: None,
+            run_clock: Default::default(),
             run_substrate: obzenflow_core::journal::factory::RunSubstrateState::Ephemeral,
             flow_effective_config: None,
             archive_flow_evidence: Default::default(),

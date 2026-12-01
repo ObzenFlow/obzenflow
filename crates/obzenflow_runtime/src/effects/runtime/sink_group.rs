@@ -265,7 +265,11 @@ impl<C: SinkRole<In>, In: TypedPayload + Send + Sync + 'static> OpenSinkBatch fo
             {
                 match self
                     .boundary
-                    .admit_sink_request(&live.effect.identity, core.ctx.parent.view())
+                    .admit_sink_request(
+                        &live.effect.identity,
+                        core.ctx.parent.view(),
+                        core.input_holds(),
+                    )
                     .await
                 {
                     SinkAdmission::Admitted(admitted) => permit = admitted,

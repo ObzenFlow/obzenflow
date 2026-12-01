@@ -597,6 +597,8 @@ mod tests {
                 obzenflow_core::id::SystemId::new(),
             ),
             liveness_snapshots: None,
+            reader_positions: None,
+            run_clock: Default::default(),
             run_substrate: obzenflow_core::journal::factory::RunSubstrateState::Ephemeral,
             flow_effective_config: None,
             archive_flow_evidence: Default::default(),

@@ -1762,6 +1762,7 @@ where
             .with_backpressure_registry(stage_resources_set.backpressure_registry.clone())
             .with_feed_plan(stage_resources_set.feed_plan.clone())
             .with_liveness_snapshots(stage_resources_set.liveness_snapshots.clone())
+            .with_reader_positions(stage_resources_set.reader_positions.clone())
             .with_observations(stage_resources_set.observations.clone(), stage_resources_set.host_observations.clone())
             .with_runtime_execution(stage_resources_set.runtime_execution.clone())
             .with_run_substrate(__substrate.clone())

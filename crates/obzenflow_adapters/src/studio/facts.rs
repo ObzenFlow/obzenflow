@@ -161,7 +161,7 @@ fn stage_frame(
     Some(message.frame(Some(*envelope.id())))
 }
 
-fn system_frame(envelope: &SystemJournalRecord) -> Option<SseFrame> {
+pub(super) fn system_frame(envelope: &SystemJournalRecord) -> Option<SseFrame> {
     let at = observation(envelope, envelope.envelope.provenance.event.timestamp);
     let message = match &envelope.payload {
         SystemPayload::SupervisorRegistered { descriptor } => StudioMessage::SupervisorRegistered {

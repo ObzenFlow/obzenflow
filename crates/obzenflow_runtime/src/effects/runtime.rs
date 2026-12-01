@@ -3253,6 +3253,7 @@ impl EffectsCore {
                     observation
                 }
             })
+            .with_input_holds(self.input_holds())
         };
         let expected_provenance = operation.provenance();
 
@@ -3623,15 +3624,16 @@ impl EffectsCore {
         Ok((metadata_context, binding_context))
     }
 
+    pub(crate) fn input_holds(&self) -> InputHolds {
+        self.ctx.stage.input_holds.clone()
+    }
+
     fn effect_recovery(
         &self,
         cursor: &EffectCursor,
         committed_waits: u32,
     ) -> (InputHolds, EffectProgress) {
-        let holds = InputHolds::new(
-            self.ctx.stage.backpressure_readers.iter().cloned(),
-            self.ctx.stage.heartbeat_state.clone(),
-        );
+        let holds = self.input_holds();
         let progress = EffectProgress::journal(ProgressJournal {
             cursor: cursor.clone(),
             committed_waits: std::sync::atomic::AtomicU32::new(committed_waits),

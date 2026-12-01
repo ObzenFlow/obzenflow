@@ -38,7 +38,9 @@ pub use chain_event::{
 pub use envelope::EventEnvelope;
 pub use journal_event::JournalEvent;
 pub use journal_record::JournalRecord;
-pub use observability::{EdgeLivenessState, StageActivity};
+pub use observability::{
+    EdgeLivenessState, StageActivity, StageActivityKind, StageActivitySeconds,
+};
 pub use payloads::effect_payload::{
     effect_escape_controls_group_id, effect_recovery_progress_group_id, CanonicalInputHash,
     EffectAttemptOrdinal, EffectAttemptStarted, EffectCursor, EffectDescriptor,

@@ -35,12 +35,13 @@ pub use types::{
 
 use crate::contracts::ContractChain;
 use crate::control_plane::ControlPlaneProvider;
+use crate::messaging::reader_positions::{ReaderCell, ReaderPositions};
 use crate::messaging::upstream_subscription_policy::ContractPolicyStack;
 use obzenflow_core::event::types::SeqNo;
 use obzenflow_core::event::vector_clock::VectorClock;
 use obzenflow_core::event::{JournalEvent, JournalRecord};
 use obzenflow_core::journal::reader::JournalReader;
-use obzenflow_core::{ReaderGeneration, StageId};
+use obzenflow_core::{JournalId, ReaderGeneration, StageId};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -97,6 +98,8 @@ pub(super) struct ReaderSlot<T: JournalEvent> {
     pub(super) stage_id: StageId,
     pub(super) stage_key: StageKey,
     pub(super) reader: Box<dyn JournalReader<T>>,
+    pub(super) journal_id: JournalId,
+    pub(super) position: Option<Arc<ReaderCell>>,
 }
 
 /// A head event acquired from a reader but not yet delivered (FLOWIP-095d).
@@ -306,6 +309,17 @@ impl<T> UpstreamSubscription<T>
 where
     T: JournalEvent + 'static,
 {
+    /// Publish the position of each reader of this subscription in
+    /// `positions`, as the readers of `reader`. Each reader changes its
+    /// position after each record that it takes.
+    pub fn with_reader_positions(mut self, positions: &ReaderPositions, reader: StageId) -> Self {
+        for slot in &mut self.readers {
+            slot.position =
+                Some(positions.register(slot.journal_id, reader, slot.reader.position()));
+        }
+        self
+    }
+
     /// Stage ID of the upstream reader that produced the last delivered event.
     pub fn last_delivered_upstream_stage(&self) -> Option<StageId> {
         self.last_delivered_upstream_stage

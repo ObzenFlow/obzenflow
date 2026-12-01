@@ -120,9 +120,12 @@ fn infra_snapshot_without_health_skips_journal() {
         system_journals: Vec::new(),
     };
     let flow_id = journals.flow_id;
-    let snapshot =
-        FlowApplication::build_infra_snapshot(None, &JournalHealthSampler::new(journals, None))
-            .journal_metrics;
+    let snapshot = FlowApplication::build_infra_snapshot(
+        None,
+        &JournalHealthSampler::new(journals, None),
+        &obzenflow_runtime::pipeline::RunClock::default(),
+    )
+    .journal_metrics;
     assert_eq!(snapshot.flow_id, Some(flow_id));
     assert_eq!(snapshot.journals.len(), 1);
     assert!(snapshot.journals.contains_key(measured.id()));
@@ -195,6 +198,7 @@ async fn infra_collector_fast_export_interval_republishes() {
         exporter.clone(),
         None,
         JournalHealthSampler::new(journals, None),
+        obzenflow_runtime::pipeline::RunClock::default(),
         interval,
     );
     tokio::task::yield_now().await;

@@ -7,6 +7,7 @@ use super::termination::{execution_result, PublishedOutcome};
 use super::{FlowStartControlOutcome, FlowStopMode, PipelineControl, PipelineState};
 use crate::errors::FlowError;
 use crate::execution::SourceExecutionPhases;
+use crate::messaging::ReaderPositions;
 use crate::stages::LivenessSnapshots;
 use crate::supervised_base::{StandardHandle, SupervisorHandle};
 use obzenflow_core::event::observability::{ObservationRecorder, ObservationSource};
@@ -53,6 +54,8 @@ pub(crate) struct FlowHandleExtras {
     pub observations: Arc<dyn ObservationSource>,
     pub host_observations: Arc<dyn ObservationRecorder>,
     pub liveness_snapshots: Option<LivenessSnapshots>,
+    pub reader_positions: Option<ReaderPositions>,
+    pub run_clock: super::RunClock,
     /// The selected run substrate (FLOWIP-120u): durable with its locator, or ephemeral.
     pub run_substrate: RunSubstrateState,
     /// FLOWIP-010: the build-resolved effective config, carried out of the
@@ -109,6 +112,8 @@ pub struct FlowHandle {
 
     /// Flow-scoped stage liveness snapshots (FLOWIP-063e).
     liveness_snapshots: Option<LivenessSnapshots>,
+    reader_positions: Option<ReaderPositions>,
+    run_clock: super::RunClock,
 
     /// The selected run substrate (FLOWIP-120u).
     run_substrate: RunSubstrateState,
@@ -168,6 +173,8 @@ impl FlowHandle {
             observations,
             host_observations,
             liveness_snapshots,
+            reader_positions,
+            run_clock,
             run_substrate,
             flow_effective_config,
             archive_flow_evidence,
@@ -194,6 +201,8 @@ impl FlowHandle {
             observations,
             host_observations,
             liveness_snapshots,
+            reader_positions,
+            run_clock,
             run_substrate,
             flow_effective_config,
             archive_flow_evidence,
@@ -494,6 +503,18 @@ impl FlowHandle {
 
     pub fn liveness_snapshots(&self) -> Option<LivenessSnapshots> {
         self.liveness_snapshots.clone()
+    }
+
+    /// The positions of the subscription readers of this flow, when the flow
+    /// build supplied them.
+    pub fn reader_positions(&self) -> Option<ReaderPositions> {
+        self.reader_positions.clone()
+    }
+
+    /// The clock of this run, which the pipeline starts at Play and stops
+    /// when the run ends.
+    pub fn run_clock(&self) -> super::RunClock {
+        self.run_clock.clone()
     }
 
     /// Get the user-specified flow name from the flow! macro

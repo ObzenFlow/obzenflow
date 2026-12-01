@@ -164,6 +164,7 @@ pub enum ObservationRecord {
         thread_count: Option<u32>,
     },
     HttpPull(self::http::HttpPullMeasurements),
+    SourceRemaining(self::http::SourceRemaining),
     AiChunkingWork {
         rerender_attempts_total: u64,
         max_decomposition_depth_reached: u32,
@@ -208,10 +209,109 @@ pub enum StageActivity {
     /// breaker or a retry backoff. The wait is deliberate and adds no blocked
     /// time.
     WaitingToRetry,
+    /// The stage waits for the permit of a rate limiter. The wait is
+    /// deliberate and adds no blocked time.
+    WaitingForLimiter,
+    /// The stage waits for downstream credits before an append.
+    Backpressured,
     /// Stage is draining.
     Draining,
     /// Stage has completed.
     Completed,
+}
+
+impl StageActivity {
+    pub fn kind(&self) -> StageActivityKind {
+        match self {
+            Self::Polling => StageActivityKind::Polling,
+            Self::Processing { .. } => StageActivityKind::Processing,
+            Self::WaitingOnQuietInput { .. } => StageActivityKind::WaitingOnQuietInput,
+            Self::WaitingToRetry => StageActivityKind::WaitingToRetry,
+            Self::WaitingForLimiter => StageActivityKind::WaitingForLimiter,
+            Self::Backpressured => StageActivityKind::Backpressured,
+            Self::Draining => StageActivityKind::Draining,
+            Self::Completed => StageActivityKind::Completed,
+        }
+    }
+}
+
+/// A state of a stage without its details. Its code is the value of
+/// `obzenflow_stage_activity_state`, and its label is the `state` label of
+/// `obzenflow_stage_activity_seconds_total`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageActivityKind {
+    Polling,
+    Processing,
+    Draining,
+    Completed,
+    WaitingOnQuietInput,
+    WaitingToRetry,
+    WaitingForLimiter,
+    Backpressured,
+}
+
+impl StageActivityKind {
+    pub const ALL: [Self; 8] = [
+        Self::Polling,
+        Self::Processing,
+        Self::Draining,
+        Self::Completed,
+        Self::WaitingOnQuietInput,
+        Self::WaitingToRetry,
+        Self::WaitingForLimiter,
+        Self::Backpressured,
+    ];
+
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Polling => 0,
+            Self::Processing => 1,
+            Self::Draining => 2,
+            Self::Completed => 3,
+            Self::WaitingOnQuietInput => 4,
+            Self::WaitingToRetry => 5,
+            Self::WaitingForLimiter => 6,
+            Self::Backpressured => 7,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Polling => "polling",
+            Self::Processing => "processing",
+            Self::Draining => "draining",
+            Self::Completed => "completed",
+            Self::WaitingOnQuietInput => "waiting_on_quiet_input",
+            Self::WaitingToRetry => "waiting_to_retry",
+            Self::WaitingForLimiter => "waiting_for_limiter",
+            Self::Backpressured => "backpressured",
+        }
+    }
+}
+
+/// The seconds that a stage spent in each state since it started.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct StageActivitySeconds {
+    seconds: [f64; 8],
+}
+
+impl StageActivitySeconds {
+    pub fn from_fn(mut seconds_of: impl FnMut(StageActivityKind) -> f64) -> Self {
+        Self {
+            seconds: StageActivityKind::ALL.map(&mut seconds_of),
+        }
+    }
+
+    pub fn get(&self, kind: StageActivityKind) -> f64 {
+        self.seconds[usize::from(kind.code())]
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (StageActivityKind, f64)> + '_ {
+        StageActivityKind::ALL
+            .into_iter()
+            .map(|kind| (kind, self.get(kind)))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -270,6 +370,12 @@ pub mod runtime_snapshot;
 
 pub use families::{observation_families, ObservationFamily, ObservationSubject};
 pub use http::*;
+
+impl From<SourceRemaining> for ObservationRecord {
+    fn from(remaining: SourceRemaining) -> Self {
+        Self::SourceRemaining(remaining)
+    }
+}
 pub use measurement_snapshots::{MetricsSnapshot, SliSnapshot};
 pub use runtime_observability::{
     CircuitBreakerMeasurements, EffectCircuitBreakerContext, EffectRateLimiterContext,

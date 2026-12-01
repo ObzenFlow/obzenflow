@@ -8,6 +8,7 @@
 //! They have a unique "WaitingForGun" state that ensures they don't
 //! start emitting events until the pipeline is ready.
 
+use crate::stages::common::heartbeat::HeartbeatHandle;
 use crate::stages::common::stage_handle::{
     FORCE_SHUTDOWN_MESSAGE, STOP_REASON_TIMEOUT, STOP_REASON_USER_STOP,
 };
@@ -391,6 +392,8 @@ pub struct FiniteSourceResources<H> {
     /// Committed source diagnostic the lifecycle failure links to (084n B2).
     pub(crate) failure_causal_event_id: Option<obzenflow_core::EventId>,
 
+    pub(crate) heartbeat: Option<HeartbeatHandle>,
+
     /// Phantom to keep the handler type in the context's type parameters
     _marker: PhantomData<H>,
 }
@@ -409,6 +412,7 @@ pub struct FiniteSourceContextInit {
     pub control_strategy: Arc<dyn CompletionGate>,
     pub backpressure_writer: BackpressureWriter,
     pub output_contract: OutcomeContract,
+    pub heartbeat: Option<HeartbeatHandle>,
 }
 
 impl<H> FiniteSourceResources<H> {
@@ -434,6 +438,7 @@ impl<H> FiniteSourceResources<H> {
             backpressure_pulse: BackpressureActivityPulse::new(),
             backpressure_stall: Default::default(),
             failure_causal_event_id: None,
+            heartbeat: init.heartbeat,
             _marker: PhantomData,
         }
     }
@@ -1065,7 +1070,7 @@ pub(crate) mod tests {
             effect_ports: crate::effects::EffectPortRegistry::new(),
             effect_declarations: Vec::new(),
             output_contract: OutcomeContract::empty(),
-            backpressure_readers: Vec::new(),
+            input_holds: Default::default(),
             lineage: Default::default(),
             catch_up: None,
         })
@@ -1126,6 +1131,7 @@ pub(crate) mod tests {
                         control_strategy: Arc::new(crate::stages::source::strategies::JonestownSourceStrategy),
                         backpressure_writer: crate::backpressure::BackpressureWriter::disabled(),
                         output_contract: OutcomeContract::empty(),
+                        heartbeat: None,
                     });
                     ctx.instrumentation.bind_observations(ctx.resources.as_ref().unwrap().flow_id, WriterId::from(stage_id), &ctx.resources.as_ref().unwrap().runtime_execution);
                     assert_eq!(*ctx.instrumentation.current_state.read().unwrap(), "Created");
@@ -1259,6 +1265,7 @@ pub(crate) mod tests {
                 control_strategy,
                 backpressure_writer: crate::backpressure::BackpressureWriter::disabled(),
                 output_contract: OutcomeContract::empty(),
+                heartbeat: None,
             })
         };
 
@@ -1430,6 +1437,7 @@ pub(crate) mod tests {
                 }),
                 backpressure_writer: crate::backpressure::BackpressureWriter::disabled(),
                 output_contract: OutcomeContract::empty(),
+                heartbeat: None,
             });
 
             FiniteSourceAction::<DummySource>::AllocateResources
@@ -1510,6 +1518,7 @@ pub(crate) mod tests {
                 ),
                 backpressure_writer: crate::backpressure::BackpressureWriter::disabled(),
                 output_contract: OutcomeContract::empty(),
+                heartbeat: None,
             });
             FiniteSourceAction::<DummySource>::AllocateResources
                 .execute(&mut ctx)
@@ -1559,6 +1568,7 @@ pub(crate) mod tests {
             control_strategy: Arc::new(crate::stages::source::strategies::JonestownSourceStrategy),
             backpressure_writer: crate::backpressure::BackpressureWriter::disabled(),
             output_contract: OutcomeContract::empty(),
+            heartbeat: None,
         });
         FiniteSourceAction::<DummySource>::AllocateResources
             .execute(&mut ctx)

@@ -253,10 +253,14 @@ impl RateLimiterMiddleware {
 
     async fn acquire_permit_async(&self, ctx: &mut MiddlewareContext) {
         let writer_id = self.writer_id;
-        acquire_admission(&self.core, |info: RateLimitDelayEvent| {
+        let holds = ctx.input_holds().cloned();
+        let admission = acquire_admission(&self.core, |info: RateLimitDelayEvent| {
             ctx.write_control_event(delayed_event(writer_id, &self.unit, info));
-        })
-        .await;
+        });
+        match holds {
+            Some(holds) => holds.wait_for_limiter(admission).await,
+            None => admission.await,
+        }
     }
 
     pub(in crate::middleware::control) async fn reserve_permit_async(
@@ -264,10 +268,14 @@ impl RateLimiterMiddleware {
         ctx: &mut MiddlewareContext,
     ) -> RateLimitReservation {
         let writer_id = self.writer_id;
-        acquire_reservation(&self.core, |info: RateLimitDelayEvent| {
+        let holds = ctx.input_holds().cloned();
+        let reservation = acquire_reservation(&self.core, |info: RateLimitDelayEvent| {
             ctx.write_control_event(delayed_event(writer_id, &self.unit, info));
-        })
-        .await
+        });
+        match holds {
+            Some(holds) => holds.wait_for_limiter(reservation).await,
+            None => reservation.await,
+        }
     }
 
     pub(in crate::middleware::control) fn observe_resilience_attempt(

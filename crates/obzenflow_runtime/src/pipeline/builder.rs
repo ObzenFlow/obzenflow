@@ -19,6 +19,7 @@ use crate::{
     backpressure::BackpressureRegistry,
     feed_plan::{FeedKey, FeedPlan},
     id_conversions::StageIdExt,
+    messaging::ReaderPositions,
     stages::common::stage_handle::BoxedStageHandle,
     stages::LivenessSnapshots,
     supervised_base::{BuilderError, ChannelBuilder, HandleBuilder, SupervisorTaskBuilder},
@@ -142,6 +143,7 @@ pub struct PipelineBuilder {
     contract_attachments: Option<HashMap<(StageId, StageId), Vec<String>>>,
     backpressure_registry: Option<Arc<BackpressureRegistry>>,
     liveness_snapshots: Option<LivenessSnapshots>,
+    reader_positions: Option<ReaderPositions>,
     observations: Arc<ObservationRegistry>,
     host_observations: Arc<dyn ObservationRecorder>,
     feed_plan: FeedPlan,
@@ -206,6 +208,7 @@ impl PipelineBuilder {
             contract_attachments: None,
             backpressure_registry: None,
             liveness_snapshots: None,
+            reader_positions: None,
             observations: Arc::new(ObservationRegistry::default()),
             host_observations: Arc::new(NoObservations),
             feed_plan: FeedPlan::default(),
@@ -311,6 +314,13 @@ impl PipelineBuilder {
     /// Add flow-scoped stage liveness snapshots for continuous heartbeat metrics (FLOWIP-063e).
     pub fn with_liveness_snapshots(mut self, snapshots: LivenessSnapshots) -> Self {
         self.liveness_snapshots = Some(snapshots);
+        self
+    }
+
+    /// Add the positions of the subscription readers of the flow, for the
+    /// position of each reader in the metrics.
+    pub fn with_reader_positions(mut self, positions: ReaderPositions) -> Self {
+        self.reader_positions = Some(positions);
         self
     }
 
@@ -423,6 +433,7 @@ impl PipelineBuilder {
                 held: Default::default(),
             })
         });
+        let run_clock = super::RunClock::default();
         let mut pipeline_context = PipelineContext {
             system_id,
             topology: self.topology.clone(),
@@ -456,7 +467,7 @@ impl PipelineBuilder {
             metrics_journals: self.metrics_journals.clone(),
             resources: Default::default(),
             stage_lifecycle_metrics: HashMap::new(),
-            flow_start_time: None,
+            run_clock: run_clock.clone(),
             stop_intent: Default::default(),
             termination: Default::default(),
             metrics_drain_timeout_ms: self
@@ -571,6 +582,8 @@ impl PipelineBuilder {
                 observations: self.observations.clone(),
                 host_observations: self.host_observations.clone(),
                 liveness_snapshots: self.liveness_snapshots.clone(),
+                reader_positions: self.reader_positions.clone(),
+                run_clock,
                 run_substrate: self
                     .run_substrate
                     .clone()

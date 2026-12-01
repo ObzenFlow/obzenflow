@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use obzenflow_core::event::payloads::execution_payload::SourcePollErrorKind;
 use obzenflow_core::event::SourceDiagnosticReason;
 use obzenflow_core::TypedPayload;
-use obzenflow_runtime::queries::{FiniteRead, QueryContext, QueryError};
+use obzenflow_runtime::queries::{FiniteRead, QueryContext, QueryError, SourceRemaining};
 use obzenflow_runtime::stages::common::handlers::source::SourceRead;
 use obzenflow_runtime::stages::source::{SourceError, TypedFiniteSourceHandler};
 use obzenflow_runtime::systems::Port;
@@ -158,6 +158,18 @@ where
         feed.last = Some((from.at, reply.clone()));
         Ok(reply)
     }
+
+    fn remaining(&self) -> Option<u64> {
+        let feed = self.feed.lock().unwrap_or_else(PoisonError::into_inner);
+        match &feed.values {
+            ValuesState::Ready(_) => None,
+            ValuesState::Reading(values) => match values.size_hint() {
+                (low, Some(high)) if low == high => u64::try_from(low).ok(),
+                _ => None,
+            },
+            ValuesState::Exhausted => Some(0),
+        }
+    }
 }
 
 #[async_trait]
@@ -170,9 +182,13 @@ where
     async fn read(
         &self,
         from: &ValuesRead,
-        _ctx: &QueryContext,
+        ctx: &QueryContext,
     ) -> Result<FiniteRead<serde_json::Value, ValuesRead>, QueryError> {
-        self.take(from)
+        let reply = self.take(from)?;
+        if let Some(records) = self.remaining() {
+            ctx.observe(SourceRemaining { records });
+        }
+        Ok(reply)
     }
 }
 
@@ -241,6 +257,34 @@ mod tests {
             FiniteRead::Batch { records, next } => Some((records, next.at)),
             FiniteRead::EndOfInput => None,
         }
+    }
+
+    #[test]
+    fn values_remaining_exact_iterator_returns_count() {
+        let source = ValuesSource::new((0..4).map(Item).collect::<Vec<_>>()).chunk_size(1);
+        source.system.take(&ValuesRead { at: 0 }).unwrap();
+        assert_eq!(source.system.remaining(), Some(3));
+    }
+
+    #[test]
+    fn values_remaining_inexact_iterator_returns_none() {
+        let source = ValuesSource::new((0..10).filter(|n| n % 2 == 0).map(Item)).chunk_size(1);
+        source.system.take(&ValuesRead { at: 0 }).unwrap();
+        assert_eq!(source.system.remaining(), None);
+    }
+
+    #[test]
+    fn values_remaining_unread_input_returns_none() {
+        let feed = feed(vec![Item(1), Item(2)]);
+        assert_eq!(feed.remaining(), None);
+    }
+
+    #[test]
+    fn values_remaining_exhausted_input_returns_zero() {
+        let feed = feed(vec![Item(1), Item(2)]);
+        let (_, next) = items(feed.take(&ValuesRead { at: 0 }).unwrap()).unwrap();
+        assert!(items(feed.take(&ValuesRead { at: next }).unwrap()).is_none());
+        assert_eq!(feed.remaining(), Some(0));
     }
 
     #[test]

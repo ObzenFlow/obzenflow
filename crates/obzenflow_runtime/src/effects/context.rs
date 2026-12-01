@@ -284,9 +284,7 @@ pub struct StageConstants {
     pub effect_ports: EffectPortRegistry,
     pub effect_declarations: Vec<EffectDeclaration>,
     pub output_contract: OutcomeContract,
-    /// The stage's input edges, whose holds an effect call renews while it
-    /// waits between attempts.
-    pub backpressure_readers: Vec<crate::backpressure::BackpressureReader>,
+    pub input_holds: crate::effects::InputHolds,
     /// The lineage policy applied when effect facts derive from the parent
     /// event.
     pub lineage: obzenflow_core::config::LineagePolicy,

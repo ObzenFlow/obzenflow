@@ -292,7 +292,7 @@ async fn effect_context(
             effect_ports,
             effect_declarations: vec![authored_declaration.runtime_projection()],
             output_contract: OutcomeContract::empty(),
-            backpressure_readers: Vec::new(),
+            input_holds: Default::default(),
             lineage: obzenflow_core::config::LineagePolicy::default(),
             catch_up: None,
         }),

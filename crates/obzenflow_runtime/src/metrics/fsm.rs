@@ -218,7 +218,6 @@ pub struct MetricsStore {
     /// The authored composite of each composite member stage.
     pub composite_members: HashMap<StageId, StageKey>,
     pub last_event_id: Option<EventId>,
-    pub flow_start_time: Option<std::time::Instant>,
     pub first_event_time: Option<std::time::Instant>,
     pub last_event_time: Option<std::time::Instant>,
     pub total_events_processed: u64,
@@ -280,6 +279,7 @@ pub struct MetricsStore {
 
     // HTTP pull telemetry (FLOWIP-084e)
     pub http_pull_metrics: HashMap<StageId, HttpPullMeasurements>,
+    pub source_remaining: HashMap<StageId, u64>,
 
     // AI chunking telemetry (FLOWIP-086z)
     pub ai_chunking_metrics: HashMap<StageId, obzenflow_core::metrics::AiChunkingMetricsSnapshot>,
@@ -870,6 +870,7 @@ impl MetricsAggregatorResources {
 
         // FLOWIP-084e: HTTP pull telemetry (wide events)
         snapshot.http_pull_metrics = store.http_pull_metrics.clone();
+        snapshot.source_remaining = store.source_remaining.clone();
 
         // FLOWIP-086z: AI chunking telemetry (wide events)
         snapshot.ai_chunking_metrics = store.ai_chunking_metrics.clone();
@@ -1226,6 +1227,9 @@ impl MetricsStore {
                     }
                     ObservationRecord::HttpPull(measurements) => {
                         self.http_pull_metrics.insert(stage_id, measurements);
+                    }
+                    ObservationRecord::SourceRemaining(remaining) => {
+                        self.source_remaining.insert(stage_id, remaining.records);
                     }
                     ObservationRecord::EdgeLiveness {
                         upstream,
@@ -1942,6 +1946,31 @@ mod tests {
         assert!(metrics.snapshot_p50_ms.is_none() && metrics.snapshot_p999_ms.is_none());
         assert_eq!(metrics.last_in_flight, Some(0));
         assert_eq!(metrics.timing_window.unwrap().ended_at_ms, 30);
+    }
+
+    #[test]
+    fn source_remaining_older_capture_ignored() {
+        use obzenflow_core::event::observability::*;
+        let stage_id = StageId::new();
+        let mut store = MetricsStore::default();
+        let scope = CaptureScope {
+            flow_id: FlowId::new(),
+            resume_generation: Default::default(),
+        };
+        store.stage_metrics.entry(stage_id).or_default();
+        for (records, seq) in [(3, 2), (8, 1)] {
+            let mut packet = ObservabilityContext::new(CaptureStamp {
+                capture_scope: scope,
+                observer: stage_id.into(),
+                capture_seq: CaptureSeq(seq),
+                capture_reason: CaptureReason::Record,
+                observed_at_ms: seq,
+            });
+            packet.records.push(SourceRemaining { records }.into());
+            store.observations.offer(packet);
+            store.refresh_measurements(&HashMap::new());
+        }
+        assert_eq!(store.source_remaining.get(&stage_id), Some(&3));
     }
 
     #[test]

@@ -4,7 +4,9 @@
 
 use crate::execution::{HeartbeatExecutionPolicy, RuntimeExecution};
 use crate::metrics::instrumentation::StageInstrumentation;
-use obzenflow_core::event::observability::{EdgeLivenessState, ObservationRecord, StageActivity};
+use obzenflow_core::event::observability::{
+    EdgeLivenessState, ObservationRecord, StageActivity, StageActivityKind, StageActivitySeconds,
+};
 use obzenflow_core::event::types::{DurationMs, SeqNo};
 use obzenflow_core::event::EventId;
 use obzenflow_core::StageId;
@@ -19,6 +21,8 @@ const HANDLER_ACTIVITY_POLLING: u8 = 0;
 const HANDLER_ACTIVITY_PROCESSING: u8 = 1;
 const HANDLER_ACTIVITY_WAITING_QUIET: u8 = 2;
 const HANDLER_ACTIVITY_WAITING_TO_RETRY: u8 = 3;
+const HANDLER_ACTIVITY_WAITING_FOR_LIMITER: u8 = 4;
+const HANDLER_ACTIVITY_BACKPRESSURED: u8 = 5;
 
 const STAGE_MODE_RUNNING: u8 = 0;
 const STAGE_MODE_DRAINING: u8 = 1;
@@ -84,7 +88,8 @@ pub struct HeartbeatState {
     processing_event_id: Mutex<Option<EventId>>,
     processing_upstream: Mutex<Option<StageId>>,
     waiting_on_quiet_upstream: Mutex<Option<StageId>>,
-    retry_waits: Mutex<RetryWaits>,
+    waits: [Mutex<PolicyWaits>; 3],
+    clock: Mutex<ActivityClock>,
     last_consumed_event_id: Mutex<Option<EventId>>,
     last_output_event_id: Mutex<Option<EventId>>,
     edges: Vec<EdgeProgress>,
@@ -92,10 +97,44 @@ pub struct HeartbeatState {
 }
 
 #[derive(Debug, Default)]
-struct RetryWaits {
+struct PolicyWaits {
     open: usize,
     started_at: Option<Instant>,
     prior_activity: u8,
+}
+
+#[derive(Debug)]
+struct ActivityClock {
+    kind: StageActivityKind,
+    since: Instant,
+    totals: [Duration; 8],
+}
+
+/// A deliberate wait that a stage's own policy or its downstream credits
+/// impose. Each wait has its own state while it lasts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PolicyWait {
+    Retry,
+    Limiter,
+    Credit,
+}
+
+impl PolicyWait {
+    fn activity(self) -> u8 {
+        match self {
+            Self::Retry => HANDLER_ACTIVITY_WAITING_TO_RETRY,
+            Self::Limiter => HANDLER_ACTIVITY_WAITING_FOR_LIMITER,
+            Self::Credit => HANDLER_ACTIVITY_BACKPRESSURED,
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::Retry => 0,
+            Self::Limiter => 1,
+            Self::Credit => 2,
+        }
+    }
 }
 
 impl HeartbeatState {
@@ -116,7 +155,12 @@ impl HeartbeatState {
             processing_event_id: Mutex::new(None),
             processing_upstream: Mutex::new(None),
             waiting_on_quiet_upstream: Mutex::new(None),
-            retry_waits: Mutex::new(RetryWaits::default()),
+            waits: Default::default(),
+            clock: Mutex::new(ActivityClock {
+                kind: StageActivityKind::Polling,
+                since: Instant::now(),
+                totals: [Duration::ZERO; 8],
+            }),
             last_consumed_event_id: Mutex::new(None),
             last_output_event_id: Mutex::new(None),
             edges,
@@ -139,9 +183,19 @@ impl HeartbeatState {
             .processing_upstream
             .lock()
             .expect("processing_upstream lock") = None;
+        self.account();
     }
 
     pub fn mark_processing(&self, upstream: Option<StageId>, event_id: EventId) {
+        self.enter_processing(upstream, Some(event_id));
+    }
+
+    /// Mark a source poll as processing. A poll has no input event.
+    pub fn mark_source_poll(&self) {
+        self.enter_processing(None, None);
+    }
+
+    fn enter_processing(&self, upstream: Option<StageId>, event_id: Option<EventId>) {
         self.handler_activity
             .store(HANDLER_ACTIVITY_PROCESSING, Ordering::Release);
         *self
@@ -151,11 +205,12 @@ impl HeartbeatState {
         *self
             .processing_event_id
             .lock()
-            .expect("processing_event_id lock") = Some(event_id);
+            .expect("processing_event_id lock") = event_id;
         *self
             .processing_upstream
             .lock()
             .expect("processing_upstream lock") = upstream;
+        self.account();
     }
 
     /// Mark the stage as blocked-by-rule on a quiet input (FLOWIP-095d).
@@ -171,11 +226,11 @@ impl HeartbeatState {
             .waiting_on_quiet_upstream
             .lock()
             .expect("waiting_on_quiet_upstream lock") = upstream;
+        self.account();
     }
 
-    fn begin_retry_wait(&self) {
-        let mut waits = self
-            .retry_waits
+    fn begin_wait(&self, wait: PolicyWait) {
+        let mut waits = self.waits[wait.index()]
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         waits.open = waits.open.saturating_add(1);
@@ -183,13 +238,13 @@ impl HeartbeatState {
             waits.started_at = Some(Instant::now());
             waits.prior_activity = self
                 .handler_activity
-                .swap(HANDLER_ACTIVITY_WAITING_TO_RETRY, Ordering::AcqRel);
+                .swap(wait.activity(), Ordering::AcqRel);
+            self.account();
         }
     }
 
-    fn end_retry_wait(&self) {
-        let mut waits = self
-            .retry_waits
+    fn end_wait(&self, wait: PolicyWait) {
+        let mut waits = self.waits[wait.index()]
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         waits.open = waits.open.saturating_sub(1);
@@ -200,12 +255,13 @@ impl HeartbeatState {
         let restored = self
             .handler_activity
             .compare_exchange(
-                HANDLER_ACTIVITY_WAITING_TO_RETRY,
+                wait.activity(),
                 waits.prior_activity,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
             .is_ok();
+        self.account();
         if !restored || waits.prior_activity != HANDLER_ACTIVITY_PROCESSING {
             return;
         }
@@ -221,10 +277,68 @@ impl HeartbeatState {
     pub fn mark_draining(&self) {
         self.stage_mode
             .store(STAGE_MODE_DRAINING, Ordering::Release);
+        self.account();
     }
 
     pub fn mark_completed(&self) {
         self.completed.store(true, Ordering::Release);
+        self.account();
+    }
+
+    fn kind_now(&self) -> StageActivityKind {
+        match self.handler_activity.load(Ordering::Acquire) {
+            HANDLER_ACTIVITY_PROCESSING => StageActivityKind::Processing,
+            HANDLER_ACTIVITY_WAITING_TO_RETRY => StageActivityKind::WaitingToRetry,
+            HANDLER_ACTIVITY_WAITING_FOR_LIMITER => StageActivityKind::WaitingForLimiter,
+            HANDLER_ACTIVITY_BACKPRESSURED => StageActivityKind::Backpressured,
+            activity => {
+                if self.completed.load(Ordering::Acquire) {
+                    StageActivityKind::Completed
+                } else if self.stage_mode.load(Ordering::Acquire) == STAGE_MODE_DRAINING {
+                    StageActivityKind::Draining
+                } else if activity == HANDLER_ACTIVITY_WAITING_QUIET {
+                    StageActivityKind::WaitingOnQuietInput
+                } else {
+                    StageActivityKind::Polling
+                }
+            }
+        }
+    }
+
+    fn account(&self) {
+        let mut clock = self
+            .clock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let kind = self.kind_now();
+        if clock.kind == kind {
+            return;
+        }
+        let now = Instant::now();
+        let left = usize::from(clock.kind.code());
+        let spent = now.saturating_duration_since(clock.since);
+        clock.totals[left] += spent;
+        clock.kind = kind;
+        clock.since = now;
+    }
+
+    /// The seconds of each state since the stage started, with the current
+    /// state counted up to now.
+    pub fn activity_seconds(&self) -> StageActivitySeconds {
+        let clock = self
+            .clock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let open = Instant::now().saturating_duration_since(clock.since);
+        StageActivitySeconds::from_fn(|kind| {
+            let total = clock.totals[usize::from(kind.code())];
+            let total = if kind == clock.kind {
+                total + open
+            } else {
+                total
+            };
+            total.as_secs_f64()
+        })
     }
 
     pub fn record_data_read(&self, upstream: StageId, event_id: EventId) {
@@ -281,17 +395,9 @@ impl HeartbeatState {
     }
 
     fn current_activity(&self) -> StageActivity {
-        match self.handler_activity.load(Ordering::Acquire) {
-            HANDLER_ACTIVITY_POLLING => {
-                if self.completed.load(Ordering::Acquire) {
-                    StageActivity::Completed
-                } else if self.stage_mode.load(Ordering::Acquire) == STAGE_MODE_DRAINING {
-                    StageActivity::Draining
-                } else {
-                    StageActivity::Polling
-                }
-            }
-            HANDLER_ACTIVITY_PROCESSING => {
+        match self.kind_now() {
+            StageActivityKind::Polling => StageActivity::Polling,
+            StageActivityKind::Processing => {
                 let event_id = self
                     .processing_event_id
                     .lock()
@@ -303,22 +409,17 @@ impl HeartbeatState {
                     elapsed_ms,
                 }
             }
-            HANDLER_ACTIVITY_WAITING_QUIET => {
-                if self.completed.load(Ordering::Acquire) {
-                    StageActivity::Completed
-                } else if self.stage_mode.load(Ordering::Acquire) == STAGE_MODE_DRAINING {
-                    StageActivity::Draining
-                } else {
-                    StageActivity::WaitingOnQuietInput {
-                        upstream: *self
-                            .waiting_on_quiet_upstream
-                            .lock()
-                            .expect("waiting_on_quiet_upstream lock"),
-                    }
-                }
-            }
-            HANDLER_ACTIVITY_WAITING_TO_RETRY => StageActivity::WaitingToRetry,
-            _ => StageActivity::Polling,
+            StageActivityKind::WaitingOnQuietInput => StageActivity::WaitingOnQuietInput {
+                upstream: *self
+                    .waiting_on_quiet_upstream
+                    .lock()
+                    .expect("waiting_on_quiet_upstream lock"),
+            },
+            StageActivityKind::WaitingToRetry => StageActivity::WaitingToRetry,
+            StageActivityKind::WaitingForLimiter => StageActivity::WaitingForLimiter,
+            StageActivityKind::Backpressured => StageActivity::Backpressured,
+            StageActivityKind::Draining => StageActivity::Draining,
+            StageActivityKind::Completed => StageActivity::Completed,
         }
     }
 
@@ -357,6 +458,12 @@ impl HeartbeatProcessingGuard {
         state.mark_processing(upstream, event_id);
         Self { state }
     }
+
+    /// Mark a source poll as processing until the guard drops.
+    pub fn source_poll(state: Arc<HeartbeatState>) -> Self {
+        state.mark_source_poll();
+        Self { state }
+    }
 }
 
 impl Drop for HeartbeatProcessingGuard {
@@ -365,20 +472,21 @@ impl Drop for HeartbeatProcessingGuard {
     }
 }
 
-pub(crate) struct RetryWaitGuard {
+pub(crate) struct PolicyWaitGuard {
     state: Arc<HeartbeatState>,
+    wait: PolicyWait,
 }
 
-impl RetryWaitGuard {
-    pub(crate) fn new(state: Arc<HeartbeatState>) -> Self {
-        state.begin_retry_wait();
-        Self { state }
+impl PolicyWaitGuard {
+    pub(crate) fn new(state: Arc<HeartbeatState>, wait: PolicyWait) -> Self {
+        state.begin_wait(wait);
+        Self { state, wait }
     }
 }
 
-impl Drop for RetryWaitGuard {
+impl Drop for PolicyWaitGuard {
     fn drop(&mut self) {
-        self.state.end_retry_wait();
+        self.state.end_wait(self.wait);
     }
 }
 
@@ -398,6 +506,7 @@ pub struct StageLivenessSnapshot {
     pub stage_name: String,
     pub heartbeat_seq: SeqNo,
     pub activity: StageActivity,
+    pub activity_seconds: StageActivitySeconds,
     pub handler_blocked_ms: Option<DurationMs>,
     pub edges: Vec<EdgeLivenessSnapshot>,
 }
@@ -430,6 +539,14 @@ impl LivenessSnapshots {
         guard.insert(stage_id, snapshot);
     }
 
+    fn remove(&self, stage_id: StageId) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.remove(&stage_id);
+    }
+
     pub fn get(&self, stage_id: StageId) -> Option<StageLivenessSnapshot> {
         let guard = self.inner.read().expect("liveness snapshots lock");
         guard.get(&stage_id).cloned()
@@ -449,6 +566,23 @@ pub struct HeartbeatHandle {
     pub state: Arc<HeartbeatState>,
     cancel: watch::Sender<bool>,
     task: tokio::task::AbortHandle,
+}
+
+struct LivenessEntry {
+    snapshots: LivenessSnapshots,
+    stage_id: StageId,
+}
+
+impl LivenessEntry {
+    fn publish(&self, snapshot: StageLivenessSnapshot) {
+        self.snapshots.upsert(self.stage_id, snapshot);
+    }
+}
+
+impl Drop for LivenessEntry {
+    fn drop(&mut self) {
+        self.snapshots.remove(self.stage_id);
+    }
 }
 
 /// Surface a canonical-merge quiet-input wait through the stage heartbeat
@@ -497,6 +631,10 @@ pub fn spawn_heartbeat(
             return;
         }
 
+        let entry = LivenessEntry {
+            snapshots: liveness_snapshots,
+            stage_id,
+        };
         let mut heartbeat_seq = SeqNo(0);
         let mut previous_states = vec![EdgeLivenessState::Healthy; state_for_task.edges.len()];
 
@@ -569,17 +707,15 @@ pub fn spawn_heartbeat(
                         })
                         .collect();
 
-                    liveness_snapshots.upsert(
+                    entry.publish(StageLivenessSnapshot {
                         stage_id,
-                        StageLivenessSnapshot {
-                            stage_id,
-                            stage_name: stage_name.clone(),
-                            heartbeat_seq,
-                            activity,
-                            handler_blocked_ms,
-                            edges: edges_snapshot.clone(),
-                        },
-                    );
+                        stage_name: stage_name.clone(),
+                        heartbeat_seq,
+                        activity,
+                        activity_seconds: state_for_task.activity_seconds(),
+                        handler_blocked_ms,
+                        edges: edges_snapshot.clone(),
+                    });
 
                     // A busy or poisoned lock leaves this optional identity unavailable.
                     let last_consumed_event_id = match state_for_task.last_consumed_event_id.try_lock() {
@@ -685,6 +821,7 @@ mod tests {
                         stage_name: "postgres".into(),
                         heartbeat_seq: SeqNo(1),
                         activity: StageActivity::Polling,
+                        activity_seconds: StageActivitySeconds::default(),
                         handler_blocked_ms: None,
                         edges: Vec::new(),
                     },
@@ -983,6 +1120,37 @@ mod tests {
         handle.cancel();
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancelled_heartbeat_removes_liveness_entry() {
+        tokio::time::pause();
+        let stage_id = StageId::new();
+        let liveness_snapshots = new_liveness_snapshots();
+        let handle = spawn_heartbeat(
+            stage_id,
+            "test_stage".to_string(),
+            Arc::new(StageInstrumentation::new()),
+            liveness_snapshots.clone(),
+            HeartbeatState::new(vec![StageId::new()]),
+            HeartbeatConfig {
+                interval: Duration::from_secs(1),
+                handler_warn_threshold: Duration::from_secs(30),
+                handler_stall_threshold: Duration::from_secs(120),
+                idle_threshold: Duration::from_secs(6),
+                enabled: true,
+            },
+            live_execution(),
+        );
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        tokio::task::yield_now().await;
+        assert!(liveness_snapshots.get(stage_id).is_some());
+        handle.cancel();
+        tokio::task::yield_now().await;
+        assert!(liveness_snapshots.get(stage_id).is_none());
+    }
+
     /// FLOWIP-095d: a canonical-merge quiet-input wait is idle-by-rule and
     /// names the awaited input; processing or polling clears it.
     #[test]
@@ -1080,5 +1248,94 @@ mod tests {
             .all(|edge| edge.state == EdgeLivenessState::Idle));
         wait.abort();
         handle.cancel();
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn heartbeat_limiter_wait_counts_waiting_for_limiter() {
+        let state = HeartbeatState::new(Vec::new());
+        let _processing = HeartbeatProcessingGuard::new(state.clone(), None, EventId::new());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let holds = crate::effects::InputHolds::new(Vec::new(), Some(state.clone()));
+        let wait = tokio::spawn(async move {
+            holds
+                .wait_for_limiter(tokio::time::sleep(Duration::from_secs(3)))
+                .await
+        });
+        tokio::task::yield_now().await;
+        assert!(matches!(
+            state.current_activity(),
+            StageActivity::WaitingForLimiter
+        ));
+
+        tokio::time::advance(Duration::from_secs(3)).await;
+        wait.await.expect("the wait ends");
+        let seconds = state.activity_seconds();
+        assert_eq!(seconds.get(StageActivityKind::WaitingForLimiter), 3.0);
+        assert_eq!(seconds.get(StageActivityKind::Processing), 1.0);
+        assert!(matches!(
+            state.current_activity(),
+            StageActivity::Processing {
+                elapsed_ms: DurationMs(1_000),
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn heartbeat_nested_waits_restore_prior_state() {
+        let state = HeartbeatState::new(Vec::new());
+        let _processing = HeartbeatProcessingGuard::new(state.clone(), None, EventId::new());
+        let retry = PolicyWaitGuard::new(state.clone(), PolicyWait::Retry);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let limiter = PolicyWaitGuard::new(state.clone(), PolicyWait::Limiter);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        drop(limiter);
+        assert!(matches!(
+            state.current_activity(),
+            StageActivity::WaitingToRetry
+        ));
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        drop(retry);
+        assert!(matches!(
+            state.current_activity(),
+            StageActivity::Processing { .. }
+        ));
+        let seconds = state.activity_seconds();
+        assert_eq!(seconds.get(StageActivityKind::WaitingToRetry), 3.0);
+        assert_eq!(seconds.get(StageActivityKind::WaitingForLimiter), 1.0);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn heartbeat_credit_wait_counts_backpressured() {
+        let state = HeartbeatState::new(Vec::new());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let credit = PolicyWaitGuard::new(state.clone(), PolicyWait::Credit);
+        assert!(matches!(
+            state.current_activity(),
+            StageActivity::Backpressured
+        ));
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        drop(credit);
+        assert!(matches!(state.current_activity(), StageActivity::Polling));
+        let seconds = state.activity_seconds();
+        assert_eq!(seconds.get(StageActivityKind::Backpressured), 2.0);
+        assert_eq!(seconds.get(StageActivityKind::Polling), 1.0);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn heartbeat_snapshot_includes_open_state() {
+        let state = HeartbeatState::new(Vec::new());
+        let _poll = HeartbeatProcessingGuard::source_poll(state.clone());
+        tokio::time::advance(Duration::from_millis(1_500)).await;
+        assert_eq!(
+            state.activity_seconds().get(StageActivityKind::Processing),
+            1.5
+        );
+        assert!(matches!(
+            state.current_activity(),
+            StageActivity::Processing { .. }
+        ));
     }
 }

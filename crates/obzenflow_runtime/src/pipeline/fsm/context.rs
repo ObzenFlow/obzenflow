@@ -179,7 +179,7 @@ pub(crate) struct PipelineContext {
     pub(crate) backpressure_registry: Option<Arc<crate::backpressure::BackpressureRegistry>>,
     pub(crate) resources: PipelineResources,
     pub(crate) stage_lifecycle_metrics: HashMap<StageId, ExecutionAccounting>,
-    pub(crate) flow_start_time: Option<std::time::Instant>,
+    pub(crate) run_clock: crate::pipeline::RunClock,
     pub(crate) stop_intent: StopIntent,
     pub(crate) termination: TerminationState,
     // Scheduling deadlines must use the same clock as the supervisor's Tokio timer.

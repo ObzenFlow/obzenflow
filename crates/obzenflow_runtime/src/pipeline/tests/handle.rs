@@ -41,6 +41,8 @@ fn empty_extras() -> FlowHandleExtras {
         archive_flow_evidence: Default::default(),
         feed_plan: Default::default(),
         liveness_snapshots: None,
+        reader_positions: None,
+        run_clock: Default::default(),
         run_substrate: RunSubstrateState::Ephemeral,
     }
 }

@@ -13,6 +13,7 @@ mod lifecycle;
 pub mod max_iterations;
 mod metrics;
 pub(crate) mod resources;
+mod run_clock;
 pub mod supervisor;
 mod termination;
 
@@ -24,3 +25,4 @@ pub use config::{ObserverConfig, StageConfig as PipelineStageConfig, StageHandle
 pub use handle::{FlowHandle, RunJournals};
 pub use lifecycle::{FlowStartControlOutcome, FlowStopMode, PipelineControl, PipelineState};
 pub use max_iterations::MaxIterations;
+pub use run_clock::RunClock;

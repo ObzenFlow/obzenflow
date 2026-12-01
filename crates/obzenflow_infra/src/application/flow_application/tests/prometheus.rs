@@ -39,13 +39,18 @@ impl HeldInput for Held {
     async fn read(
         &self,
         from: &HeldRead,
-        _ctx: &obzenflow_runtime::queries::QueryContext,
+        ctx: &obzenflow_runtime::queries::QueryContext,
     ) -> Result<FiniteRead<IdlePayload, HeldRead>, obzenflow_runtime::queries::QueryError> {
         match from.0 {
-            0 => Ok(FiniteRead::Batch {
-                records: vec![IdlePayload; FIRST],
-                next: HeldRead(1),
-            }),
+            0 => {
+                ctx.observe(obzenflow_runtime::queries::SourceRemaining {
+                    records: SECOND as u64,
+                });
+                Ok(FiniteRead::Batch {
+                    records: vec![IdlePayload; FIRST],
+                    next: HeldRead(1),
+                })
+            }
             1 => {
                 self.release.acquire().await.unwrap().forget();
                 Ok(FiniteRead::Batch {
@@ -190,6 +195,14 @@ enabled = true
         series(response, "obzenflow_events_total", "stage=\"sink\"") == Some(FIRST as u64)
     })
     .await;
+    scrape_until(address, |response| {
+        series(
+            response,
+            "obzenflow_source_remaining_records",
+            "stage=\"src\"",
+        ) == Some(SECOND as u64)
+    })
+    .await;
     assert!(matches!(flow.current_state(), PipelineState::Running));
 
     release.add_permits(1);
@@ -263,6 +276,48 @@ enabled = true
     ] {
         assert!(!response.contains(retired), "{retired}: {response}");
     }
+    let positions = |response: &str| -> Vec<(String, u64)> {
+        response
+            .lines()
+            .filter(|line| line.starts_with("obzenflow_journal_reader_position{"))
+            .map(|line| {
+                let journal = line.split("journal_id=\"").nth(1).unwrap();
+                let journal = journal.split('"').next().unwrap().to_string();
+                (journal, line.rsplit(' ').next().unwrap().parse().unwrap())
+            })
+            .collect()
+    };
+    let response = scrape_until(address, |response| {
+        let positions = positions(response);
+        !positions.is_empty()
+            && positions.iter().all(|(journal, position)| {
+                series(
+                    response,
+                    "obzenflow_journal_committed_records",
+                    &format!("journal_id=\"{journal}\""),
+                ) == Some(*position)
+            })
+    })
+    .await;
+    let source_data = run
+        .stage_journals
+        .iter()
+        .map(|(role, _)| role)
+        .find(|role| {
+            role.kind == RunJournalKind::Data && role.stage.as_ref().is_some_and(|s| s.key == "src")
+        })
+        .expect("the source has a data journal")
+        .id;
+    let sink = run
+        .stage_journals
+        .iter()
+        .find_map(|(role, _)| role.stage.as_ref().filter(|stage| stage.key == "sink"))
+        .expect("the sink has a journal")
+        .id;
+    let reader = format!(
+        "obzenflow_journal_reader_position{{flow_id=\"{flow_id}\",journal_id=\"{source_data}\",reader_stage_id=\"{sink}\"}}"
+    );
+    assert!(response.contains(&reader), "{reader}: {response}");
     scrape(address).await;
     for ((_, journal), (role, records)) in run.stage_journals.iter().zip(&stage_records) {
         assert_eq!(

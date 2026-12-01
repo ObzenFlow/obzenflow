@@ -8,6 +8,7 @@
 //! They have a unique "WaitingForGun" state that ensures they don't
 //! start emitting events until the pipeline is ready.
 
+use crate::stages::common::heartbeat::HeartbeatHandle;
 use crate::stages::common::stage_handle::{
     FORCE_SHUTDOWN_MESSAGE, STOP_REASON_TIMEOUT, STOP_REASON_USER_STOP,
 };
@@ -396,6 +397,8 @@ pub struct InfiniteSourceResources<H> {
     /// Committed source diagnostic the lifecycle failure links to (084n B2).
     pub(crate) failure_causal_event_id: Option<obzenflow_core::EventId>,
 
+    pub(crate) heartbeat: Option<HeartbeatHandle>,
+
     /// Phantom to keep the handler type in the context's type parameters
     _marker: PhantomData<H>,
 }
@@ -414,6 +417,7 @@ pub struct InfiniteSourceContextInit {
     pub control_strategy: Arc<dyn CompletionGate>,
     pub backpressure_writer: BackpressureWriter,
     pub output_contract: OutcomeContract,
+    pub heartbeat: Option<HeartbeatHandle>,
 }
 
 impl<H> InfiniteSourceResources<H> {
@@ -439,6 +443,7 @@ impl<H> InfiniteSourceResources<H> {
             backpressure_pulse: BackpressureActivityPulse::new(),
             backpressure_stall: Default::default(),
             failure_causal_event_id: None,
+            heartbeat: init.heartbeat,
             _marker: PhantomData,
         }
     }

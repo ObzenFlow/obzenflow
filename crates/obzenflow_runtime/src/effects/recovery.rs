@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::backpressure::BackpressureReader;
-use crate::stages::common::heartbeat::RetryWaitGuard;
+use crate::stages::common::heartbeat::{PolicyWait, PolicyWaitGuard};
 use crate::stages::common::supervision::backpressure_drain::CONTROL_RESPONSIVENESS_CAP;
 use obzenflow_core::event::CausalFrontier;
 use obzenflow_core::MiddlewareExecutionScope;
@@ -20,8 +20,8 @@ pub struct InputHolds {
 }
 
 impl InputHolds {
-    /// Holds on `readers`, one per input edge. Each wait also reports the
-    /// stage's heartbeat as waiting to retry.
+    /// Holds on `readers`, one per input edge. Each wait also sets its state
+    /// on the stage's heartbeat.
     pub fn new(
         readers: impl IntoIterator<Item = BackpressureReader>,
         heartbeat: Option<Arc<HeartbeatState>>,
@@ -32,10 +32,23 @@ impl InputHolds {
         }
     }
 
+    /// Await the permit of a rate limiter. The stage shows
+    /// `waiting_for_limiter` until the permit arrives.
+    pub async fn wait_for_limiter<F: std::future::Future>(&self, permit: F) -> F::Output {
+        let _waiting = self
+            .heartbeat
+            .clone()
+            .map(|state| PolicyWaitGuard::new(state, PolicyWait::Limiter));
+        permit.await
+    }
+
     /// Wait for `delay`, renewing every hold at the control cadence. Renewals
     /// stop when the wait ends or is dropped.
     pub async fn wait_to_retry(&self, delay: Duration) {
-        let _waiting = self.heartbeat.clone().map(RetryWaitGuard::new);
+        let _waiting = self
+            .heartbeat
+            .clone()
+            .map(|state| PolicyWaitGuard::new(state, PolicyWait::Retry));
         let deadline = Instant::now().checked_add(delay);
         let mut renewal = Instant::now();
         loop {

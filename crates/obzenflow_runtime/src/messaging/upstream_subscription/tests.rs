@@ -4752,3 +4752,76 @@ async fn every_delivery_path_refuses_an_error_marked_record() {
     journal_a.append_with_clock(rejected_row(stage_a), VectorClock::new());
     assert_eq!(first_poll_error(&mut recorded).await, refusal);
 }
+
+async fn positioned_upstream() -> (Arc<dyn Journal<ChainEvent>>, StageId) {
+    let upstream = StageId::new();
+    let journal: Arc<dyn Journal<ChainEvent>> =
+        Arc::new(TestJournal::new(JournalOwner::stage(upstream)));
+    let writer_id = WriterId::Stage(upstream);
+    for event in [
+        ChainEventFactory::stage_running(writer_id, upstream),
+        ChainEventFactory::data_event(
+            writer_id,
+            "test.event",
+            std::num::NonZeroU32::MIN,
+            json!({"n": 1}),
+        ),
+        ChainEventFactory::eof_event(writer_id, true),
+    ] {
+        journal.append(event, Default::default()).await.unwrap();
+    }
+    (journal, upstream)
+}
+
+async fn positioned_subscription(
+    journal: &Arc<dyn Journal<ChainEvent>>,
+    upstream: StageId,
+    positions: &crate::messaging::ReaderPositions,
+    reader: StageId,
+) -> UpstreamSubscription<ChainEvent> {
+    UpstreamSubscription::new_with_names(
+        "test_owner",
+        &[(upstream, "upstream".to_string(), journal.clone())],
+    )
+    .await
+    .unwrap()
+    .transport_only()
+    .with_reader_positions(positions, reader)
+}
+
+#[tokio::test]
+async fn reader_position_after_reads_counts_records() {
+    let (journal, upstream) = positioned_upstream().await;
+    let positions = crate::messaging::ReaderPositions::new();
+    let reader = StageId::new();
+    let mut subscription = positioned_subscription(&journal, upstream, &positions, reader).await;
+    let mut reader_progress = [ReaderProgress::new(upstream)];
+    for _ in 0..2 {
+        let poll = subscription
+            .poll_next_with_state("test_fsm", Some(&mut reader_progress[..]))
+            .await;
+        assert!(!matches!(poll, PollResult::Error(_)), "{poll:?}");
+    }
+    assert_eq!(
+        positions.sample(),
+        [crate::messaging::ReaderSample {
+            journal_id: *journal.id(),
+            reader,
+            state: crate::messaging::ReaderState::Taken(2),
+        }]
+    );
+}
+
+#[tokio::test]
+async fn reader_position_after_eof_returns_ended() {
+    let (journal, upstream) = positioned_upstream().await;
+    let positions = crate::messaging::ReaderPositions::new();
+    let reader = StageId::new();
+    let mut subscription = positioned_subscription(&journal, upstream, &positions, reader).await;
+    let mut reader_progress = [ReaderProgress::new(upstream)];
+    drive_subscription_to_eof(&mut subscription, &mut reader_progress).await;
+    assert_eq!(
+        positions.sample()[0].state,
+        crate::messaging::ReaderState::Ended
+    );
+}

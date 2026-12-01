@@ -7,6 +7,8 @@
 pub mod config;
 pub mod event_ingestion;
 pub mod flow_control;
+#[cfg(feature = "warp-server")]
+pub(crate) mod journal_tail;
 #[cfg(feature = "prometheus")]
 pub mod metrics;
 #[cfg(feature = "warp-server")]

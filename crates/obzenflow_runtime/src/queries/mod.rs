@@ -17,6 +17,7 @@ pub(crate) use request::QueryCall;
 #[doc(hidden)]
 pub use request::{QueryRequest, QueryResult};
 
+pub use obzenflow_core::event::observability::SourceRemaining;
 pub use obzenflow_core::event::payloads::execution_payload::SourcePollErrorKind;
 pub use obzenflow_core::event::SourceDiagnosticReason;
 pub use obzenflow_core::source::{QueryBookmark, QueryError};

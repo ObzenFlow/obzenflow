@@ -10,7 +10,7 @@
 use crate::event::context::StageType;
 use crate::event::observability::{
     EdgeLivenessState, HttpPullMeasurements, HttpSurfaceRouteMetricsSnapshot, MeasurementWindow,
-    StageActivity,
+    StageActivity, StageActivitySeconds,
 };
 use crate::event::payloads::system_payload::{
     ContractName, ContractResultStatusLabel, SystemFeedRole,
@@ -63,9 +63,6 @@ pub struct AppMetricsSnapshot {
     /// In-flight events by stage
     pub in_flight: HashMap<StageId, f64>,
 
-    /// CPU usage ratio by stage (0.0-1.0)
-    pub cpu_usage_ratio: HashMap<StageId, f64>,
-
     /// Memory usage in bytes by stage
     pub memory_bytes: HashMap<StageId, f64>,
 
@@ -74,9 +71,6 @@ pub struct AppMetricsSnapshot {
 
     /// Amendments total by stage
     pub amendments_total: HashMap<StageId, u64>,
-
-    /// Saturation ratio by stage (0.0-1.0)
-    pub saturation_ratio: HashMap<StageId, f64>,
 
     /// Failures total by stage (critical failures)
     pub failures_total: HashMap<StageId, u64>,
@@ -199,6 +193,8 @@ pub struct AppMetricsSnapshot {
     ///
     /// Keyed by stage ID (labels attach via `stage_metadata`).
     pub http_pull_metrics: HashMap<StageId, HttpPullMeasurements>,
+    #[serde(default)]
+    pub source_remaining: HashMap<StageId, u64>,
 
     /// AI chunking metrics derived from `ai_chunking.snapshot` wide events (FLOWIP-086z).
     ///
@@ -345,6 +341,9 @@ pub struct InfraMetricsSnapshot {
 
     /// Continuous liveness metrics derived from the in-memory heartbeat snapshots store (FLOWIP-063e).
     pub liveness_metrics: LivenessMetricsSnapshot,
+
+    #[serde(default)]
+    pub flow_elapsed_seconds: Option<f64>,
 }
 
 /// Snapshot of continuous heartbeat-derived liveness metrics (FLOWIP-063e).
@@ -357,6 +356,9 @@ pub struct LivenessMetricsSnapshot {
 
     /// Latest observed activity, independent of its reporting representation.
     pub stage_activity: HashMap<StageId, StageActivity>,
+
+    #[serde(default)]
+    pub stage_activity_seconds: HashMap<StageId, StageActivitySeconds>,
 
     /// Edge idle time (seconds) per edge (upstream, downstream).
     pub edge_idle_seconds: HashMap<(StageId, StageId), f64>,
@@ -490,14 +492,28 @@ pub struct FlowLifecycleMetricsSnapshot {
 }
 
 /// The write health of each journal of one run that reports it. It also holds
-/// the identity and role of each of these journals, and the configured
-/// `journal.sync` of a durable run.
+/// the identity and role of each of these journals, the configured
+/// `journal.sync` of a durable run, and the position of each subscription
+/// reader in the journal that it reads.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct JournalMetricsSnapshot {
     pub flow_id: Option<FlowId>,
     pub run_journals: Vec<RunJournal>,
     pub journals: HashMap<JournalId, JournalWriteHealth>,
     pub sync: Option<String>,
+    pub reader_positions: Vec<JournalReaderPosition>,
+}
+
+/// The position of one subscription reader in the journal that it reads. The
+/// position counts the records that the reader took from the start of the
+/// journal, as `JournalWriteHealth::committed_records` counts them. When the
+/// reader received the end of its input, the position is the number of
+/// committed records in the journal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JournalReaderPosition {
+    pub journal_id: JournalId,
+    pub reader: StageId,
+    pub position: u64,
 }
 
 /// The committed contents of one journal and the appends that settled after
@@ -590,11 +606,9 @@ impl Default for AppMetricsSnapshot {
             error_counts_by_kind: HashMap::new(),
             processing_times: HashMap::new(),
             in_flight: HashMap::new(),
-            cpu_usage_ratio: HashMap::new(),
             memory_bytes: HashMap::new(),
             anomalies_total: HashMap::new(),
             amendments_total: HashMap::new(),
-            saturation_ratio: HashMap::new(),
             failures_total: HashMap::new(),
             event_loops_total: HashMap::new(),
             event_loops_with_work_total: HashMap::new(),
@@ -631,6 +645,7 @@ impl Default for AppMetricsSnapshot {
             contract_metrics: ContractMetricsSnapshot::default(),
             http_surface_metrics: Vec::new(),
             http_pull_metrics: HashMap::new(),
+            source_remaining: HashMap::new(),
             ai_chunking_metrics: HashMap::new(),
             retry_metrics: HashMap::new(),
             flow_metrics: None,
@@ -656,6 +671,7 @@ impl Default for InfraMetricsSnapshot {
             journal_metrics: JournalMetricsSnapshot::default(),
             stage_metrics: HashMap::new(),
             liveness_metrics: LivenessMetricsSnapshot::default(),
+            flow_elapsed_seconds: None,
         }
     }
 }

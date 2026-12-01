@@ -151,7 +151,7 @@ impl Window {
                     self.transactional.clone(),
                 ],
                 output_contract: OutcomeContract::empty(),
-                backpressure_readers: Vec::new(),
+                input_holds: Default::default(),
                 lineage: obzenflow_core::config::LineagePolicy::default(),
                 catch_up: None,
             }),

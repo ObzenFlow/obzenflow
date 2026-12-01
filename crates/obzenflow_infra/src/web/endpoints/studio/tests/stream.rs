@@ -513,6 +513,35 @@ async fn completed_tape() -> (TestJournals, Vec<CompositeDefinition>, EventId) {
 }
 
 #[tokio::test]
+async fn fresh_connection_ended_run_returns_terminal() {
+    let system = SystemId::new();
+    let journals = TestJournals::new(system, &[]);
+    for event in [
+        serde_json::json!({"pipeline_event": "running", "stage_count": 0}),
+        serde_json::json!({"pipeline_event": "completed", "duration_ms": 50_000, "metrics": {"events_in_total": 0, "events_out_total": 0, "errors_total": 0}}),
+        serde_json::json!({"pipeline_event": "drained"}),
+    ] {
+        append(
+            journals.system.as_ref(),
+            system.into(),
+            SystemPayload::PipelineLifecycle(serde_json::from_value(event).unwrap()),
+        )
+        .await;
+    }
+    let body = request_body(journals, vec![], None).await;
+    let flow: Vec<_> = frames(&body, "flow_lifecycle")
+        .into_iter()
+        .map(|frame| frame_payload(frame)["event_type"].clone())
+        .collect();
+    assert_eq!(flow, ["flow_running", "flow_completed", "flow_drained"]);
+    let position = |name: &str| {
+        body.iter()
+            .position(|frame| frame.event.as_deref() == Some(name))
+    };
+    assert!(position("flow_lifecycle") < position("bootstrap"));
+}
+
+#[tokio::test]
 async fn fresh_valid_resume_and_missing_cursor_converge_on_terminal_snapshot() {
     let (journal, definitions, terminal_id) = completed_tape().await;
 

@@ -578,6 +578,11 @@ impl<H: UnifiedAsyncInfiniteSourceHandler + Send + Sync + 'static> HandlerSuperv
             InfiniteSourceState::Running | InfiniteSourceState::Draining => {
                 // Drain any pending outputs first so backpressure doesn't let sources
                 // accumulate unbounded in-memory batches.
+                if matches!(state, InfiniteSourceState::Draining) {
+                    if let Some(heartbeat) = &ctx.heartbeat {
+                        heartbeat.state.mark_draining();
+                    }
+                }
                 let flow_id = ctx.flow_id.to_string();
                 let stage_flow_context = make_flow_context(
                     &ctx.flow_name,
@@ -594,7 +599,7 @@ impl<H: UnifiedAsyncInfiniteSourceHandler + Send + Sync + 'static> HandlerSuperv
                         pending_outputs: &mut ctx.pending_outputs,
                         stage_flow_context: &stage_flow_context,
                         stage_id: self.stage_id,
-                        heartbeat_state: None,
+                        heartbeat_state: ctx.heartbeat.as_ref().map(|heartbeat| &heartbeat.state),
                         data_journal: &ctx.data_journal,
                         error_journal: &ctx.error_journal,
                         instrumentation: &ctx.instrumentation,
@@ -738,9 +743,18 @@ impl<H: UnifiedAsyncInfiniteSourceHandler + Send + Sync + 'static> HandlerSuperv
                 let live_poll = !replaying && !handler.has_pending_records();
                 let source_boundary = self.source_boundary.clone().filter(|_| live_poll);
                 let invoked = std::sync::atomic::AtomicBool::new(false);
+                let poll_heartbeat = ctx
+                    .heartbeat
+                    .as_ref()
+                    .map(|heartbeat| heartbeat.state.clone());
+                let holds = self.reads.input_holds.clone();
                 let boundary_future = around_source_boundary(
                     source_boundary,
+                    holds,
                     Box::pin(async {
+                        let _processing = poll_heartbeat.clone().map(
+                            crate::stages::common::heartbeat::HeartbeatProcessingGuard::source_poll,
+                        );
                         invoked.store(true, Ordering::Relaxed);
                         let poll_started_at = time::Instant::now();
                         let invocation = self

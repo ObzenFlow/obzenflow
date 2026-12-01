@@ -3,7 +3,8 @@
 // https://obzenflow.dev
 
 use obzenflow_core::journal::factory::RunSubstrateState;
-use obzenflow_core::metrics::JournalMetricsSnapshot;
+use obzenflow_core::metrics::{JournalMetricsSnapshot, JournalReaderPosition};
+use obzenflow_runtime::messaging::{ReaderPositions, ReaderState};
 use obzenflow_runtime::pipeline::RunJournals;
 use obzenflow_runtime::runtime_config::schema::DEFAULT_OBSERVATION_EXPORT_INTERVAL_MS;
 use obzenflow_runtime::runtime_config::FlowEffectiveConfig;
@@ -12,14 +13,29 @@ use std::time::Duration;
 pub(super) struct JournalHealthSampler {
     journals: RunJournals,
     sync: Option<&'static str>,
+    readers: Option<ReaderPositions>,
 }
 
 impl JournalHealthSampler {
     pub(super) fn new(journals: RunJournals, sync: Option<&'static str>) -> Self {
-        Self { journals, sync }
+        Self {
+            journals,
+            sync,
+            readers: None,
+        }
+    }
+
+    pub(super) fn with_readers(mut self, readers: Option<ReaderPositions>) -> Self {
+        self.readers = readers;
+        self
     }
 
     pub(super) fn sample(&self) -> JournalMetricsSnapshot {
+        let readers = self
+            .readers
+            .as_ref()
+            .map(ReaderPositions::sample)
+            .unwrap_or_default();
         let mut snapshot = JournalMetricsSnapshot {
             flow_id: Some(self.journals.flow_id),
             sync: self.sync.map(str::to_owned),
@@ -41,6 +57,22 @@ impl JournalHealthSampler {
                 snapshot.run_journals.push(role.clone());
             }
         }
+        snapshot.reader_positions = readers
+            .into_iter()
+            .filter_map(|sample| {
+                let position = match sample.state {
+                    ReaderState::Taken(taken) => taken,
+                    ReaderState::Ended => {
+                        snapshot.journals.get(&sample.journal_id)?.committed_records
+                    }
+                };
+                Some(JournalReaderPosition {
+                    journal_id: sample.journal_id,
+                    reader: sample.reader,
+                    position,
+                })
+            })
+            .collect();
         snapshot
     }
 }
