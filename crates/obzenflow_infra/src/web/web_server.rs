@@ -316,6 +316,9 @@ pub(crate) async fn bind_managed_host(
     server.register_endpoint(Box::new(
         FlowControlEndpoint::new(flow_handle.clone()).with_target(control_target),
     ))?;
+    server.register_endpoint(Box::new(
+        super::endpoints::journal_tail::JournalTailEndpoint::new(flow_handle.run_journals()),
+    ))?;
 
     for endpoint in extra_endpoints {
         server.register_endpoint(endpoint)?;

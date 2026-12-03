@@ -81,6 +81,10 @@ pub trait JournalStorage<T: JournalEvent>: Send + Sync {
         None
     }
 
+    fn storage_write_health(&self) -> Option<crate::metrics::JournalWriteHealth> {
+        None
+    }
+
     async fn storage_read_metrics_tail(
         &self,
     ) -> Result<Vec<JournalRecord<T::Payload>>, JournalError> {
@@ -118,6 +122,9 @@ impl<T: JournalEvent, S: JournalStorage<T> + ?Sized> Journal<T> for S {
     }
     fn observation_reader(&self) -> Option<&dyn super::JournalObservationReader> {
         self.storage_observation_reader()
+    }
+    fn write_health(&self) -> Option<crate::metrics::JournalWriteHealth> {
+        self.storage_write_health()
     }
     fn configure(&self, config: JournalConfig) -> Result<(), JournalError> {
         self.storage_configure(config)

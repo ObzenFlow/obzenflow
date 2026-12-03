@@ -311,6 +311,7 @@ impl RepeatableEffectOperation {
 pub struct SingleUseEffectOperation {
     call: Box<dyn FnOnce(PhysicalCallLifecycle) -> EffectCall + Send>,
     provenance: SingleUseEffectProvenance,
+    input_holds: InputHolds,
 }
 
 /// One prepared transactional physical call and its lifecycle receipt.
@@ -372,7 +373,19 @@ impl SingleUseEffectOperation {
         Self {
             call: Box::new(move |lifecycle| Box::pin(call(lifecycle))),
             provenance: SingleUseEffectProvenance::new(),
+            input_holds: InputHolds::default(),
         }
+    }
+
+    pub(super) fn with_input_holds(mut self, holds: InputHolds) -> Self {
+        self.input_holds = holds;
+        self
+    }
+
+    /// `SingleUseEffectOperation::input_holds` gives the input holds of the
+    /// stage. A policy wait before the call uses them.
+    pub fn input_holds(&self) -> InputHolds {
+        self.input_holds.clone()
     }
 
     pub(super) fn provenance(&self) -> SingleUseEffectProvenance {
@@ -389,7 +402,9 @@ impl SingleUseEffectOperation {
 
     /// Prepare the sole physical call without polling it.
     pub fn prepare(self) -> PreparedSingleUseEffectCall {
-        let Self { call, provenance } = self;
+        let Self {
+            call, provenance, ..
+        } = self;
         let receipt = PhysicalCallReceipt::new();
         let lifecycle = PhysicalCallLifecycle {
             receipt: receipt.clone(),
@@ -407,7 +422,9 @@ impl SingleUseEffectOperation {
         reason: EffectAbortReason,
         control_events: Vec<ChainEvent>,
     ) -> SingleUseEffectBoundaryReport {
-        let Self { call, provenance } = self;
+        let Self {
+            call, provenance, ..
+        } = self;
         drop(call);
         SingleUseEffectBoundaryReport {
             outcome: SingleUseEffectBoundaryOutcome::Aborted(reason),
@@ -815,6 +832,7 @@ pub trait EffectBoundary: Send + Sync {
         &self,
         _identity: &EffectIdentity,
         _parent: &ChainEvent,
+        _holds: InputHolds,
     ) -> SinkAdmission {
         SinkAdmission::Admitted(SinkPermit {
             closes_group: false,

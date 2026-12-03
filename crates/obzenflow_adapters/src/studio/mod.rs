@@ -51,6 +51,7 @@ pub struct StudioProjection {
     middleware: MiddlewareView,
     aliases: ContractBoundaryAliases,
     flow_state: ObservedFlowState,
+    pipeline_facts: Vec<obzenflow_core::event::journal_record::SystemJournalRecord>,
     /// Latest values already projected into this connection's SSE frames.
     emitted_observations: LatestObservationMap,
     live_measurements: Option<Arc<dyn ObservationSource>>,
@@ -69,6 +70,7 @@ impl Clone for StudioProjection {
             middleware: self.middleware.clone(),
             aliases: self.aliases.clone(),
             flow_state: self.flow_state,
+            pipeline_facts: self.pipeline_facts.clone(),
             emitted_observations: self.emitted_observations.retained_copy(),
             live_measurements: self.live_measurements.clone(),
             latest_observations: self.latest_observations.retained_copy(),
@@ -92,6 +94,7 @@ impl StudioProjection {
             middleware: MiddlewareView::default(),
             aliases,
             flow_state: ObservedFlowState::Inactive,
+            pipeline_facts: Vec::new(),
             emitted_observations: Default::default(),
             live_measurements: None,
             latest_observations: Default::default(),
@@ -282,7 +285,12 @@ impl StudioProjection {
     }
 
     pub fn snapshots(&self) -> Vec<SseFrame> {
-        let mut frames = self.stages.snapshot_frames();
+        let mut frames: Vec<SseFrame> = self
+            .pipeline_facts
+            .iter()
+            .filter_map(facts::system_frame)
+            .collect();
+        frames.extend(self.stages.snapshot_frames());
         frames.extend(self.resume_snapshots());
         frames
     }
@@ -327,6 +335,9 @@ impl StudioProjection {
         let SystemPayload::PipelineLifecycle(event) = &envelope.payload else {
             return;
         };
+        if facts::system_frame(envelope).is_some() {
+            self.pipeline_facts.push(envelope.clone());
+        }
         self.flow_state = match event {
             PipelineLifecycleEvent::Running { .. }
             | PipelineLifecycleEvent::ReconstructionCompleted { .. }

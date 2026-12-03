@@ -112,6 +112,7 @@ impl ObservabilityContext {
                 ObservationRecord::ResourceUsage { cpu_percent, .. } => cpu_percent.is_finite(),
                 ObservationRecord::Llm { .. }
                 | ObservationRecord::HttpPull(_)
+                | ObservationRecord::SourceRemaining(_)
                 | ObservationRecord::BackpressureActivity { .. }
                 | ObservationRecord::AiChunkingWork { .. }
                 | ObservationRecord::StageHeartbeat { .. }

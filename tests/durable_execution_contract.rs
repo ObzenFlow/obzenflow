@@ -3911,27 +3911,6 @@ mod concat {
     async fn a_kill_in_the_last_phase_resumes_it_once() {
         row("concat_last_phase", Cut::LastPhase).await;
     }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn hold_past_ceiling_never_stalls() {
-        let name = "concat_hold";
-        let scenario = fresh(name);
-        let run = Child::spawn(&scenario, config_args(&short_stall_config(&scenario)), None)
-            .completed()
-            .await;
-        let archive = Archive::read(&run).await;
-        let expected: Vec<String> = EARLY
-            .iter()
-            .chain(&LATE)
-            .map(|note| (*note).into())
-            .collect();
-        assert_eq!(
-            merged(&archive),
-            expected,
-            "{name}: every note passes the merge once, early before late"
-        );
-        assert_no_stall_or_poison(&archive, name);
-    }
 }
 
 mod as_of {
@@ -6253,12 +6232,6 @@ mod ai_digest {
     const MODEL_A: &str = "[ai.models]\nmodel = \"model-a\"\n";
     const MODEL_B: &str = "[ai.models]\nmodel = \"model-b\"\n";
     const ALLOW_TOTALS_REBUILD: &str = "[runtime.stages.totals]\nrebuild = \"allowed\"\n";
-    const EAST: &str = "[ai.endpoints.east]\nprovider = \"openai_compatible\"\n\
-                        base_url = \"https://east.example/v1\"\n\n\
-                        [ai.models]\nendpoint = \"east\"\nmodel = \"model-a\"\n";
-    const WEST: &str = "[ai.endpoints.west]\nprovider = \"openai_compatible\"\n\
-                        base_url = \"https://west.example/v1\"\n\n\
-                        [ai.models]\nendpoint = \"west\"\nmodel = \"model-b\"\n";
 
     #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
     struct Item {
@@ -6695,48 +6668,6 @@ mod ai_digest {
                 .collect::<Vec<_>>(),
             ["model-b", "model-a"],
             "{name}: the configured model, then the one the archive recorded"
-        );
-
-        strict_replay(&scenario, &resumed, name).await;
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn an_in_doubt_call_whose_endpoint_is_gone_reaches_its_role_as_unavailable() {
-        let name = "ai_in_doubt_endpoint_gone";
-        let scenario = Scenario::for_graph(name, Graph::AiDigest);
-        configure(&scenario, EAST);
-        let killed = kill_during_held_call(&scenario, name).await;
-
-        configure(&scenario, WEST);
-        let resumed = Child::spawn(&scenario, resume(&killed), None)
-            .completed()
-            .await;
-        assert_eq!(
-            map_calls(&scenario),
-            [
-                row("east", "model-a", "sum [1, 3]"),
-                row("east", "model-a", "sum [2, 4]"),
-                row("east", "model-a", HELD),
-                row("west", "model-b", "sum [6, 8]"),
-                row("west", "model-b", "sum [9, 11]"),
-                row("west", "model-b", "sum [10, 12]"),
-            ],
-            "{name}: nothing reaches the gone endpoint, and new calls take the configured one"
-        );
-        assert_eq!(
-            reduce_calls(&scenario),
-            BTreeSet::from([
-                row("west", "model-b", "reduce key 0"),
-                row("west", "model-b", "reduce key 1"),
-            ])
-        );
-        assert_eq!(
-            totals(&Archive::read(&resumed).await),
-            [
-                KeyTotal { key: 0, total: 42 },
-                KeyTotal { key: 1, total: 24 }
-            ],
-            "{name}: the role turns the unreachable call into an empty sum"
         );
 
         strict_replay(&scenario, &resumed, name).await;

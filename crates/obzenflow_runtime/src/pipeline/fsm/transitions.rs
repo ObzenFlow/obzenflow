@@ -229,7 +229,7 @@ pub(super) fn ready_published<'a>(_: &'a S, _: &'a E, _: &'a mut C) -> Decision<
     decided(change(S::ReadyForRun, vec![]))
 }
 pub(super) fn start<'a>(_: &'a S, _: &'a E, ctx: &'a mut C) -> Decision<'a> {
-    ctx.flow_start_time = Some(std::time::Instant::now());
+    ctx.run_clock.start_at(std::time::Instant::now());
     decided(change(
         S::PublishingStart,
         vec![publish(
@@ -462,7 +462,7 @@ fn selected_outcome(ctx: &C) -> ExecutionOutcome {
     if let Some(failure) = &ctx.termination.failure {
         return ExecutionOutcome::Failed(failure.clone());
     }
-    if ctx.flow_start_time.is_none() {
+    if ctx.run_clock.started().is_none() {
         return ExecutionOutcome::NotStarted;
     }
     if matches!(ctx.stop_intent.mode, Some(FlowStopMode::Cancel))
@@ -490,9 +490,12 @@ pub(super) fn children_settled<'a>(state: &'a S, event: &'a E, ctx: &'a mut C) -
             ));
         }
         let outcome = selected_outcome(ctx);
+        let finished = std::time::Instant::now();
+        ctx.run_clock.finish_at(finished);
         let duration = DurationMs(
-            ctx.flow_start_time
-                .map(|start| start.elapsed().as_millis() as u64)
+            ctx.run_clock
+                .started()
+                .map(|start| finished.saturating_duration_since(start).as_millis() as u64)
                 .unwrap_or(0),
         );
         let metrics = compute_flow_lifecycle_metrics(ctx);

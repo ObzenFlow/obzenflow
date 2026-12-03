@@ -769,22 +769,6 @@ impl StageInstrumentation {
         duration_ms > p99 * 3
     }
 
-    /// Get utilization percentage (0-100)
-    pub fn utilization_percentage(&self) -> f64 {
-        if !self.config.enable_utilization {
-            return 0.0;
-        }
-
-        let total_loops = self.event_loops_total.load(Ordering::Relaxed);
-        let loops_with_work = self.event_loops_with_work_total.load(Ordering::Relaxed);
-
-        if total_loops == 0 {
-            0.0
-        } else {
-            (loops_with_work as f64 / total_loops as f64) * 100.0
-        }
-    }
-
     /// Record an error occurrence with a specific ErrorKind.
     pub fn record_error(&self, kind: obzenflow_core::event::status::processing_status::ErrorKind) {
         self.errors_total.fetch_add(1, Ordering::Relaxed);

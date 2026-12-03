@@ -38,3 +38,15 @@ advertise_url = "http://127.0.0.1:9093"
 mode = "enforce"
 window = 64
 stall_timeout_ms = 30000
+
+# Journal attachments and live reporting have independent clocks.
+[runtime.observability]
+mode = "periodic"
+interval_ms = 250
+export_interval_ms = 250
+
+# These are the settings of the demo, at their defaults. Set source_rate_limit =
+# false to remove the source limiter of 1,000 events each second for a measurement.
+[app]
+event_count = 100000
+source_rate_limit = true

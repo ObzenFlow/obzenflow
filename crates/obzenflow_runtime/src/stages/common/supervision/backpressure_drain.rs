@@ -29,7 +29,7 @@ use crate::backpressure::{
 };
 use crate::feed_plan::OutcomeContract;
 use crate::metrics::instrumentation::StageInstrumentation;
-use crate::stages::common::heartbeat::HeartbeatState;
+use crate::stages::common::heartbeat::{HeartbeatState, PolicyWait, PolicyWaitGuard};
 use crate::stages::common::supervision::output_committer::{CommitOptions, OutputCommitter};
 
 /// Outcome of attempting to drain a single pending event.
@@ -139,9 +139,12 @@ pub(crate) async fn drain_one_pending(
     {
         DrainAttempt::Committed { was_data } => Ok(DrainOutcome::Committed { was_data }),
         DrainAttempt::BackedOff { bound, waker } => {
+            let credit = heartbeat_state
+                .map(|state| PolicyWaitGuard::new(state.clone(), PolicyWait::Credit));
             let wait_started = tokio::time::Instant::now();
             suspend_until(&WakeOn::Notify(waker), Some(bound)).await;
             let measured = wait_started.elapsed();
+            drop(credit);
             backpressure_writer.record_wait(measured);
             emit_blocked_pulse(
                 measured,
@@ -170,6 +173,7 @@ pub(crate) struct DirectFactLeaseRequest<'a> {
     pub instrumentation: &'a Arc<StageInstrumentation>,
     pub backpressure_pulse: &'a mut BackpressureActivityPulse,
     pub backpressure_stall: &'a mut StallEpisode,
+    pub heartbeat_state: Option<&'a Arc<HeartbeatState>>,
 }
 
 pub(crate) async fn acquire_direct_fact_lease(
@@ -184,6 +188,7 @@ pub(crate) async fn acquire_direct_fact_lease(
         instrumentation,
         backpressure_pulse,
         backpressure_stall,
+        heartbeat_state,
     } = request;
     match DirectFactLease::try_acquire(writer, bound) {
         Ok(Some(lease)) => {
@@ -231,9 +236,12 @@ pub(crate) async fn acquire_direct_fact_lease(
             let waker = writer
                 .credit_waker()
                 .ok_or_else(|| "generated direct-fact admission has no credit waker".to_string())?;
+            let credit = heartbeat_state
+                .map(|state| PolicyWaitGuard::new(state.clone(), PolicyWait::Credit));
             let wait_started = tokio::time::Instant::now();
             suspend_until(&WakeOn::Notify(waker), Some(wait_bound)).await;
             let measured = wait_started.elapsed();
+            drop(credit);
             writer.record_wait(measured);
             emit_blocked_pulse(measured, instrumentation, writer, backpressure_pulse).await;
             Ok(None)

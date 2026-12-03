@@ -523,6 +523,44 @@ fn every_stage_message_has_the_same_payload_live_and_in_a_snapshot() {
 }
 
 #[test]
+fn snapshot_completed_run_returns_pipeline_facts() {
+    let mut projection = StudioProjection::new(vec![], ContractBoundaryAliases::default()).unwrap();
+    for event in [
+        json!({"pipeline_event": "ready_for_run"}),
+        json!({"pipeline_event": "starting"}),
+        json!({"pipeline_event": "running", "stage_count": 2}),
+        json!({"pipeline_event": "completed", "duration_ms": 50_000, "metrics": {"events_in_total": 3, "events_out_total": 2, "errors_total": 0}}),
+        json!({"pipeline_event": "drained"}),
+    ] {
+        let record = fact(SystemPayload::PipelineLifecycle(
+            serde_json::from_value(event).unwrap(),
+        ));
+        projection.rebuild(&record.into());
+    }
+    let flow: Vec<Value> = projection
+        .snapshots()
+        .iter()
+        .map(payload)
+        .filter(|payload| payload["system_event_type"] == "pipeline_lifecycle")
+        .collect();
+    let events: Vec<&str> = flow
+        .iter()
+        .filter_map(|payload| payload["event_type"].as_str())
+        .collect();
+    assert_eq!(
+        events,
+        [
+            "flow_ready_for_run",
+            "flow_starting",
+            "flow_running",
+            "flow_completed",
+            "flow_drained"
+        ]
+    );
+    assert_eq!(flow[3]["duration_ms"], 50_000);
+}
+
+#[test]
 fn flow_replay_and_metrics_messages_preserve_the_studio_wire_vocabulary() {
     // Each pair is a journal event followed by the JSON Studio should receive.
     let flow_cases = [

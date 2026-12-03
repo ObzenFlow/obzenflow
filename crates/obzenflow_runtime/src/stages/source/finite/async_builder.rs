@@ -11,6 +11,7 @@ use super::handle::FiniteSourceHandle;
 use crate::metrics::instrumentation::StageInstrumentation;
 use crate::stages::common::handlers::source::prepared::AdmittedSource;
 use crate::stages::common::handlers::UnifiedAsyncFiniteSourceHandler;
+use crate::stages::common::heartbeat::{spawn_heartbeat, HeartbeatConfig, HeartbeatState};
 use crate::stages::observer::{ObserverTarget, StageObserverBundle};
 use crate::stages::resources_builder::StageResources;
 use crate::stages::source::replay_lifecycle::ReplayCompletionGuard;
@@ -90,6 +91,30 @@ impl<H: UnifiedAsyncFiniteSourceHandler + Send + Sync + 'static> SupervisorBuild
         if let Some(boundary) = &self.config.source_boundary {
             boundary.install_observation_recorder(instrumentation.observation_recorder());
         }
+        let publications = crate::supervised_base::publication::PublicationScope::new();
+        let heartbeat_config = HeartbeatConfig::default();
+        let heartbeat = if self
+            .resources
+            .runtime_execution
+            .heartbeat_policy_for(self.config.stage_id)
+            == crate::execution::HeartbeatExecutionPolicy::Suppressed
+            || !heartbeat_config.enabled
+        {
+            None
+        } else {
+            Some(publications.enter_sync(|| {
+                spawn_heartbeat(
+                    self.config.stage_id,
+                    self.config.stage_name.clone(),
+                    instrumentation.clone(),
+                    self.resources.liveness_snapshots.clone(),
+                    HeartbeatState::new(Vec::new()),
+                    heartbeat_config,
+                    self.resources.runtime_execution.clone(),
+                )
+            }))
+        };
+        let heartbeat_state = heartbeat.as_ref().map(|heartbeat| heartbeat.state.clone());
         let context = FiniteSourceContext::<H>::new(FiniteSourceContextInit {
             stage_id: self.config.stage_id,
             stage_name: self.config.stage_name.clone(),
@@ -104,6 +129,7 @@ impl<H: UnifiedAsyncFiniteSourceHandler + Send + Sync + 'static> SupervisorBuild
             control_strategy,
             backpressure_writer: self.resources.backpressure_writer.clone(),
             output_contract: self.resources.output_contract.clone(),
+            heartbeat,
         });
 
         let handler = self.source.handler;
@@ -113,6 +139,7 @@ impl<H: UnifiedAsyncFiniteSourceHandler + Send + Sync + 'static> SupervisorBuild
         let reads = crate::stages::common::handlers::source::read::read_stage(
             &self.resources,
             context.instrumentation.clone(),
+            heartbeat_state,
         )
         .await
         .map_err(|error| BuilderError::Other(error.to_string()))?;
@@ -139,11 +166,9 @@ impl<H: UnifiedAsyncFiniteSourceHandler + Send + Sync + 'static> SupervisorBuild
         };
 
         let supervisor_name = format!("async_finite_source_{}", self.config.stage_name);
-        let task = SupervisorTaskBuilder::new(&supervisor_name).spawn_handler_supervised(
-            supervisor,
-            FiniteSourceState::<H>::Created,
-            context,
-        );
+        let task = SupervisorTaskBuilder::new(&supervisor_name)
+            .with_publications(publications)
+            .spawn_handler_supervised(supervisor, FiniteSourceState::<H>::Created, context);
 
         HandleBuilder::new()
             .with_event_sender(event_sender)

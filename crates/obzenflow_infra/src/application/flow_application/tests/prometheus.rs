@@ -5,8 +5,9 @@
 use super::*;
 use obzenflow_core::event::payloads::execution_payload::{ExecutionPayload, StageLifecycleFact};
 use obzenflow_core::event::ChainPayload;
+use obzenflow_core::journal::read::RunJournalKind;
 use obzenflow_core::journal::Journal;
-use obzenflow_core::{ChainEvent, StageId};
+use obzenflow_core::{ChainEvent, JournalId, StageId};
 use std::net::SocketAddr;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -38,13 +39,18 @@ impl HeldInput for Held {
     async fn read(
         &self,
         from: &HeldRead,
-        _ctx: &obzenflow_runtime::queries::QueryContext,
+        ctx: &obzenflow_runtime::queries::QueryContext,
     ) -> Result<FiniteRead<IdlePayload, HeldRead>, obzenflow_runtime::queries::QueryError> {
         match from.0 {
-            0 => Ok(FiniteRead::Batch {
-                records: vec![IdlePayload; FIRST],
-                next: HeldRead(1),
-            }),
+            0 => {
+                ctx.observe(obzenflow_runtime::queries::SourceRemaining {
+                    records: SECOND as u64,
+                });
+                Ok(FiniteRead::Batch {
+                    records: vec![IdlePayload; FIRST],
+                    next: HeldRead(1),
+                })
+            }
             1 => {
                 self.release.acquire().await.unwrap().forget();
                 Ok(FiniteRead::Batch {
@@ -189,6 +195,14 @@ enabled = true
         series(response, "obzenflow_events_total", "stage=\"sink\"") == Some(FIRST as u64)
     })
     .await;
+    scrape_until(address, |response| {
+        series(
+            response,
+            "obzenflow_source_remaining_records",
+            "stage=\"src\"",
+        ) == Some(SECOND as u64)
+    })
+    .await;
     assert!(matches!(flow.current_state(), PipelineState::Running));
 
     release.add_permits(1);
@@ -211,6 +225,105 @@ enabled = true
             series(&response, "obzenflow_events_emitted_total", &label),
             Some(emitted),
             "{stage}: {response}"
+        );
+    }
+
+    let run = flow.run_journals();
+    let mut stage_records = Vec::new();
+    for (role, journal) in &run.stage_journals {
+        let records = journal.read_all_unordered().await.unwrap().len() as u64;
+        stage_records.push((role.clone(), records));
+    }
+    let committed = |response: &str, journal: &JournalId| {
+        series(
+            response,
+            "obzenflow_journal_committed_records",
+            &format!("journal_id=\"{journal}\""),
+        )
+    };
+    let response = scrape_until(address, |response| {
+        stage_records
+            .iter()
+            .all(|(role, records)| committed(response, &role.id) == Some(*records))
+    })
+    .await;
+    let flow_id = run.flow_id;
+    for (role, _) in &stage_records {
+        let kind = match role.kind {
+            RunJournalKind::Data => "data",
+            RunJournalKind::Error => "error",
+            other => panic!("{other:?} is not a stage journal"),
+        };
+        let stage = role.stage.as_ref().expect("a stage journal has its stage");
+        let info = format!(
+            "obzenflow_journal_info{{flow_id=\"{flow_id}\",journal_id=\"{}\",kind=\"{kind}\",stage_id=\"{}\"}} 1",
+            role.id, stage.id
+        );
+        assert!(response.contains(&info), "{info}: {response}");
+    }
+    for (role, _) in &run.system_journals {
+        assert!(
+            committed(&response, &role.id).is_some(),
+            "{role:?}: {response}"
+        );
+    }
+    assert!(!response.contains("sync="), "{response}");
+    for retired in [
+        "obzenflow_journal_writes_total",
+        "obzenflow_journal_bytes_written_total",
+        "obzenflow_journal_throughput_events_per_second",
+        "obzenflow_journal_write_duration_seconds",
+    ] {
+        assert!(!response.contains(retired), "{retired}: {response}");
+    }
+    let positions = |response: &str| -> Vec<(String, u64)> {
+        response
+            .lines()
+            .filter(|line| line.starts_with("obzenflow_journal_reader_position{"))
+            .map(|line| {
+                let journal = line.split("journal_id=\"").nth(1).unwrap();
+                let journal = journal.split('"').next().unwrap().to_string();
+                (journal, line.rsplit(' ').next().unwrap().parse().unwrap())
+            })
+            .collect()
+    };
+    let response = scrape_until(address, |response| {
+        let positions = positions(response);
+        !positions.is_empty()
+            && positions.iter().all(|(journal, position)| {
+                series(
+                    response,
+                    "obzenflow_journal_committed_records",
+                    &format!("journal_id=\"{journal}\""),
+                ) == Some(*position)
+            })
+    })
+    .await;
+    let source_data = run
+        .stage_journals
+        .iter()
+        .map(|(role, _)| role)
+        .find(|role| {
+            role.kind == RunJournalKind::Data && role.stage.as_ref().is_some_and(|s| s.key == "src")
+        })
+        .expect("the source has a data journal")
+        .id;
+    let sink = run
+        .stage_journals
+        .iter()
+        .find_map(|(role, _)| role.stage.as_ref().filter(|stage| stage.key == "sink"))
+        .expect("the sink has a journal")
+        .id;
+    let reader = format!(
+        "obzenflow_journal_reader_position{{flow_id=\"{flow_id}\",journal_id=\"{source_data}\",reader_stage_id=\"{sink}\"}}"
+    );
+    assert!(response.contains(&reader), "{reader}: {response}");
+    scrape(address).await;
+    for ((_, journal), (role, records)) in run.stage_journals.iter().zip(&stage_records) {
+        assert_eq!(
+            journal.read_all_unordered().await.unwrap().len() as u64,
+            *records,
+            "{role:?}"
         );
     }
 

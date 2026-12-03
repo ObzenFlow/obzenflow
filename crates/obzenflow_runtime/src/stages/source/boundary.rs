@@ -99,5 +99,9 @@ pub struct SourceBoundaryReport {
 /// are composed behind the boundary.
 pub trait SourceBoundary: Send + Sync {
     fn install_observation_recorder(&self, _recorder: Arc<dyn ObservationRecorder>) {}
-    fn around_poll<'a>(&'a self, execute: SourcePollExecution<'a>) -> SourceBoundaryFuture<'a>;
+    fn around_poll<'a>(
+        &'a self,
+        execute: SourcePollExecution<'a>,
+        holds: crate::effects::InputHolds,
+    ) -> SourceBoundaryFuture<'a>;
 }

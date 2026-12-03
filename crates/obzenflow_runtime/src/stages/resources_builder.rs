@@ -19,6 +19,7 @@ use crate::messaging::upstream_subscription::{
     load_selection_record, AfterRecord, CompositeEntrySpec, ContractsWiring, ReaderSelectionPolicy,
     RecordedOrder, SelectedFeedMetadata, SelectedFeedRole, UpstreamSubscription,
 };
+use crate::messaging::ReaderPositions;
 use crate::metrics::observations::ObservationRegistry;
 use crate::stages::LivenessSnapshots;
 use obzenflow_core::event::observability::ObservationRecorder;
@@ -132,6 +133,13 @@ pub struct BoundSubscriptionFactory {
     /// The run's entered generation; see
     /// [`SubscriptionFactory::entered_generation`].
     pub entered_generation: obzenflow_core::ReaderGeneration,
+    reader_positions: Option<PositionBinding>,
+}
+
+#[derive(Clone)]
+struct PositionBinding {
+    positions: ReaderPositions,
+    reader: StageId,
 }
 
 impl SubscriptionFactory {
@@ -198,6 +206,7 @@ impl SubscriptionFactory {
             reader_selection: ReaderSelectionPolicy::default(),
             recorded: None,
             entered_generation: self.entered_generation,
+            reader_positions: None,
         }
     }
 
@@ -214,6 +223,16 @@ impl SubscriptionFactory {
 }
 
 impl BoundSubscriptionFactory {
+    fn with_positions(
+        &self,
+        subscription: UpstreamSubscription<ChainEvent>,
+    ) -> UpstreamSubscription<ChainEvent> {
+        match &self.reader_positions {
+            Some(binding) => subscription.with_reader_positions(&binding.positions, binding.reader),
+            None => subscription,
+        }
+    }
+
     /// Split a stage's configured inputs into role-specific journal sets while
     /// preserving feed selection, composite entries, ordering and replay metadata.
     pub(crate) fn rebind(&self, journals: &[(StageId, Arc<dyn Journal<ChainEvent>>)]) -> Self {
@@ -260,6 +279,7 @@ impl BoundSubscriptionFactory {
                     .with_entered_generation(self.entered_generation)
                     .transport_only()
             })
+            .map(|sub| self.with_positions(sub))
             .map_err(|e| format!("Failed to create subscription: {e:?}"))
     }
 
@@ -280,6 +300,7 @@ impl BoundSubscriptionFactory {
                 .with_contracts(wiring)
                 .with_advisory_contract_upstreams(self.advisory_contract_upstreams.clone())
                 .transport_only();
+        subscription = self.with_positions(subscription);
         if let Some(recorded) = &self.recorded {
             subscription = subscription.with_recorded_order(recorded.order().await?);
         }
@@ -565,6 +586,7 @@ impl StageResourcesBuilder {
         ));
 
         let liveness_snapshots = LivenessSnapshots::new();
+        let reader_positions = ReaderPositions::new();
 
         // FLOWIP-120r/120n: the one strategy-selection point, constructed once
         // per flow and cloned per stage. Per-stage construction would fork the
@@ -879,6 +901,10 @@ impl StageResourcesBuilder {
             }
             upstream_subscription_factory.composite_entries_by_stage = composite_entries_by_stage;
             upstream_subscription_factory.owner_label = stage_info.name.clone();
+            upstream_subscription_factory.reader_positions = Some(PositionBinding {
+                positions: reader_positions.clone(),
+                reader: stage_id,
+            });
             if deterministic_fan_in {
                 upstream_subscription_factory.reader_selection =
                     ReaderSelectionPolicy::CanonicalMerge;
@@ -982,6 +1008,7 @@ impl StageResourcesBuilder {
             system_journal: self.system_journal,
             backpressure_registry,
             liveness_snapshots,
+            reader_positions,
             stage_journals: all_stage_journals,
             error_journals: all_error_journals,
             stage_resources,
@@ -1014,6 +1041,8 @@ pub struct StageResourcesSet {
 
     /// Flow-scoped stage liveness snapshots for observability (FLOWIP-063e).
     pub liveness_snapshots: LivenessSnapshots,
+
+    pub reader_positions: ReaderPositions,
 
     /// All stage journals (for metrics aggregator to read)
     pub stage_journals: Vec<(StageId, Arc<dyn Journal<ChainEvent>>)>,

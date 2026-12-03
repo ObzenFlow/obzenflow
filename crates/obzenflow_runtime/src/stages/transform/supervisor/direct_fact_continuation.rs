@@ -444,6 +444,7 @@ pub(super) async fn service<
                     instrumentation: &ctx.instrumentation,
                     backpressure_pulse: &mut ctx.backpressure_pulse,
                     backpressure_stall: &mut ctx.backpressure_stall,
+                    heartbeat_state: ctx.heartbeat.as_ref().map(|heartbeat| &heartbeat.state),
                 })
                 .await;
                 let lease = match acquisition {

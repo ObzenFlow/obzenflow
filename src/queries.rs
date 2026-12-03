@@ -8,5 +8,5 @@
 
 pub use obzenflow_runtime::queries::{
     query, FiniteRead, PendingQuery, Query, QueryBookmark, QueryContext, QueryError,
-    SourceDiagnosticReason, SourcePollErrorKind,
+    SourceDiagnosticReason, SourcePollErrorKind, SourceRemaining,
 };

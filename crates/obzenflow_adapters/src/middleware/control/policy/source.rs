@@ -202,7 +202,11 @@ impl SourceBoundary for PerSourcePolicyBoundary {
         self.recorder.get_or_init(|| recorder);
     }
 
-    fn around_poll<'a>(&'a self, execute: SourcePollExecution<'a>) -> SourceBoundaryFuture<'a> {
+    fn around_poll<'a>(
+        &'a self,
+        execute: SourcePollExecution<'a>,
+        holds: obzenflow_runtime::effects::InputHolds,
+    ) -> SourceBoundaryFuture<'a> {
         Box::pin(async move {
             if self.policies.is_empty() {
                 return SourceBoundaryReport {
@@ -214,7 +218,8 @@ impl SourceBoundary for PerSourcePolicyBoundary {
             let mut ctx = SourcePolicyCtx::new(self.writer_id);
             ctx.middleware_ctx = ctx
                 .middleware_ctx
-                .with_observation_recorder(self.observation_recorder());
+                .with_observation_recorder(self.observation_recorder())
+                .with_input_holds(holds);
             let mut admitted: Vec<(&Arc<dyn SourcePolicy>, SourceAdmitGuard)> = Vec::new();
 
             for policy in self.policies.iter() {
@@ -403,15 +408,18 @@ mod tests {
         );
 
         boundary
-            .around_poll(Box::pin(async move {
-                SourcePollReport {
-                    result: SourcePollResult::Completed(SourcePollCompletion::Batch(vec![
-                        error_event,
-                    ])),
-                    poll_duration,
-                    retry_after: None,
-                }
-            }))
+            .around_poll(
+                Box::pin(async move {
+                    SourcePollReport {
+                        result: SourcePollResult::Completed(SourcePollCompletion::Batch(vec![
+                            error_event,
+                        ])),
+                        poll_duration,
+                        retry_after: None,
+                    }
+                }),
+                obzenflow_runtime::effects::InputHolds::default(),
+            )
             .await;
 
         assert_eq!(failed.load(Ordering::SeqCst), 0);
@@ -445,15 +453,18 @@ mod tests {
         );
 
         let report = boundary
-            .around_poll(Box::pin(async {
-                SourcePollReport {
-                    result: SourcePollResult::Completed(SourcePollCompletion::Batch(vec![
-                        test_event(),
-                    ])),
-                    poll_duration: Duration::from_millis(1),
-                    retry_after: None,
-                }
-            }))
+            .around_poll(
+                Box::pin(async {
+                    SourcePollReport {
+                        result: SourcePollResult::Completed(SourcePollCompletion::Batch(vec![
+                            test_event(),
+                        ])),
+                        poll_duration: Duration::from_millis(1),
+                        retry_after: None,
+                    }
+                }),
+                obzenflow_runtime::effects::InputHolds::default(),
+            )
             .await;
 
         assert!(matches!(report.outcome, SourceBoundaryOutcome::Polled(_)));
@@ -538,16 +549,19 @@ mod tests {
 
         let executed_in_future = executed.clone();
         let report = boundary
-            .around_poll(Box::pin(async move {
-                executed_in_future.fetch_add(1, Ordering::SeqCst);
-                SourcePollReport {
-                    result: SourcePollResult::Completed(SourcePollCompletion::Batch(vec![
-                        test_event(),
-                    ])),
-                    poll_duration: Duration::from_millis(1),
-                    retry_after: None,
-                }
-            }))
+            .around_poll(
+                Box::pin(async move {
+                    executed_in_future.fetch_add(1, Ordering::SeqCst);
+                    SourcePollReport {
+                        result: SourcePollResult::Completed(SourcePollCompletion::Batch(vec![
+                            test_event(),
+                        ])),
+                        poll_duration: Duration::from_millis(1),
+                        retry_after: None,
+                    }
+                }),
+                obzenflow_runtime::effects::InputHolds::default(),
+            )
             .await;
 
         assert_eq!(executed.load(Ordering::SeqCst), 0);
@@ -620,7 +634,10 @@ mod tests {
         let boundary_task = boundary.clone();
         let handle = tokio::spawn(async move {
             boundary_task
-                .around_poll(Box::pin(std::future::pending::<SourcePollReport>()))
+                .around_poll(
+                    Box::pin(std::future::pending::<SourcePollReport>()),
+                    obzenflow_runtime::effects::InputHolds::default(),
+                )
                 .await
         });
 

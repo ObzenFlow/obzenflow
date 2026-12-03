@@ -164,6 +164,8 @@ where
                 stage_id: *stage_id,
                 stage_key: StageKey::new(stage_name.clone()),
                 reader,
+                journal_id: *journal_id,
+                position: None,
             });
         }
 

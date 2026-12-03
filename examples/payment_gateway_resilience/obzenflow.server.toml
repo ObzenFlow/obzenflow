@@ -1,2 +1,18 @@
 [server]
 enabled = true
+
+# These tables are the backpressure of obzenflow.toml. Without them, backpressure is off on every edge.
+[runtime.backpressure.flow]
+mode = "enforce"
+window = 1000
+stall_timeout_ms = 30000
+
+[runtime.backpressure.stages.authorize_payment]
+stall_timeout_ms = 120000
+
+# These are the settings of the application. flow.rs reads them as `PaymentSettings` when it builds
+# the flow. `processor` selects the system behind the payment gateway port. The simulated processor
+# keeps its call log at `processor_calls`.
+[app]
+processor = "simulated"
+processor_calls = "target/gateway-calls.jsonl"

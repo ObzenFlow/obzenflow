@@ -2062,8 +2062,13 @@ async fn sink_admission_wait_reports_limiter_delay() {
             boundary.sink_admission_wait(identity.effect_type),
             Duration::ZERO
         );
-        let SinkAdmission::Admitted(permit) =
-            boundary.admit_sink_request(&identity, &data_event()).await
+        let SinkAdmission::Admitted(permit) = boundary
+            .admit_sink_request(
+                &identity,
+                &data_event(),
+                obzenflow_runtime::effects::InputHolds::default(),
+            )
+            .await
         else {
             panic!("expected an available burst permit");
         };
@@ -2101,8 +2106,13 @@ async fn grouped_limiter_charges_each_request() {
     let mut reservations = Vec::new();
     for seq in 1..=10 {
         let call = identity_at(seq);
-        let SinkAdmission::Admitted(permit) =
-            boundary.admit_sink_request(&call, &data_event()).await
+        let SinkAdmission::Admitted(permit) = boundary
+            .admit_sink_request(
+                &call,
+                &data_event(),
+                obzenflow_runtime::effects::InputHolds::default(),
+            )
+            .await
         else {
             panic!("request refused");
         };
@@ -2143,7 +2153,13 @@ async fn probe_request_closes_group() {
     let boundary = boundary_with_chain(vec![attachment]);
     let identity = identity_at(1);
     let parent = data_event();
-    let admitted = boundary.admit_sink_request(&identity, &parent).await;
+    let admitted = boundary
+        .admit_sink_request(
+            &identity,
+            &parent,
+            obzenflow_runtime::effects::InputHolds::default(),
+        )
+        .await;
     assert!(matches!(admitted,SinkAdmission::Admitted(permit) if !permit.closes_group));
     let report = boundary
         .around_repeatable_effect(
@@ -2159,11 +2175,17 @@ async fn probe_request_closes_group() {
         EffectBoundaryOutcome::Executed(Err(_))
     ));
     assert!(matches!(
-        boundary.admit_sink_request(&identity_at(2), &parent).await,
+        boundary
+            .admit_sink_request(
+                &identity_at(2),
+                &parent,
+                obzenflow_runtime::effects::InputHolds::default()
+            )
+            .await,
         SinkAdmission::Refused(..)
     ));
     tokio::time::advance(Duration::from_secs(2)).await;
     assert!(
-        matches!(boundary.admit_sink_request(&identity_at(3),&parent).await,SinkAdmission::Admitted(permit) if permit.closes_group)
+        matches!(boundary.admit_sink_request(&identity_at(3),&parent, obzenflow_runtime::effects::InputHolds::default()).await,SinkAdmission::Admitted(permit) if permit.closes_group)
     );
 }

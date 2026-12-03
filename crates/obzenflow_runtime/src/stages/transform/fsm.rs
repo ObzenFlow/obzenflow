@@ -1010,6 +1010,7 @@ impl<H: UnifiedTransformHandler + Send + Sync + 'static> TransformAction<H> {
                     })?
                     .stage_logic_version()
                     .to_string();
+                let heartbeat_state = ctx.heartbeat.as_ref().map(|h| h.state.clone());
                 ctx.stage_constants = Some(Arc::new(StageConstants {
                     flow_id: ctx.flow_id,
                     stage_id: ctx.stage_id,
@@ -1020,14 +1021,17 @@ impl<H: UnifiedTransformHandler + Send + Sync + 'static> TransformAction<H> {
                     flow_context: Some(FlowContext::clone(&ctx.flow_context)),
                     observers: Some(ctx.observers.clone()),
                     instrumentation: Some(ctx.instrumentation.clone()),
-                    heartbeat_state: ctx.heartbeat.as_ref().map(|h| h.state.clone()),
+                    heartbeat_state: heartbeat_state.clone(),
                     effect_history: ctx.effect_history.clone(),
                     current_run_history: ctx.current_run_history.clone(),
                     runtime_execution: ctx.runtime_execution.clone(),
                     effect_ports: ctx.effect_ports.clone(),
                     effect_declarations: ctx.effect_declarations.clone(),
                     output_contract: ctx.output_contract.clone(),
-                    backpressure_readers: ctx.backpressure_readers.values().cloned().collect(),
+                    input_holds: crate::effects::InputHolds::new(
+                        ctx.backpressure_readers.values().cloned(),
+                        heartbeat_state,
+                    ),
                     lineage: ctx.lineage_policy,
                     catch_up: Some(ctx.catch_up.clone()),
                 }));

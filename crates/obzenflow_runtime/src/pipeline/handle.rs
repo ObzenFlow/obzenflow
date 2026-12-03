@@ -7,13 +7,15 @@ use super::termination::{execution_result, PublishedOutcome};
 use super::{FlowStartControlOutcome, FlowStopMode, PipelineControl, PipelineState};
 use crate::errors::FlowError;
 use crate::execution::SourceExecutionPhases;
+use crate::messaging::ReaderPositions;
 use crate::stages::LivenessSnapshots;
 use crate::supervised_base::{StandardHandle, SupervisorHandle};
 use obzenflow_core::event::observability::{ObservationRecorder, ObservationSource};
-use obzenflow_core::event::{SystemEvent, WriterId};
+use obzenflow_core::event::{ChainEvent, SystemEvent, WriterId};
 use obzenflow_core::journal::factory::RunSubstrateState;
+use obzenflow_core::journal::read::RunJournal;
 use obzenflow_core::journal::Journal;
-use obzenflow_core::StageId;
+use obzenflow_core::{FlowId, StageId};
 use obzenflow_topology::Topology;
 use std::collections::HashMap;
 use std::io;
@@ -21,6 +23,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 type ContractAttachments = Arc<HashMap<(StageId, StageId), Vec<String>>>;
+
+/// `RunJournals` holds the journals of one run, each with its role. The stage
+/// journals are the data and error journals of each stage. The system journals
+/// are the system journal and the metrics journals of the run. Each physical
+/// journal has one entry, also before its first append.
+#[derive(Clone)]
+pub struct RunJournals {
+    pub flow_id: FlowId,
+    pub stage_journals: Vec<(RunJournal, Arc<dyn Journal<ChainEvent>>)>,
+    pub system_journals: Vec<(RunJournal, Arc<dyn Journal<SystemEvent>>)>,
+}
 
 pub(crate) struct FlowHandleExtras {
     pub stage_cleanup: Vec<Arc<dyn crate::stages::common::stage_handle::StageHandle>>,
@@ -35,11 +48,14 @@ pub(crate) struct FlowHandleExtras {
     pub metrics_journals: Option<crate::metrics::builder::MetricsJournals>,
     pub stage_journals: Vec<(StageId, Arc<dyn Journal<obzenflow_core::ChainEvent>>)>,
     pub system_journals: Vec<Arc<dyn Journal<SystemEvent>>>,
+    pub run_journals: RunJournals,
     pub system_journal: Option<Arc<dyn Journal<SystemEvent>>>,
     pub pipeline_writer_id: WriterId,
     pub observations: Arc<dyn ObservationSource>,
     pub host_observations: Arc<dyn ObservationRecorder>,
     pub liveness_snapshots: Option<LivenessSnapshots>,
+    pub reader_positions: Option<ReaderPositions>,
+    pub run_clock: super::RunClock,
     /// The selected run substrate (FLOWIP-120u): durable with its locator, or ephemeral.
     pub run_substrate: RunSubstrateState,
     /// FLOWIP-010: the build-resolved effective config, carried out of the
@@ -86,6 +102,7 @@ pub struct FlowHandle {
     metrics_journals: Option<crate::metrics::builder::MetricsJournals>,
     stage_journals: Vec<(StageId, Arc<dyn Journal<obzenflow_core::ChainEvent>>)>,
     system_journals: Vec<Arc<dyn Journal<SystemEvent>>>,
+    run_journals: RunJournals,
     system_journal: Option<Arc<dyn Journal<SystemEvent>>>,
 
     /// Writer identity for this pipeline's lifecycle facts in the system journal.
@@ -95,6 +112,8 @@ pub struct FlowHandle {
 
     /// Flow-scoped stage liveness snapshots (FLOWIP-063e).
     liveness_snapshots: Option<LivenessSnapshots>,
+    reader_positions: Option<ReaderPositions>,
+    run_clock: super::RunClock,
 
     /// The selected run substrate (FLOWIP-120u).
     run_substrate: RunSubstrateState,
@@ -125,6 +144,11 @@ impl FlowHandle {
     pub fn system_journals(&self) -> Vec<Arc<dyn Journal<SystemEvent>>> {
         self.system_journals.clone()
     }
+    /// `FlowHandle::run_journals` gives each journal of the run with its role,
+    /// including the error journals.
+    pub fn run_journals(&self) -> RunJournals {
+        self.run_journals.clone()
+    }
 
     /// Create a new flow handle from a standard handle and extras
     pub(crate) fn new(
@@ -142,6 +166,7 @@ impl FlowHandle {
             system_journal,
             stage_journals,
             system_journals,
+            run_journals,
             metrics_journals,
             ingress_evidence,
             source_phases,
@@ -149,6 +174,8 @@ impl FlowHandle {
             observations,
             host_observations,
             liveness_snapshots,
+            reader_positions,
+            run_clock,
             run_substrate,
             flow_effective_config,
             archive_flow_evidence,
@@ -167,6 +194,7 @@ impl FlowHandle {
             system_journal,
             stage_journals,
             system_journals,
+            run_journals,
             metrics_journals,
             ingress_evidence,
             source_phases,
@@ -174,6 +202,8 @@ impl FlowHandle {
             observations,
             host_observations,
             liveness_snapshots,
+            reader_positions,
+            run_clock,
             run_substrate,
             flow_effective_config,
             archive_flow_evidence,
@@ -474,6 +504,18 @@ impl FlowHandle {
 
     pub fn liveness_snapshots(&self) -> Option<LivenessSnapshots> {
         self.liveness_snapshots.clone()
+    }
+
+    /// `FlowHandle::reader_positions` gives the positions of the subscription
+    /// readers of the flow, if the flow build supplied them.
+    pub fn reader_positions(&self) -> Option<ReaderPositions> {
+        self.reader_positions.clone()
+    }
+
+    /// `FlowHandle::run_clock` gives the clock of the run. The pipeline starts
+    /// the clock at Play and stops it when the run ends.
+    pub fn run_clock(&self) -> super::RunClock {
+        self.run_clock.clone()
     }
 
     /// Get the user-specified flow name from the flow! macro

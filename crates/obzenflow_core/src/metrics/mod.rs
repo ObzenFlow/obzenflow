@@ -34,5 +34,6 @@ pub use snapshots::{
     AiChunkingMetricsSnapshot, AppMetricsSnapshot, ContractMetricEdgeKey, ContractMetricResultKey,
     ContractMetricViolationKey, ContractMetricsSnapshot, ContractViolationCauseLabel, ControlUnit,
     FlowLifecycleMetricsSnapshot, FlowMetricsSnapshot, HistogramSnapshot, InfraMetricsSnapshot,
-    JournalMetricsSnapshot, StageInfraMetrics, StageMetadata, StageMetricsSnapshot,
+    JournalMetricsSnapshot, JournalReaderPosition, JournalWriteHealth, StageInfraMetrics,
+    StageMetadata, StageMetricsSnapshot,
 };

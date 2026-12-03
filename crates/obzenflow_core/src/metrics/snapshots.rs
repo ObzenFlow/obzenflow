@@ -10,14 +10,15 @@
 use crate::event::context::StageType;
 use crate::event::observability::{
     EdgeLivenessState, HttpPullMeasurements, HttpSurfaceRouteMetricsSnapshot, MeasurementWindow,
-    StageActivity,
+    StageActivity, StageActivitySeconds,
 };
 use crate::event::payloads::system_payload::{
     ContractName, ContractResultStatusLabel, SystemFeedRole,
 };
 use crate::event::provenance::RetryAccounting;
 use crate::event::status::processing_status::ErrorKind;
-use crate::id::{FlowId, StageId, StageKey};
+use crate::id::{FlowId, JournalId, StageId, StageKey};
+use crate::journal::read::RunJournal;
 use crate::metrics::composite::{
     CompositeContract, CompositeDurationHistogram, CompositeDurationInvalid, CompositeMemberHealth,
     CompositePortTraffic,
@@ -62,9 +63,6 @@ pub struct AppMetricsSnapshot {
     /// In-flight events by stage
     pub in_flight: HashMap<StageId, f64>,
 
-    /// CPU usage ratio by stage (0.0-1.0)
-    pub cpu_usage_ratio: HashMap<StageId, f64>,
-
     /// Memory usage in bytes by stage
     pub memory_bytes: HashMap<StageId, f64>,
 
@@ -73,9 +71,6 @@ pub struct AppMetricsSnapshot {
 
     /// Amendments total by stage
     pub amendments_total: HashMap<StageId, u64>,
-
-    /// Saturation ratio by stage (0.0-1.0)
-    pub saturation_ratio: HashMap<StageId, f64>,
 
     /// Failures total by stage (critical failures)
     pub failures_total: HashMap<StageId, u64>,
@@ -198,6 +193,8 @@ pub struct AppMetricsSnapshot {
     ///
     /// Keyed by stage ID (labels attach via `stage_metadata`).
     pub http_pull_metrics: HashMap<StageId, HttpPullMeasurements>,
+    #[serde(default)]
+    pub source_remaining: HashMap<StageId, u64>,
 
     /// AI chunking metrics derived from `ai_chunking.snapshot` wide events (FLOWIP-086z).
     ///
@@ -344,6 +341,9 @@ pub struct InfraMetricsSnapshot {
 
     /// Continuous liveness metrics derived from the in-memory heartbeat snapshots store (FLOWIP-063e).
     pub liveness_metrics: LivenessMetricsSnapshot,
+
+    #[serde(default)]
+    pub flow_elapsed_seconds: Option<f64>,
 }
 
 /// Snapshot of continuous heartbeat-derived liveness metrics (FLOWIP-063e).
@@ -356,6 +356,9 @@ pub struct LivenessMetricsSnapshot {
 
     /// Latest observed activity, independent of its reporting representation.
     pub stage_activity: HashMap<StageId, StageActivity>,
+
+    #[serde(default)]
+    pub stage_activity_seconds: HashMap<StageId, StageActivitySeconds>,
 
     /// Edge idle time (seconds) per edge (upstream, downstream).
     pub edge_idle_seconds: HashMap<(StageId, StageId), f64>,
@@ -488,20 +491,65 @@ pub struct FlowLifecycleMetricsSnapshot {
     pub errors_total: u64,
 }
 
-/// Journal performance metrics
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// `JournalMetricsSnapshot` holds the write health of each journal of one run
+/// that reports write health. It also holds the identity and the role of each
+/// journal, the `journal.sync` setting of a durable run and the position of
+/// each subscription reader.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct JournalMetricsSnapshot {
-    /// Total write operations
-    pub writes_total: u64,
+    pub flow_id: Option<FlowId>,
+    pub run_journals: Vec<RunJournal>,
+    pub journals: HashMap<JournalId, JournalWriteHealth>,
+    pub sync: Option<String>,
+    pub reader_positions: Vec<JournalReaderPosition>,
+}
 
-    /// Write latency histogram (in microseconds)
-    pub write_latency: HistogramSnapshot,
+/// `JournalReaderPosition` gives the position of one subscription reader in its
+/// journal. The position counts the records that the reader took from the start
+/// of the journal, as `JournalWriteHealth::committed_records` counts them. After
+/// the reader receives the end of its input, its position is the number of
+/// committed records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JournalReaderPosition {
+    pub journal_id: JournalId,
+    pub reader: StageId,
+    pub position: u64,
+}
 
-    /// Current throughput (events per second)
-    pub throughput: f64,
+/// `JournalWriteHealth` holds the committed contents of one journal and the
+/// appends that settled after its writer opened. The record and frame totals
+/// include the history that recovery found. The other fields are zero when the writer opens. A settled
+/// append is in all fields or in no field.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JournalWriteHealth {
+    pub committed_records: u64,
+    pub committed_frame_bytes: Option<u64>,
+    pub committed_appends: u64,
+    pub failed_appends: u64,
+    pub indeterminate_appends: u64,
+    pub appended_records: u64,
+    pub appended_frame_bytes: Option<u64>,
+    pub append_duration_buckets: [u64; 10],
+    pub append_duration_sum: MetricsDuration,
+}
 
-    /// Total bytes written
-    pub bytes_written: u64,
+impl JournalWriteHealth {
+    /// `JournalWriteHealth::DURATION_BOUNDS` holds the upper bound of each
+    /// duration bucket, shortest first. A settled append counts in the first
+    /// bucket whose bound is equal to or longer than its duration. An append that is longer than the last bound counts
+    /// in no bucket.
+    pub const DURATION_BOUNDS: [MetricsDuration; 10] = [
+        MetricsDuration::from_micros(100),
+        MetricsDuration::from_micros(500),
+        MetricsDuration::from_millis(1),
+        MetricsDuration::from_millis(5),
+        MetricsDuration::from_millis(10),
+        MetricsDuration::from_millis(50),
+        MetricsDuration::from_millis(100),
+        MetricsDuration::from_millis(500),
+        MetricsDuration::from_secs(1),
+        MetricsDuration::from_secs(5),
+    ];
 }
 
 /// Stage-specific infrastructure metrics
@@ -558,11 +606,9 @@ impl Default for AppMetricsSnapshot {
             error_counts_by_kind: HashMap::new(),
             processing_times: HashMap::new(),
             in_flight: HashMap::new(),
-            cpu_usage_ratio: HashMap::new(),
             memory_bytes: HashMap::new(),
             anomalies_total: HashMap::new(),
             amendments_total: HashMap::new(),
-            saturation_ratio: HashMap::new(),
             failures_total: HashMap::new(),
             event_loops_total: HashMap::new(),
             event_loops_with_work_total: HashMap::new(),
@@ -599,6 +645,7 @@ impl Default for AppMetricsSnapshot {
             contract_metrics: ContractMetricsSnapshot::default(),
             http_surface_metrics: Vec::new(),
             http_pull_metrics: HashMap::new(),
+            source_remaining: HashMap::new(),
             ai_chunking_metrics: HashMap::new(),
             retry_metrics: HashMap::new(),
             flow_metrics: None,
@@ -624,6 +671,7 @@ impl Default for InfraMetricsSnapshot {
             journal_metrics: JournalMetricsSnapshot::default(),
             stage_metrics: HashMap::new(),
             liveness_metrics: LivenessMetricsSnapshot::default(),
+            flow_elapsed_seconds: None,
         }
     }
 }
@@ -636,17 +684,6 @@ impl Default for HistogramSnapshot {
             min: f64::INFINITY,
             max: f64::NEG_INFINITY,
             percentiles: HashMap::new(),
-        }
-    }
-}
-
-impl Default for JournalMetricsSnapshot {
-    fn default() -> Self {
-        Self {
-            writes_total: 0,
-            write_latency: HistogramSnapshot::default(),
-            throughput: 0.0,
-            bytes_written: 0,
         }
     }
 }

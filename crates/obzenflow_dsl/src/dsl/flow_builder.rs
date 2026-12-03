@@ -1090,6 +1090,7 @@ where
         let mut stage_journals = HashMap::new();
         let mut error_journals = HashMap::new();
         let mut manifest_stages: HashMap<String, obzenflow_core::journal::archive::manifest::RunManifestStage> = HashMap::new();
+        let mut run_stages = Vec::new();
         let recorded_archive = obzenflow_runtime::bootstrap::replay_archive();
         let mut bounded_direct_fact_admission = Vec::new();
         let manifest_delivery_metadata = crate::dsl::typing::derive_manifest_delivery_metadata(
@@ -1180,6 +1181,12 @@ where
                     Vec::new(),
                     obzenflow_core::journal::archive::DeliveryOrder::SingleInput,
                 ));
+            run_stages.push(obzenflow_core::journal::read::RunStage {
+                key: stage_key.clone(),
+                id: stage_id,
+                stage_type: descriptor.stage_type(),
+                is_effectful: descriptor.is_effectful(),
+            });
             manifest_stages.insert(
                 stage_key,
                 obzenflow_core::journal::archive::manifest::RunManifestStage {
@@ -1751,9 +1758,11 @@ where
             .with_sources(sources)
             .with_stage_journals(stage_resources_set.stage_journals.clone())
             .with_error_journals(stage_resources_set.error_journals.clone())
+            .with_run_stages(run_stages)
             .with_backpressure_registry(stage_resources_set.backpressure_registry.clone())
             .with_feed_plan(stage_resources_set.feed_plan.clone())
             .with_liveness_snapshots(stage_resources_set.liveness_snapshots.clone())
+            .with_reader_positions(stage_resources_set.reader_positions.clone())
             .with_observations(stage_resources_set.observations.clone(), stage_resources_set.host_observations.clone())
             .with_runtime_execution(stage_resources_set.runtime_execution.clone())
             .with_run_substrate(__substrate.clone())

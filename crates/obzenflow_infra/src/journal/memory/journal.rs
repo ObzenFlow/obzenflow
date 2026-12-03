@@ -7,6 +7,7 @@
 //! This provides a simple, thread-safe in-memory implementation
 //! of the Journal trait for use in tests.
 
+use crate::journal::append_health::{AppendHealth, AppendOutcome};
 use crate::journal::metrics_tail::{Carrier, MetricsTailIndex};
 use crate::journal::observability::JournalObservability;
 use crate::journal::observation_index::{locate, unavailable, ObservationIndex};
@@ -27,9 +28,11 @@ use obzenflow_core::journal::{AppendOptions, JournalConfig};
 use obzenflow_core::journal::{
     JournalObservationReader, ObservationKey, ObservationLookup, PositionedObservation,
 };
+use obzenflow_core::metrics::JournalWriteHealth;
 use obzenflow_core::FlowId;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use super::reader::MemoryJournalReader;
 
@@ -48,6 +51,7 @@ pub struct MemoryJournal<T: JournalEvent> {
     run_id: FlowId,
     state: Arc<Mutex<MemoryJournalState<T>>>,
     observability: JournalObservability,
+    health: AppendHealth,
     _phantom: std::marker::PhantomData<T>,
 }
 
@@ -71,6 +75,7 @@ impl<T: JournalEvent> MemoryJournal<T> {
                 metrics_tail: MetricsTailIndex::default(),
             })),
             observability: JournalObservability::default(),
+            health: AppendHealth::open(0, None),
             _phantom: std::marker::PhantomData,
         }
     }
@@ -88,6 +93,7 @@ impl<T: JournalEvent> MemoryJournal<T> {
                 metrics_tail: MetricsTailIndex::default(),
             })),
             observability: JournalObservability::default(),
+            health: AppendHealth::open(0, None),
             _phantom: std::marker::PhantomData,
         }
     }
@@ -102,6 +108,20 @@ impl<T: JournalEvent> MemoryJournal<T> {
 }
 
 impl<T: JournalEvent> MemoryJournal<T> {
+    fn append_prepared(
+        &self,
+        event: T,
+        options: AppendOptions<T>,
+    ) -> Result<JournalRecord<T::Payload>, JournalError> {
+        let AppendOptions { frontier, capture } = options;
+        let (mut events, reservation) = self.observability.prepare(vec![event], capture);
+        let result = self
+            .append_record(events.pop().expect("one event"), frontier.member(0)?)
+            .map(|record| vec![record]);
+        reservation.finish::<T>(result.as_deref());
+        result.map(|mut records| records.pop().expect("one record"))
+    }
+
     fn append_record(
         &self, // Note: &self, not &mut self
         event: T,
@@ -234,6 +254,10 @@ impl<T: JournalEvent + 'static> obzenflow_core::journal::JournalStorage<T> for M
         Some(self)
     }
 
+    fn storage_write_health(&self) -> Option<JournalWriteHealth> {
+        Some(self.health.sample())
+    }
+
     fn storage_configure(&self, config: JournalConfig) -> Result<(), JournalError> {
         self.observability.configure(config.observability)
     }
@@ -243,13 +267,11 @@ impl<T: JournalEvent + 'static> obzenflow_core::journal::JournalStorage<T> for M
         event: T,
         options: AppendOptions<T>,
     ) -> Result<JournalRecord<T::Payload>, JournalError> {
-        let AppendOptions { frontier, capture } = options;
-        let (mut events, reservation) = self.observability.prepare(vec![event], capture);
-        let result = self
-            .append_record(events.pop().expect("one event"), frontier.member(0)?)
-            .map(|record| vec![record]);
-        reservation.finish::<T>(&result);
-        result.map(|mut records| records.pop().expect("one record"))
+        let started = Instant::now();
+        let result = self.append_prepared(event, options);
+        self.health
+            .settle(started, AppendOutcome::of(&result, 1, None));
+        result
     }
 
     async fn storage_append_group(
@@ -258,10 +280,16 @@ impl<T: JournalEvent + 'static> obzenflow_core::journal::JournalStorage<T> for M
         events: Vec<T>,
         options: AppendOptions<T>,
     ) -> Result<Vec<JournalRecord<T::Payload>>, JournalError> {
+        let started = Instant::now();
+        let members = events.len() as u64;
         let AppendOptions { frontier, capture } = options;
         let (events, reservation) = self.observability.prepare(events, capture);
         let result = self.append_records(group_id, events, &frontier);
-        reservation.finish::<T>(&result);
+        reservation.finish::<T>(result.as_deref());
+        if members > 0 {
+            self.health
+                .settle(started, AppendOutcome::of(&result, members, None));
+        }
         result
     }
 

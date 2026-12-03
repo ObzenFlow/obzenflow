@@ -18,6 +18,14 @@ pub struct HttpPullMeasurements {
     pub rate_limited_total: u64,
 }
 
+/// `SourceRemaining` holds the number of records that a source did not read
+/// yet. A source gives it after a live read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceRemaining {
+    pub records: u64,
+}
+
 /// Generic hosted HTTP surface route metrics (FLOWIP-093a).
 ///
 /// This is intended to be emitted by the hosting layer as low-volume system events so

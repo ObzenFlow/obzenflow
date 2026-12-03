@@ -164,21 +164,6 @@ impl TypedTransformHandler for FastTransform {
 
 type NoopSink<T> = obzenflow_adapters::sinks::DiscardSink<T>;
 
-fn stage_id_by_name(registry: &LivenessSnapshots, name: &str) -> obzenflow_core::StageId {
-    registry.with_read(|guard| {
-        guard
-            .iter()
-            .find_map(|(stage_id, snapshot)| {
-                if snapshot.stage_name == name {
-                    Some(*stage_id)
-                } else {
-                    None
-                }
-            })
-            .unwrap_or_else(|| panic!("expected stage '{name}' in liveness snapshots"))
-    })
-}
-
 #[tokio::test(flavor = "current_thread")]
 async fn liveness_fan_out_produces_independent_liveness_transitions() {
     tokio::time::pause();
@@ -252,6 +237,7 @@ async fn liveness_fan_out_produces_independent_liveness_transitions() {
     });
 
     let mut result = None;
+    let mut live_readers = None;
     for _ in 0..240 {
         liveness.capture();
         match run_task.poll() {
@@ -273,6 +259,7 @@ async fn liveness_fan_out_produces_independent_liveness_transitions() {
                     })
                 });
                 if let Some([Some(fast), Some(slow)]) = readers {
+                    live_readers = Some((fast, slow));
                     if [fast, slow].iter().all(|expected_reader| {
                         liveness.states.iter().any(|(_, reader, state)| {
                             *reader == *expected_reader && *state == EdgeLivenessState::Recovered
@@ -296,14 +283,8 @@ async fn liveness_fan_out_produces_independent_liveness_transitions() {
         .clone()
         .expect("stage journals captured by hook");
 
-    let registry = registry_slot
-        .lock()
-        .expect("registry_slot lock")
-        .clone()
-        .expect("liveness registry captured by hook");
-
-    let slow_id = stage_id_by_name(&registry, "slow");
-    let fast_id = stage_id_by_name(&registry, "fast");
+    let (fast_id, slow_id) =
+        live_readers.expect("expected stages 'fast' and 'slow' in liveness snapshots");
 
     let mut envelopes = Vec::new();
     for journal in stage_journals {

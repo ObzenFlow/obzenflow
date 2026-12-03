@@ -353,12 +353,12 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "avg(obzenflow_flow_utilization)",
+          "expr": "max(sum by (stage) (rate(obzenflow_stage_activity_seconds_total{state=~\"processing|waiting_for_limiter|waiting_to_retry\"}[1m])))",
           "range": true,
           "refId": "A"
         }
       ],
-      "title": "Flow Utilization",
+      "title": "Saturation",
       "type": "gauge"
     },
     {

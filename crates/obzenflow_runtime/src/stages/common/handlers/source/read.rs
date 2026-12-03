@@ -22,6 +22,7 @@ use std::time::Duration;
 pub(crate) async fn read_stage(
     resources: &crate::stages::StageResources,
     instrumentation: Arc<crate::metrics::instrumentation::StageInstrumentation>,
+    heartbeat_state: Option<Arc<crate::stages::common::heartbeat::HeartbeatState>>,
 ) -> Result<Arc<crate::effects::StageConstants>, EffectError> {
     use crate::effects::{CurrentRunHistory, EffectHistory, EffectHistoryScan, StageConstants};
     use crate::stages::common::supervision::catch_up::CatchUpHandle;
@@ -58,14 +59,14 @@ pub(crate) async fn read_stage(
         flow_context: Some(flow.clone()),
         observers: None,
         instrumentation: Some(instrumentation),
-        heartbeat_state: None,
+        heartbeat_state: heartbeat_state.clone(),
         effect_history: history,
         current_run_history: CurrentRunHistory::new(journal),
         runtime_execution: execution,
         effect_ports: resources.effect_ports.clone(),
         effect_declarations: resources.effect_declarations.clone(),
         output_contract: resources.output_contract.clone(),
-        backpressure_readers: Vec::new(),
+        input_holds: crate::effects::InputHolds::new(std::iter::empty(), heartbeat_state),
         lineage: resources.lineage_policy,
         catch_up: Some(catch_up),
     }))

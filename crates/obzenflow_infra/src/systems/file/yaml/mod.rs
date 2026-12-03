@@ -308,15 +308,19 @@ pub enum YamlPage {
     EndOfInput,
 }
 
-pub(crate) fn read_yaml_page(path: &Path, from: YamlRead) -> Result<YamlPage, QueryError> {
+pub(crate) fn read_yaml_page(
+    path: &Path,
+    from: YamlRead,
+) -> Result<(YamlPage, Option<u64>), QueryError> {
     let read = FileYamlRead {
         batch: from.limit.get(),
         selection: from.selection,
         max_bytes: from.max_bytes,
         at: from.after.as_ref().map(QueryBookmark::decode).transpose()?,
     };
-    match read_yaml(path, read) {
-        FiniteRead::EndOfInput => Ok(YamlPage::EndOfInput),
+    let (read, remaining) = read_yaml_counted(path, read);
+    let page = match read {
+        FiniteRead::EndOfInput => YamlPage::EndOfInput,
         FiniteRead::Batch { records, next } => {
             match records.as_slice() {
                 [YamlLine::Refused { kind, diagnostic }] => {
@@ -336,12 +340,13 @@ pub(crate) fn read_yaml_page(path: &Path, from: YamlRead) -> Result<YamlPage, Qu
                     SourceDiagnosticReason::UnexpectedShape,
                 )
             })?;
-            Ok(YamlPage::Batch {
+            YamlPage::Batch {
                 records,
                 next: QueryBookmark::encode(&at)?,
-            })
+            }
         }
-    }
+    };
+    Ok((page, remaining))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -385,23 +390,35 @@ impl YamlNode {
     }
 }
 
+#[cfg(test)]
 fn read_yaml(path: &Path, from: FileYamlRead) -> FiniteRead<YamlLine, FileYamlRead> {
-    let refused = |error: SourceError| FiniteRead::Batch {
-        records: vec![YamlLine::Refused {
-            kind: error.kind(),
-            diagnostic: error.diagnostic().clone(),
-        }],
-        next: from.clone(),
+    read_yaml_counted(path, from).0
+}
+
+fn read_yaml_counted(
+    path: &Path,
+    from: FileYamlRead,
+) -> (FiniteRead<YamlLine, FileYamlRead>, Option<u64>) {
+    let refused = |error: SourceError| {
+        let read = FiniteRead::Batch {
+            records: vec![YamlLine::Refused {
+                kind: error.kind(),
+                diagnostic: error.diagnostic().clone(),
+            }],
+            next: from.clone(),
+        };
+        (read, None)
     };
     let (bytes, version) = match read_bounded(path, from.max_bytes) {
         Ok(read) => read,
         Err(error) => return refused(error),
     };
     if from.at.as_ref().is_some_and(|at| at.version != version) {
-        return FiniteRead::Batch {
+        let read = FiniteRead::Batch {
             records: vec![YamlLine::Changed],
             next: from.clone(),
         };
+        return (read, None);
     }
     let records =
         match document::parse(&bytes).and_then(|root| document::select(root, &from.selection)) {
@@ -413,9 +430,10 @@ fn read_yaml(path: &Path, from: FileYamlRead) -> FiniteRead<YamlLine, FileYamlRe
         .as_ref()
         .map_or(0, |at| usize::try_from(at.index).unwrap_or(usize::MAX));
     if start >= records.len() {
-        return FiniteRead::EndOfInput;
+        return (FiniteRead::EndOfInput, Some(0));
     }
     let end = start.saturating_add(from.batch).min(records.len());
+    let remaining = u64::try_from(records.len() - end).ok();
     let lines = records
         .into_iter()
         .enumerate()
@@ -426,7 +444,7 @@ fn read_yaml(path: &Path, from: FileYamlRead) -> FiniteRead<YamlLine, FileYamlRe
             node: YamlNode(node),
         })
         .collect();
-    FiniteRead::Batch {
+    let read = FiniteRead::Batch {
         records: lines,
         next: FileYamlRead {
             at: Some(YamlAt {
@@ -435,7 +453,8 @@ fn read_yaml(path: &Path, from: FileYamlRead) -> FiniteRead<YamlLine, FileYamlRe
             }),
             ..from
         },
-    }
+    };
+    (read, remaining)
 }
 
 fn read_bounded(path: &Path, max_bytes: usize) -> Result<(Vec<u8>, FileVersion), SourceError> {
@@ -587,6 +606,17 @@ mod tests {
         let ids: Vec<&str> = orders.iter().map(|order| order.order_id.as_str()).collect();
         assert_eq!(ids, ["s-1", "s-2", "s-3"]);
         assert_eq!(orders[1].amount_cents, 900);
+    }
+
+    #[test]
+    fn yaml_read_selected_records_returns_remaining() {
+        let input = file(
+            "orders:\n  - {order_id: a, amount_cents: 1}\n  - {order_id: b, amount_cents: 2}\n  - {order_id: c, amount_cents: 3}\n",
+        );
+        let (read, remaining) = read_yaml_counted(input.path(), first(orders(), 2, 1024));
+        assert_eq!(remaining, Some(1));
+        let (_, next) = lines(read);
+        assert_eq!(read_yaml_counted(input.path(), next).1, Some(0));
     }
 
     #[test]

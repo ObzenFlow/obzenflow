@@ -13,7 +13,9 @@ use obzenflow_core::event::payloads::execution_payload::{
 };
 use obzenflow_core::event::{SourceDiagnostic, SourceDiagnosticReason, SourceReadFailure};
 use obzenflow_runtime::effects::{EffectError, EffectPortResolutionError};
-use obzenflow_runtime::queries::{FiniteRead, QueryBookmark, QueryContext, QueryError};
+use obzenflow_runtime::queries::{
+    FiniteRead, QueryBookmark, QueryContext, QueryError, SourceRemaining,
+};
 use obzenflow_runtime::systems::SystemConfig;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
@@ -124,12 +126,16 @@ pub trait YamlFile: Send + Sync {
 
 #[async_trait]
 impl YamlFile for FileSystem {
-    async fn read(&self, from: &YamlRead, _ctx: &QueryContext) -> Result<YamlPage, QueryError> {
+    async fn read(&self, from: &YamlRead, ctx: &QueryContext) -> Result<YamlPage, QueryError> {
         let path = self.path.clone();
         let from = from.clone();
-        blocking_io(move || read_yaml_page(&path, from))
+        let (page, remaining) = blocking_io(move || read_yaml_page(&path, from))
             .await
-            .map_err(file_query_error)?
+            .map_err(file_query_error)??;
+        if let Some(records) = remaining {
+            ctx.observe(SourceRemaining { records });
+        }
+        Ok(page)
     }
 }
 

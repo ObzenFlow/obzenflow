@@ -27,6 +27,7 @@ mod lifecycle;
 #[cfg(feature = "prometheus")]
 mod prometheus;
 mod startup;
+mod write_health;
 
 #[cfg(unix)]
 #[tokio::test]

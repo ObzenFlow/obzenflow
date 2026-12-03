@@ -96,6 +96,9 @@ where
         let Some(envelope) = next else {
             return Ok(ReadStep::Empty);
         };
+        if let Some(cell) = &self.readers[index].position {
+            cell.take(self.readers[index].reader.position());
+        }
 
         // The reader has observed post-baseline data; it is no longer
         // logically at EOF due to a tail-start baseline.
@@ -815,6 +818,9 @@ where
         end: Option<(EofKind, EofCause)>,
     ) {
         self.state.mark_reader_eof(reader_index);
+        if let Some(cell) = &self.readers[reader_index].position {
+            cell.end();
+        }
         if let Some((kind, cause)) = end {
             self.state.mark_reader_eof_kind(reader_index, kind);
             self.state.mark_reader_eof_cause(reader_index, cause);

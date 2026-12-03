@@ -49,3 +49,16 @@ enabled = true
 phonebook_url = "http://127.0.0.1:7010"
 job_id = "hn_ai_digest"
 advertise_url = "http://127.0.0.1:9094"
+
+[app]
+stories = "scripted"
+output = "console"
+max_stories = 60
+poll_timeout_secs = 120
+# The interests change both prompts. They are part of the identity of each chat
+# effect, so the runtime refuses a replay or a resume with other interests.
+# interests = "rust, ai, security"
+
+[app.digest]
+# The number of stories in each group. Use 1 or more.
+group_max_stories = 10

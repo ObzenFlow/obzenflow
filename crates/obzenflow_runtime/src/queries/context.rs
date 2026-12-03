@@ -22,9 +22,9 @@ impl QueryContext {
         self.number
     }
 
-    pub fn observe(&self, record: ObservationRecord) {
+    pub fn observe(&self, record: impl Into<ObservationRecord>) {
         if let Some(recorder) = &self.recorder {
-            recorder.observe(record);
+            recorder.observe(record.into());
         }
     }
 

@@ -19,6 +19,11 @@ fn empty_extras() -> FlowHandleExtras {
         metrics_journals: None,
         stage_journals: vec![],
         system_journals: vec![],
+        run_journals: crate::pipeline::RunJournals {
+            flow_id: obzenflow_core::FlowId::new(),
+            stage_journals: Vec::new(),
+            system_journals: Vec::new(),
+        },
         ingress_evidence: None,
         source_phases: None,
         observations: Arc::new(ObservationRegistry::default()),
@@ -36,6 +41,8 @@ fn empty_extras() -> FlowHandleExtras {
         archive_flow_evidence: Default::default(),
         feed_plan: Default::default(),
         liveness_snapshots: None,
+        reader_positions: None,
+        run_clock: Default::default(),
         run_substrate: RunSubstrateState::Ephemeral,
     }
 }

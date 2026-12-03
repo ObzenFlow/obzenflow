@@ -11,6 +11,7 @@ use obzenflow_core::event::observability::{
     NoObservations, ObservationRecord, ObservationRecorder,
 };
 use obzenflow_core::{ChainEvent, MiddlewareContextKey, MiddlewareExecutionScope};
+use obzenflow_runtime::effects::InputHolds;
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -31,6 +32,7 @@ pub struct MiddlewareContext {
     /// effects during deterministic replay reconstruction.
     execution_scope: MiddlewareExecutionScope,
     effect_subject: Option<String>,
+    input_holds: Option<InputHolds>,
 }
 
 impl MiddlewareContext {
@@ -42,7 +44,19 @@ impl MiddlewareContext {
             slots: HashMap::new(),
             execution_scope: scope,
             effect_subject: None,
+            input_holds: None,
         }
+    }
+
+    /// `MiddlewareContext::with_input_holds` attaches the input holds of the
+    /// stage. The heartbeat of the stage then shows each policy wait.
+    pub fn with_input_holds(mut self, holds: InputHolds) -> Self {
+        self.input_holds = Some(holds);
+        self
+    }
+
+    pub fn input_holds(&self) -> Option<&InputHolds> {
+        self.input_holds.as_ref()
     }
 
     pub fn with_observation_recorder(mut self, recorder: Arc<dyn ObservationRecorder>) -> Self {

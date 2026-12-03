@@ -1662,7 +1662,12 @@ impl EffectBoundary for RefuseAdmissionBoundary {
         true
     }
 
-    async fn admit_sink_request(&self, _: &EffectIdentity, _: &ChainEvent) -> SinkAdmission {
+    async fn admit_sink_request(
+        &self,
+        _: &EffectIdentity,
+        _: &ChainEvent,
+        _: InputHolds,
+    ) -> SinkAdmission {
         SinkAdmission::Refused(circuit_open(), Vec::new())
     }
 

@@ -17,6 +17,7 @@ use super::reverse_reader::ReverseFrameReader;
 use super::scanner::{
     classify_frame, dispose, read_frame_async, unscanned_tail, Disposition, ReadPolicy,
 };
+use crate::journal::append_health::AppendHealth;
 use crate::journal::observability::JournalObservability;
 use append::retain_commit;
 use async_trait::async_trait;
@@ -31,6 +32,7 @@ use obzenflow_core::journal::reader::JournalReader;
 #[cfg(test)]
 use obzenflow_core::journal::Journal;
 use obzenflow_core::journal::{AppendOptions, JournalConfig};
+use obzenflow_core::metrics::JournalWriteHealth;
 use obzenflow_core::FlowId;
 #[cfg(test)]
 use obzenflow_core::WriterId;
@@ -98,6 +100,7 @@ pub struct DiskJournal<T: JournalEvent> {
     definitions: DefinitionStore,
     observations: super::observations::DiskObservationReader<T>,
     observability: JournalObservability,
+    health: AppendHealth,
     _phantom: std::marker::PhantomData<T>,
 }
 
@@ -143,7 +146,7 @@ impl<T: JournalEvent> DiskJournal<T> {
             })?;
         }
         let (identity, writer_lease) = super::identity::open_identity(&log_path, run_id)?;
-        let (observations, (write_file, last_frame, last_commit)) =
+        let (observations, (write_file, last_frame, last_commit, committed_end)) =
             super::observations::DiskObservationReader::open_writer(log_path.clone(), |end| {
                 let CommittedFrames {
                     last_commit,
@@ -164,8 +167,14 @@ impl<T: JournalEvent> DiskJournal<T> {
                 // Recovery may truncate a torn suffix. Keep the locked original
                 // descriptor as the one append FD shared by every journal clone.
                 drop(open_append_file(&log_path, interrupted)?);
-                Ok(((writer_lease, last_frame, last_commit), committed_end))
+                Ok((
+                    (writer_lease, last_frame, last_commit, committed_end),
+                    committed_end,
+                ))
             })?;
+        let committed_records = last_commit
+            .as_ref()
+            .map_or(0, |commit| commit.reference.sequence);
         Ok(Self {
             owner,
             definitions: DefinitionStore::for_archive(&log_path),
@@ -181,6 +190,7 @@ impl<T: JournalEvent> DiskJournal<T> {
             observability: shared_state_for_path(&log_path).1,
             last_commit: Arc::new(RwLock::new(last_commit)),
             poisoned: Arc::new(AtomicBool::new(false)),
+            health: AppendHealth::open(committed_records, Some(committed_end)),
             _phantom: std::marker::PhantomData,
         })
     }
@@ -203,6 +213,7 @@ impl<T: JournalEvent> Clone for DiskJournal<T> {
             definitions: self.definitions.clone(),
             observations: self.observations.clone(),
             observability: self.observability.clone(),
+            health: self.health.clone(),
             _phantom: std::marker::PhantomData,
         }
     }
@@ -259,6 +270,10 @@ impl<T: JournalEvent + 'static> obzenflow_core::journal::JournalStorage<T> for D
         self.observability.configure(config.observability)
     }
 
+    fn storage_write_health(&self) -> Option<JournalWriteHealth> {
+        Some(self.health.sample())
+    }
+
     async fn storage_append(
         &self,
         event: T,
@@ -266,16 +281,17 @@ impl<T: JournalEvent + 'static> obzenflow_core::journal::JournalStorage<T> for D
     ) -> Result<JournalRecord<T::Payload>, JournalError> {
         let AppendOptions { frontier, capture } = options;
         let journal = self.clone();
-        retain_commit(self.poisoned.clone(), async move {
-            let (mut events, reservation) = journal.observability.prepare(vec![event], capture);
-            let result = journal
-                .append_record(events.pop().expect("one event"), &frontier)
-                .await
-                .map(|record| vec![record]);
-            reservation.finish::<T>(&result);
-            result.map(|mut records| records.pop().expect("one record"))
-        })
-        .await
+        let mut records =
+            retain_commit(self.poisoned.clone(), self.health.clone(), 1, async move {
+                let (mut events, reservation) = journal.observability.prepare(vec![event], capture);
+                let result = journal
+                    .append_record(events.pop().expect("one event"), &frontier)
+                    .await;
+                reservation.finish::<T>(result.as_ref().map(|frame| frame.records.as_slice()));
+                result
+            })
+            .await?;
+        Ok(records.pop().expect("one record"))
     }
 
     async fn storage_append_group(
@@ -287,12 +303,18 @@ impl<T: JournalEvent + 'static> obzenflow_core::journal::JournalStorage<T> for D
         let AppendOptions { frontier, capture } = options;
         let journal = self.clone();
         let group_id = group_id.to_owned();
-        retain_commit(self.poisoned.clone(), async move {
-            let (events, reservation) = journal.observability.prepare(events, capture);
-            let result = journal.append_records(&group_id, events, &frontier).await;
-            reservation.finish::<T>(&result);
-            result
-        })
+        let members = events.len() as u64;
+        retain_commit(
+            self.poisoned.clone(),
+            self.health.clone(),
+            members,
+            async move {
+                let (events, reservation) = journal.observability.prepare(events, capture);
+                let result = journal.append_records(&group_id, events, &frontier).await;
+                reservation.finish::<T>(result.as_ref().map(|frame| frame.records.as_slice()));
+                result
+            },
+        )
         .await
     }
 
