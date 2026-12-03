@@ -58,7 +58,9 @@ fn json_body(response: Response, body: &impl Serialize) -> Result<ManagedRespons
         .with_header("Cache-Control".into(), "no-store".into())
         .with_json(body)
         .map(Into::into)
-        .map_err(|error| EndpointError::with_source("Serializing the journal tail", error))
+        .map_err(|error| {
+            EndpointError::with_source("The endpoint cannot write the journal tail as JSON", error)
+        })
 }
 
 #[async_trait]
@@ -80,13 +82,12 @@ impl HttpEndpoint for JournalTailEndpoint {
         let Some(journal) = self.journals.get(&journal_id) else {
             return json_body(
                 Response::not_found(),
-                &serde_json::json!({ "error": format!("unknown journal '{journal_id}'") }),
+                &serde_json::json!({ "error": format!("No journal has the ID '{journal_id}'.") }),
             );
         };
-        let window = journal
-            .read_last_n(TAIL_WINDOW)
-            .await
-            .map_err(|error| EndpointError::with_source("Reading the journal tail", error))?;
+        let window = journal.read_last_n(TAIL_WINDOW).await.map_err(|error| {
+            EndpointError::with_source("The endpoint cannot read the journal tail", error)
+        })?;
         let mut records: Vec<TailRecord> = window
             .iter()
             .filter_map(|record| {

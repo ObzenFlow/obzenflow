@@ -382,7 +382,8 @@ impl SingleUseEffectOperation {
         self
     }
 
-    /// The holds of the stage that a policy wait before the call uses.
+    /// `SingleUseEffectOperation::input_holds` gives the input holds of the
+    /// stage. A policy wait before the call uses them.
     pub fn input_holds(&self) -> InputHolds {
         self.input_holds.clone()
     }

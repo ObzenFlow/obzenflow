@@ -110,8 +110,6 @@ struct ActivityClock {
     totals: [Duration; 8],
 }
 
-/// A deliberate wait that a stage's own policy or its downstream credits
-/// impose. Each wait has its own state while it lasts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PolicyWait {
     Retry,
@@ -190,7 +188,6 @@ impl HeartbeatState {
         self.enter_processing(upstream, Some(event_id));
     }
 
-    /// Mark a source poll as processing. A poll has no input event.
     pub fn mark_source_poll(&self) {
         self.enter_processing(None, None);
     }
@@ -322,8 +319,6 @@ impl HeartbeatState {
         clock.since = now;
     }
 
-    /// The seconds of each state since the stage started, with the current
-    /// state counted up to now.
     pub fn activity_seconds(&self) -> StageActivitySeconds {
         let clock = self
             .clock
@@ -459,7 +454,6 @@ impl HeartbeatProcessingGuard {
         Self { state }
     }
 
-    /// Mark a source poll as processing until the guard drops.
     pub fn source_poll(state: Arc<HeartbeatState>) -> Self {
         state.mark_source_poll();
         Self { state }

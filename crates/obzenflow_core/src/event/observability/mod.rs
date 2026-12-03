@@ -209,8 +209,8 @@ pub enum StageActivity {
     /// breaker or a retry backoff. The wait is deliberate and adds no blocked
     /// time.
     WaitingToRetry,
-    /// The stage waits for the permit of a rate limiter. The wait is
-    /// deliberate and adds no blocked time.
+    /// The stage waits for the permit of a rate limiter. This wait adds no
+    /// blocked time.
     WaitingForLimiter,
     /// The stage waits for downstream credits before an append.
     Backpressured,
@@ -235,9 +235,9 @@ impl StageActivity {
     }
 }
 
-/// A state of a stage without its details. Its code is the value of
-/// `obzenflow_stage_activity_state`, and its label is the `state` label of
-/// `obzenflow_stage_activity_seconds_total`.
+/// `StageActivityKind` is the state of a stage without its details. Its code is
+/// the value of `obzenflow_stage_activity_state`. Its label is the `state` label
+/// of `obzenflow_stage_activity_seconds_total`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StageActivityKind {
@@ -290,7 +290,8 @@ impl StageActivityKind {
     }
 }
 
-/// The seconds that a stage spent in each state since it started.
+/// `StageActivitySeconds` holds the seconds that a stage spent in each state
+/// since it started.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct StageActivitySeconds {
     seconds: [f64; 8],

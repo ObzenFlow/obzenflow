@@ -275,8 +275,9 @@ impl PipelineBuilder {
         self
     }
 
-    /// Attach the key, type and effectful flag of each stage, which the journal
-    /// inventory of the run gives the data and error journals of that stage.
+    /// `PipelineBuilder::with_run_stages` attaches the key, the type and the
+    /// effectful flag of each stage. The journal inventory of the run gives
+    /// these values to the data and error journals of each stage.
     pub fn with_run_stages(mut self, stages: Vec<RunStage>) -> Self {
         self.run_stages = stages;
         self
@@ -317,8 +318,9 @@ impl PipelineBuilder {
         self
     }
 
-    /// Add the positions of the subscription readers of the flow, for the
-    /// position of each reader in the metrics.
+    /// `PipelineBuilder::with_reader_positions` adds the positions of the
+    /// subscription readers of the flow. The metrics read the position of each
+    /// reader from them.
     pub fn with_reader_positions(mut self, positions: ReaderPositions) -> Self {
         self.reader_positions = Some(positions);
         self

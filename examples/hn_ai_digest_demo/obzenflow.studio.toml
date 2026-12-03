@@ -55,10 +55,10 @@ stories = "scripted"
 output = "console"
 max_stories = 60
 poll_timeout_secs = 120
-# Interests personalize both prompts and form part of every chat effect's
-# identity, so a replay or resume with different interests refuses.
+# The interests change both prompts. They are part of the identity of each chat
+# effect, so the runtime refuses a replay or a resume with other interests.
 # interests = "rust, ai, security"
 
 [app.digest]
-# Stories per group, 1 or more.
+# The number of stories in each group. Use 1 or more.
 group_max_stories = 10

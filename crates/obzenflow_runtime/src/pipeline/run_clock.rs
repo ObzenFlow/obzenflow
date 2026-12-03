@@ -5,8 +5,8 @@
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-/// The start and the end of one run, as the pipeline records them. A host
-/// reads it to show the time since the run started.
+/// `RunClock` holds the start and the end of one run, as the pipeline records
+/// them. A host reads it to show the time since the run started.
 #[derive(Debug, Clone, Default)]
 pub struct RunClock {
     started: Arc<OnceLock<Instant>>,
@@ -28,8 +28,8 @@ impl RunClock {
         self.started.get().copied()
     }
 
-    /// The time since the run started, or the duration of the run after it
-    /// ended. A run that did not start has no time.
+    /// `RunClock::elapsed` gives the time since the run started, or the duration
+    /// of the run after it ended. A run that did not start gives `None`.
     pub fn elapsed(&self) -> Option<Duration> {
         let started = self.started()?;
         let end = self.finished.get().copied().unwrap_or_else(Instant::now);

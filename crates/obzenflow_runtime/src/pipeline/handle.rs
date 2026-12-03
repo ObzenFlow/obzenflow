@@ -24,10 +24,10 @@ use std::time::Duration;
 
 type ContractAttachments = Arc<HashMap<(StageId, StageId), Vec<String>>>;
 
-/// The journals of one run, each with its role. The stage journals are the data
-/// and error journals of each stage, and the system journals are the system
-/// journal and the metrics journals of the run. Each physical journal has one
-/// entry, also before its first append.
+/// `RunJournals` holds the journals of one run, each with its role. The stage
+/// journals are the data and error journals of each stage. The system journals
+/// are the system journal and the metrics journals of the run. Each physical
+/// journal has one entry, also before its first append.
 #[derive(Clone)]
 pub struct RunJournals {
     pub flow_id: FlowId,
@@ -144,7 +144,8 @@ impl FlowHandle {
     pub fn system_journals(&self) -> Vec<Arc<dyn Journal<SystemEvent>>> {
         self.system_journals.clone()
     }
-    /// Every journal of the run with its role, error journals included.
+    /// `FlowHandle::run_journals` gives each journal of the run with its role,
+    /// including the error journals.
     pub fn run_journals(&self) -> RunJournals {
         self.run_journals.clone()
     }
@@ -505,14 +506,14 @@ impl FlowHandle {
         self.liveness_snapshots.clone()
     }
 
-    /// The positions of the subscription readers of this flow, when the flow
-    /// build supplied them.
+    /// `FlowHandle::reader_positions` gives the positions of the subscription
+    /// readers of the flow, if the flow build supplied them.
     pub fn reader_positions(&self) -> Option<ReaderPositions> {
         self.reader_positions.clone()
     }
 
-    /// The clock of this run, which the pipeline starts at Play and stops
-    /// when the run ends.
+    /// `FlowHandle::run_clock` gives the clock of the run. The pipeline starts
+    /// the clock at Play and stops it when the run ends.
     pub fn run_clock(&self) -> super::RunClock {
         self.run_clock.clone()
     }

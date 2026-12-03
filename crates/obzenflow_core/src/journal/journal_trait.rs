@@ -47,10 +47,10 @@ where
         None
     }
 
-    /// The committed contents of this journal and the appends that settled
-    /// after its writer opened, from one sample. The read does no I/O and does
-    /// not wait for the write lock. `None` means that the provider does not
-    /// measure its appends.
+    /// `Journal::write_health` gives the committed contents of the journal and
+    /// the appends that settled after its writer opened, from one sample. The
+    /// read does no I/O and does not wait for the write lock. `None` means that
+    /// the provider does not measure its appends.
     fn write_health(&self) -> Option<crate::metrics::JournalWriteHealth> {
         None
     }

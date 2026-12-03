@@ -20,8 +20,8 @@ pub struct InputHolds {
 }
 
 impl InputHolds {
-    /// Holds on `readers`, one per input edge. Each wait also sets its state
-    /// on the stage's heartbeat.
+    /// `InputHolds::new` makes one hold for each input edge in `readers`. Each
+    /// wait also sets its state on the heartbeat of the stage.
     pub fn new(
         readers: impl IntoIterator<Item = BackpressureReader>,
         heartbeat: Option<Arc<HeartbeatState>>,
@@ -32,8 +32,8 @@ impl InputHolds {
         }
     }
 
-    /// Await the permit of a rate limiter. The stage shows
-    /// `waiting_for_limiter` until the permit arrives.
+    /// `InputHolds::wait_for_limiter` waits for the permit of a rate limiter.
+    /// The stage shows `waiting_for_limiter` until the permit arrives.
     pub async fn wait_for_limiter<F: std::future::Future>(&self, permit: F) -> F::Output {
         let _waiting = self
             .heartbeat

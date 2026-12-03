@@ -309,9 +309,9 @@ impl<T> UpstreamSubscription<T>
 where
     T: JournalEvent + 'static,
 {
-    /// Publish the position of each reader of this subscription in
-    /// `positions`, as the readers of `reader`. Each reader changes its
-    /// position after each record that it takes.
+    /// `UpstreamSubscription::with_reader_positions` adds the position of the
+    /// stage `reader` in each upstream journal to `positions`. Each position
+    /// changes after each record that the stage takes.
     pub fn with_reader_positions(mut self, positions: &ReaderPositions, reader: StageId) -> Self {
         for slot in &mut self.readers {
             slot.position =

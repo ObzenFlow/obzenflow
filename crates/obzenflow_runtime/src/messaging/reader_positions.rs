@@ -23,7 +23,7 @@ impl ReaderCell {
     }
 }
 
-/// The progress of one subscription reader in the journal that it reads.
+/// `ReaderState` is the progress of one subscription reader in its journal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReaderState {
     /// The reader took this number of records from the start of the journal.
@@ -32,7 +32,7 @@ pub enum ReaderState {
     Ended,
 }
 
-/// One reader in a sample of [`ReaderPositions`].
+/// `ReaderSample` holds one reader in a sample of [`ReaderPositions`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReaderSample {
     pub journal_id: JournalId,
@@ -42,16 +42,16 @@ pub struct ReaderSample {
 
 type ReaderCells = BTreeMap<(JournalId, StageId), Arc<ReaderCell>>;
 
-/// The positions of the subscription readers of one flow in the journals that
-/// they read. A reader changes its position after each record that it takes,
-/// with no lock. A sample reads all positions.
+/// `ReaderPositions` holds the positions of the subscription readers of one
+/// flow. A reader changes its position after each record that it takes, with no
+/// lock. A sample reads all positions.
 #[derive(Debug, Clone, Default)]
 pub struct ReaderPositions {
     readers: Arc<Mutex<ReaderCells>>,
 }
 
 impl ReaderPositions {
-    /// Make a set of reader positions that has no readers.
+    /// `ReaderPositions::new` makes a set of reader positions with no readers.
     pub fn new() -> Self {
         Self::default()
     }
@@ -74,7 +74,8 @@ impl ReaderPositions {
         cell
     }
 
-    /// The progress of each reader, sorted by journal and then by reader.
+    /// `ReaderPositions::sample` gives the progress of each reader, sorted by
+    /// journal and then by reader.
     pub fn sample(&self) -> Vec<ReaderSample> {
         self.readers
             .lock()

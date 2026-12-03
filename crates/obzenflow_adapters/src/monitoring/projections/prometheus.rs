@@ -2359,7 +2359,7 @@ impl PrometheusProjection {
         if !snapshot.liveness_metrics.stage_activity.is_empty() {
             writeln!(
                 output,
-                "# HELP obzenflow_stage_activity_state Stage activity state code (0=polling,1=processing,2=draining,3=completed,4=waiting_on_quiet_input,5=waiting_to_retry,6=waiting_for_limiter,7=backpressured)"
+                "# HELP obzenflow_stage_activity_state The code of the activity state of the stage (0=polling,1=processing,2=draining,3=completed,4=waiting_on_quiet_input,5=waiting_to_retry,6=waiting_for_limiter,7=backpressured)"
             )?;
             writeln!(output, "# TYPE obzenflow_stage_activity_state gauge")?;
             for (stage_id, activity) in &snapshot.liveness_metrics.stage_activity {
@@ -2638,7 +2638,7 @@ impl PrometheusProjection {
         let flow_id = escape_label(&flow_id.to_string());
         writeln!(
             output,
-            "# HELP obzenflow_journal_reader_position Records of this journal that the reader has taken"
+            "# HELP obzenflow_journal_reader_position The number of records of the journal that the reader took"
         )?;
         writeln!(output, "# TYPE obzenflow_journal_reader_position gauge")?;
         for reader in readers {

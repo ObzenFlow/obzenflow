@@ -491,10 +491,10 @@ pub struct FlowLifecycleMetricsSnapshot {
     pub errors_total: u64,
 }
 
-/// The write health of each journal of one run that reports it. It also holds
-/// the identity and role of each of these journals, the configured
-/// `journal.sync` of a durable run, and the position of each subscription
-/// reader in the journal that it reads.
+/// `JournalMetricsSnapshot` holds the write health of each journal of one run
+/// that reports write health. It also holds the identity and the role of each
+/// journal, the `journal.sync` setting of a durable run and the position of
+/// each subscription reader.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct JournalMetricsSnapshot {
     pub flow_id: Option<FlowId>,
@@ -504,11 +504,11 @@ pub struct JournalMetricsSnapshot {
     pub reader_positions: Vec<JournalReaderPosition>,
 }
 
-/// The position of one subscription reader in the journal that it reads. The
-/// position counts the records that the reader took from the start of the
-/// journal, as `JournalWriteHealth::committed_records` counts them. When the
-/// reader received the end of its input, the position is the number of
-/// committed records in the journal.
+/// `JournalReaderPosition` gives the position of one subscription reader in its
+/// journal. The position counts the records that the reader took from the start
+/// of the journal, as `JournalWriteHealth::committed_records` counts them. After
+/// the reader receives the end of its input, its position is the number of
+/// committed records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JournalReaderPosition {
     pub journal_id: JournalId,
@@ -516,9 +516,9 @@ pub struct JournalReaderPosition {
     pub position: u64,
 }
 
-/// The committed contents of one journal and the appends that settled after
-/// its writer opened. The record and frame totals include the history that
-/// recovery found. The other fields are zero when the writer opens. A settled
+/// `JournalWriteHealth` holds the committed contents of one journal and the
+/// appends that settled after its writer opened. The record and frame totals
+/// include the history that recovery found. The other fields are zero when the writer opens. A settled
 /// append is in all fields or in no field.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JournalWriteHealth {
@@ -534,9 +534,9 @@ pub struct JournalWriteHealth {
 }
 
 impl JournalWriteHealth {
-    /// The upper bound of each duration bucket, shortest first. A settled
-    /// append counts in the first bucket whose bound is equal to or longer
-    /// than its duration. An append that is longer than the last bound counts
+    /// `JournalWriteHealth::DURATION_BOUNDS` holds the upper bound of each
+    /// duration bucket, shortest first. A settled append counts in the first
+    /// bucket whose bound is equal to or longer than its duration. An append that is longer than the last bound counts
     /// in no bucket.
     pub const DURATION_BOUNDS: [MetricsDuration; 10] = [
         MetricsDuration::from_micros(100),

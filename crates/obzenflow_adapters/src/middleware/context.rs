@@ -48,8 +48,8 @@ impl MiddlewareContext {
         }
     }
 
-    /// Attach the holds of the stage, so that a policy wait shows on the
-    /// heartbeat of the stage.
+    /// `MiddlewareContext::with_input_holds` attaches the input holds of the
+    /// stage. The heartbeat of the stage then shows each policy wait.
     pub fn with_input_holds(mut self, holds: InputHolds) -> Self {
         self.input_holds = Some(holds);
         self

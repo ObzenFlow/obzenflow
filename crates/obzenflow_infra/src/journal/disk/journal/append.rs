@@ -124,9 +124,6 @@ fn append_frame<S: FrameSink>(
     })
 }
 
-// The complete commit unit outlives a cancelled waiter. Runtime retains its
-// own receipt until this task has finalized clocks and indexes as well as bytes.
-// The task settles a nonempty append once, after it handles a panic or a rollback.
 pub(super) async fn retain_commit<P: JournalPayload + Send + 'static>(
     poisoned: Arc<AtomicBool>,
     health: AppendHealth,
