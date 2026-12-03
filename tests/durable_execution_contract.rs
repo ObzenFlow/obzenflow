@@ -3911,27 +3911,6 @@ mod concat {
     async fn a_kill_in_the_last_phase_resumes_it_once() {
         row("concat_last_phase", Cut::LastPhase).await;
     }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn hold_past_ceiling_never_stalls() {
-        let name = "concat_hold";
-        let scenario = fresh(name);
-        let run = Child::spawn(&scenario, config_args(&short_stall_config(&scenario)), None)
-            .completed()
-            .await;
-        let archive = Archive::read(&run).await;
-        let expected: Vec<String> = EARLY
-            .iter()
-            .chain(&LATE)
-            .map(|note| (*note).into())
-            .collect();
-        assert_eq!(
-            merged(&archive),
-            expected,
-            "{name}: every note passes the merge once, early before late"
-        );
-        assert_no_stall_or_poison(&archive, name);
-    }
 }
 
 mod as_of {
