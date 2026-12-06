@@ -28,7 +28,7 @@ use obzenflow_runtime::systems::Port;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-fn unsynced_context() -> obzenflow_runtime::run_context::FlowBuildContext {
+fn unsynced_context() -> obzenflow_dsl::FlowBuildContext {
     use obzenflow_core::config::{ConfigScope, ConfigSource};
     use obzenflow_runtime::runtime_config::{
         CandidateSet, ConfigValue, ResolvedRuntimeConfig, ScopedCandidate,
@@ -42,9 +42,9 @@ fn unsynced_context() -> obzenflow_runtime::run_context::FlowBuildContext {
             ConfigValue::Text("off".to_owned()),
         ))
         .unwrap();
-    obzenflow_runtime::run_context::FlowBuildContext::new(std::sync::Arc::new(
-        ResolvedRuntimeConfig::new(candidates),
-    ))
+    obzenflow_dsl::FlowBuildContext::new(std::sync::Arc::new(ResolvedRuntimeConfig::new(
+        candidates,
+    )))
 }
 
 fn definition(left: StageId, right: StageId) -> Vec<CompositeDefinition> {
@@ -613,19 +613,14 @@ async fn reconnect_after_fact_recovers_measurements_only_after_factual_catch_up(
             .records
             .push(ObservationRecord::CircuitBreakerSummary {
                 unit: "worker".into(),
-                effect_type: None,
+                surface:
+                    obzenflow_core::event::payloads::execution_payload::ControlSurface::SourcePoll,
                 window_duration_s: 1,
                 requests_processed: seq,
                 requests_rejected: 0,
                 observed_state: CircuitState::Closed,
                 consecutive_failures: 0,
                 rejection_rate: 0.0,
-                successes_total: seq,
-                failures_total: 0,
-                opened_total: 0,
-                time_in_closed_seconds: 1.0,
-                time_in_open_seconds: 0.0,
-                time_in_half_open_seconds: 0.0,
             });
         packet
     };
@@ -633,6 +628,7 @@ async fn reconnect_after_fact_recovers_measurements_only_after_factual_catch_up(
         stage.into(),
         ExecutionPayload::CircuitBreaker(CircuitBreakerFact::Opened {
             unit: "worker".into(),
+            surface: obzenflow_core::event::payloads::execution_payload::ControlSurface::SourcePoll,
             cooldown_ms: 5_000,
             error_rate: 1.0,
             failure_count: 3,
@@ -736,8 +732,6 @@ async fn terminal_projection_body(
 async fn clean_cancellation_and_contradictory_history_surface_at_the_route() {
     let left = StageId::new();
     let right = StageId::new();
-    // Independent child journals have no shared append order. This shutdown
-    // has one cause; Core separately tests retaining the first applied reason.
     let cancelled = terminal_projection_body(
         vec![
             StageLifecycleFact::Cancelled {
@@ -1130,6 +1124,7 @@ async fn bootstrap_fallback_restores_middleware_before_post_cut_facts() {
                 breaker,
                 ExecutionPayload::CircuitBreaker(CircuitBreakerFact::Opened {
                     unit: breaker.to_string().into(),
+                    surface: obzenflow_core::event::payloads::execution_payload::ControlSurface::SourcePoll,
                     cooldown_ms: 5_000,
                     error_rate: 1.0,
                     failure_count: 3,
@@ -1146,6 +1141,7 @@ async fn bootstrap_fallback_restores_middleware_before_post_cut_facts() {
                 limiter,
                 ExecutionPayload::RateLimiter(RateLimiterFact::ModeChange {
                     unit: limiter.to_string().into(),
+                    surface: obzenflow_core::event::payloads::execution_payload::ControlSurface::SourcePoll,
                     mode_from: RateLimiterMode::Normal,
                     mode_to: RateLimiterMode::Limiting,
                     limit_rate: 10.0,
@@ -1187,6 +1183,7 @@ async fn bootstrap_fallback_restores_middleware_before_post_cut_facts() {
                 breaker,
                 ExecutionPayload::CircuitBreaker(CircuitBreakerFact::StateChanged {
                     unit: breaker.to_string().into(),
+                    surface: obzenflow_core::event::payloads::execution_payload::ControlSurface::SourcePoll,
                     from_state: CircuitState::Open,
                     to_state: CircuitState::Closed,
                     timestamp: 421,
@@ -1673,8 +1670,8 @@ async fn source_middleware_transitions_survive_unread_stream_and_reconnect() {
 async fn terminal_flow_totals_reach_sse_independently_of_metrics_reporting() {
     use obzenflow_adapters::monitoring::MetricsReadModel;
     use obzenflow_core::event::{PipelineLifecycleEvent, SystemPayload};
+    use obzenflow_dsl::FlowBuildContext;
     use obzenflow_dsl::{flow, sink, source, FlowDefinition};
-    use obzenflow_runtime::run_context::FlowBuildContext;
 
     #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
     struct Item(u64);
@@ -1966,8 +1963,8 @@ async fn composed_case(disk: bool, stages: usize, control_stall: bool) {
     use obzenflow_adapters::monitoring::MetricsReadModel;
     use obzenflow_core::event::CausalCoordinate;
     use obzenflow_dsl::dsl::{composition::IntoFlowMember, topology::AuthoredConnection};
+    use obzenflow_dsl::FlowBuildContext;
     use obzenflow_dsl::{sink, source};
-    use obzenflow_runtime::run_context::FlowBuildContext;
     use std::collections::HashMap;
 
     #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]

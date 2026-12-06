@@ -50,7 +50,24 @@ impl JournalPayload for ChainPayload {
     ) {
         use super::execution_payload::ExecutionPayload;
         let stage = provenance.flow_context.stage_id;
-        // Forwarded carriers cannot replace the originating stage's counters.
+        if let Self::Execution(ExecutionPayload::CircuitBreaker(fact)) = self {
+            use super::execution_payload::CircuitBreakerFact;
+            let transition = matches!(
+                fact,
+                CircuitBreakerFact::Opened { .. }
+                    | CircuitBreakerFact::Closed { .. }
+                    | CircuitBreakerFact::HalfOpen { .. }
+                    | CircuitBreakerFact::StateChanged { .. }
+            );
+            let written_here = provenance.writer_id == crate::WriterId::from(stage);
+            if transition && (written_here || provenance.replay_context.is_some()) {
+                visit(MetricsTailKey::CircuitBreaker(
+                    stage,
+                    fact.unit().clone(),
+                    fact.surface().clone(),
+                ));
+            }
+        }
         if provenance.writer_id != crate::WriterId::from(stage) {
             return;
         }
@@ -100,18 +117,6 @@ impl JournalPayload for ChainPayload {
                     ));
                 }
                 _ => {}
-            }
-        }
-        if let Self::Execution(ExecutionPayload::CircuitBreaker(fact)) = self {
-            use super::execution_payload::CircuitBreakerFact;
-            if matches!(
-                fact,
-                CircuitBreakerFact::Opened { .. }
-                    | CircuitBreakerFact::Closed { .. }
-                    | CircuitBreakerFact::HalfOpen { .. }
-                    | CircuitBreakerFact::StateChanged { .. }
-            ) {
-                visit(MetricsTailKey::CircuitBreaker(stage));
             }
         }
     }

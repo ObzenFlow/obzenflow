@@ -324,7 +324,7 @@ mod tests {
         );
         assert!(render_settings(None, None).is_empty(), "nothing extracted");
         assert!(
-            render_settings(Some(&json!({})), Some(Path::new("shared.toml"))).is_empty(),
+            render_settings(Some(&json!({})), Some(Path::new("app.toml"))).is_empty(),
             "a type with no settings prints nothing"
         );
     }

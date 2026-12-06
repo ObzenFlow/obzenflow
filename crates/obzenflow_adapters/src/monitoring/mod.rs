@@ -7,4 +7,7 @@
 //! Infra assembles the application and hosts the Prometheus endpoint.
 pub mod projections;
 pub mod read_model;
+pub(crate) mod readout;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub use read_model::{MetricsReadModel, MetricsReadView};

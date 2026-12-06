@@ -896,10 +896,6 @@ impl Drop for BackpressureReservation {
 
 /// Supervisor-owned affine capacity for one descriptor-bounded direct-fact
 /// continuation.
-///
-/// The lease itself is not cloneable. Internal commit claims share its private
-/// state so `OutputCommitter` can settle durable subsets while supervision
-/// retains authority to release the unused tail.
 #[derive(Debug)]
 pub(crate) struct DirectFactLease {
     state: Arc<Mutex<DirectFactLeaseState>>,

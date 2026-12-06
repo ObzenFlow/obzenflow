@@ -4,7 +4,7 @@
 
 use crate::event::payloads::effect_payload::EffectCursor;
 use crate::event::payloads::execution_payload::{
-    CircuitBreakerHealthClassification, CircuitBreakerOpenTrigger,
+    CircuitBreakerHealthClassification, CircuitBreakerOpenTrigger, ControlSurface,
 };
 use crate::event::types::{Count, EventId, JournalIndex, JournalPath, SeqNo, ViolationCause};
 use crate::event::vector_clock::VectorClock;
@@ -39,24 +39,9 @@ pub struct ConsumptionFinalEventParams {
 }
 
 #[derive(Debug, Clone)]
-pub struct CircuitBreakerSummaryEventParams {
-    pub window_duration_s: u64,
-    pub requests_processed: u64,
-    pub requests_rejected: u64,
-    pub state: String,
-    pub consecutive_failures: usize,
-    pub rejection_rate: f64,
-    pub successes_total: u64,
-    pub failures_total: u64,
-    pub opened_total: u64,
-    pub time_in_closed_seconds: f64,
-    pub time_in_open_seconds: f64,
-    pub time_in_half_open_seconds: f64,
-}
-
-#[derive(Debug, Clone)]
 pub struct CircuitBreakerOpenedEventParams {
     pub unit: StageKey,
+    pub surface: ControlSurface,
     pub cooldown_ms: u64,
     pub trigger: CircuitBreakerOpenTrigger,
     pub observed_calls: u64,
@@ -71,6 +56,7 @@ pub struct CircuitBreakerOpenedEventParams {
 pub struct CircuitBreakerAttemptSettledEventParams {
     pub member_cursors: Vec<EffectCursor>,
     pub unit: StageKey,
+    pub surface: ControlSurface,
     pub cursor: EffectCursor,
     pub attempt: u32,
     pub health_classification: CircuitBreakerHealthClassification,

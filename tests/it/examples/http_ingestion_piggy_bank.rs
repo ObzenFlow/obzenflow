@@ -68,7 +68,7 @@ async fn ach_line_over_channel_records_debits() {
             }
         })
     })
-    .build(obzenflow_runtime::run_context::FlowBuildContext::for_tests())
+    .build(obzenflow_dsl::FlowBuildContext::for_tests())
     .await
     .expect("the flow builds");
     handle.start().await.expect("the flow starts");

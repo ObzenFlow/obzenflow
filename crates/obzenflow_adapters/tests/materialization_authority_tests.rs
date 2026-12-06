@@ -6,7 +6,7 @@
 //! authority by forwarding an opaque materialisation context.
 
 use async_trait::async_trait;
-use obzenflow_adapters::middleware::control::ControlMiddlewareAggregator;
+use obzenflow_adapters::middleware::control::{ControlPolicies, ControlPolicyTelemetryRegistry};
 use obzenflow_adapters::middleware::{
     circuit_breaker, compose_effect_controls, materialize_factory_checked, rate_limit, retry,
     CheckedMiddlewareSurfaceAttachment, EffectAttemptOutcome, EffectPolicy, EffectSurface,
@@ -18,7 +18,6 @@ use obzenflow_adapters::middleware::{
 };
 use obzenflow_core::event::{context::StageType, EffectType};
 use obzenflow_core::{StageId, StageKey};
-use obzenflow_runtime::control_plane::ControlPlaneProvider;
 use obzenflow_runtime::effects::EffectGuarantee;
 use obzenflow_runtime::pipeline::config::StageConfig;
 use obzenflow_runtime::runtime_config::{
@@ -331,10 +330,16 @@ fn stage_config_with_effects(factory: &dyn MiddlewareFactory, effects: &[&str]) 
     }
 }
 
+#[derive(Default)]
+struct Control {
+    policies: ControlPolicies,
+    telemetry: ControlPolicyTelemetryRegistry,
+}
+
 fn materialize(
     factory: &dyn MiddlewareFactory,
     config: &StageConfig,
-    control: &Arc<ControlMiddlewareAggregator>,
+    control: &Control,
 ) -> Result<CheckedMiddlewareSurfaceAttachment, String> {
     materialize_with_guarantee(
         factory,
@@ -347,19 +352,29 @@ fn materialize(
 fn materialize_with_guarantee(
     factory: &dyn MiddlewareFactory,
     config: &StageConfig,
-    control: &Arc<ControlMiddlewareAggregator>,
+    control: &Control,
+    guarantee: EffectGuarantee,
+) -> Result<CheckedMiddlewareSurfaceAttachment, String> {
+    materialize_at(factory, config, control, EFFECT, guarantee)
+}
+
+fn materialize_at(
+    factory: &dyn MiddlewareFactory,
+    config: &StageConfig,
+    control: &Control,
+    effect: &'static str,
     guarantee: EffectGuarantee,
 ) -> Result<CheckedMiddlewareSurfaceAttachment, String> {
     let surface = MiddlewareSurface::Effect(EffectSurface {
         stage_id: config.stage_id,
-        effect_type: EffectTypeKey::from(EFFECT),
+        effect_type: EffectTypeKey::from(effect),
         guarantee,
     });
     let protected_unit = ProtectedUnitId {
         stage_id: config.stage_id,
         owner: ProtectedUnitOwner::Stage,
         unit: ProtectedUnit::Effect(EffectUnitId {
-            effect_type: EffectTypeKey::from(EFFECT),
+            effect_type: EffectTypeKey::from(effect),
         }),
     };
     materialize_factory_checked(
@@ -372,18 +387,29 @@ fn materialize_with_guarantee(
         },
         config,
         StageType::Transform,
-        control,
+        &control.policies,
+        Some(&control.telemetry),
     )
     .map_err(|error| error.to_string())
 }
 
-fn assert_empty(control: &ControlMiddlewareAggregator, stage_id: StageId) {
-    assert!(control
-        .effect_circuit_breaker_snapshotters(&stage_id)
-        .is_empty());
-    assert!(control
-        .effect_rate_limiter_snapshotters(&stage_id)
-        .is_empty());
+fn assert_unit_free(factory: &dyn MiddlewareFactory, config: &StageConfig, control: &Control) {
+    materialize(factory, config, control).expect("a refused materialization leaves the unit free");
+}
+
+fn assert_registered(
+    factory: &dyn MiddlewareFactory,
+    config: &StageConfig,
+    control: &Control,
+    policy: &str,
+) {
+    let error = materialize(factory, config, control)
+        .err()
+        .expect("the unit keeps its committed policy");
+    assert!(
+        error.contains(&format!("{policy} is already registered")),
+        "{error}"
+    );
 }
 
 #[test]
@@ -395,14 +421,14 @@ fn ordinary_wrapper_cannot_delegate_privileged_resilience_authority() {
         WrapperResult::Forwarded,
     );
     let config = stage_config(&wrapper);
-    let control = Arc::new(ControlMiddlewareAggregator::new());
+    let control = Control::default();
 
     let error = materialize(&wrapper, &config, &control)
         .err()
         .expect("laundering must fail");
     assert!(error.contains("declared authority 'ordinary'"), "{error}");
     assert!(error.contains("effect_resilience"), "{error}");
-    assert_empty(&control, config.stage_id);
+    assert_unit_free(breaker_only().as_ref(), &config, &control);
 }
 
 #[test]
@@ -414,7 +440,7 @@ fn returned_ordinary_attachment_rolls_back_staged_builtin_authority() {
         WrapperResult::OrdinaryAttachment,
     );
     let config = stage_config(&wrapper);
-    let control = Arc::new(ControlMiddlewareAggregator::new());
+    let control = Control::default();
 
     let error = materialize(&wrapper, &config, &control)
         .err()
@@ -423,7 +449,7 @@ fn returned_ordinary_attachment_rolls_back_staged_builtin_authority() {
         error.contains("returned attachment authority 'ordinary'"),
         "{error}"
     );
-    assert_empty(&control, config.stage_id);
+    assert_unit_free(breaker_only().as_ref(), &config, &control);
 }
 
 #[test]
@@ -435,7 +461,7 @@ fn factory_error_after_delegation_rolls_back_staged_builtin_authority() {
         WrapperResult::ErrorAfterDelegation,
     );
     let config = stage_config(&wrapper);
-    let control = Arc::new(ControlMiddlewareAggregator::new());
+    let control = Control::default();
 
     let error = materialize(&wrapper, &config, &control)
         .err()
@@ -444,7 +470,7 @@ fn factory_error_after_delegation_rolls_back_staged_builtin_authority() {
         error.contains("wrapper failed after delegated construction"),
         "{error}"
     );
-    assert_empty(&control, config.stage_id);
+    assert_unit_free(breaker_and_limiter().as_ref(), &config, &control);
 }
 
 #[test]
@@ -456,23 +482,18 @@ fn honest_transparent_wrapper_preserves_builtin_claim_and_commits() {
         WrapperResult::Forwarded,
     );
     let config = stage_config(&wrapper);
-    let control = Arc::new(ControlMiddlewareAggregator::new());
+    let control = Control::default();
 
     let attachment = materialize(&wrapper, &config, &control)
         .expect("transparent declaration and attachment forwarding should succeed");
     assert!(attachment.into_effect().is_some());
-    assert_eq!(
-        control
-            .effect_circuit_breaker_snapshotters(&config.stage_id)
-            .len(),
-        1
+    assert_registered(
+        breaker_only().as_ref(),
+        &config,
+        &control,
+        "circuit breaker",
     );
-    assert_eq!(
-        control
-            .effect_rate_limiter_snapshotters(&config.stage_id)
-            .len(),
-        1
-    );
+    assert_registered(&rate_limit(10.0), &config, &control, "rate limiter");
 }
 
 #[test]
@@ -484,7 +505,7 @@ fn transparent_wrapper_cannot_retarget_authority_to_a_sibling_effect() {
         WrapperResult::Retargeted,
     );
     let config = stage_config_with_effects(&wrapper, &[EFFECT, RETARGET_EFFECT]);
-    let control = Arc::new(ControlMiddlewareAggregator::new());
+    let control = Control::default();
 
     let error = materialize(&wrapper, &config, &control)
         .err()
@@ -493,7 +514,15 @@ fn transparent_wrapper_cannot_retarget_authority_to_a_sibling_effect() {
         error.contains("attempted privileged materialisation"),
         "{error}"
     );
-    assert_empty(&control, config.stage_id);
+    assert_unit_free(breaker_only().as_ref(), &config, &control);
+    materialize_at(
+        breaker_only().as_ref(),
+        &config,
+        &control,
+        RETARGET_EFFECT,
+        EffectGuarantee::ExactlyOnceIdempotent,
+    )
+    .expect("the sibling unit stays free");
 }
 
 #[test]
@@ -505,7 +534,7 @@ fn wrapper_changed_guarantee_refused() {
         WrapperResult::ChangedGuarantee,
     );
     let config = stage_config(&wrapper);
-    let control = Arc::new(ControlMiddlewareAggregator::new());
+    let control = Control::default();
 
     let error = materialize_with_guarantee(
         &wrapper,
@@ -519,7 +548,7 @@ fn wrapper_changed_guarantee_refused() {
         error.contains("attempted privileged materialisation"),
         "{error}"
     );
-    assert_empty(&control, config.stage_id);
+    assert_unit_free(breaker_and_limiter().as_ref(), &config, &control);
 }
 
 #[test]
@@ -529,13 +558,12 @@ fn privileged_attachment_cannot_be_replayed_into_a_later_invocation() {
         stored: Mutex::new(None),
     };
     let config = stage_config(&wrapper);
-    let control = Arc::new(ControlMiddlewareAggregator::new());
+    let control = Control::default();
 
     let first = materialize(&wrapper, &config, &control)
         .err()
         .expect("the first invocation intentionally stores then fails");
     assert!(first.contains("stored privileged attachment"), "{first}");
-    assert_empty(&control, config.stage_id);
 
     let second = materialize(&wrapper, &config, &control)
         .err()
@@ -544,14 +572,14 @@ fn privileged_attachment_cannot_be_replayed_into_a_later_invocation() {
         second.contains("different materialisation invocation"),
         "{second}"
     );
-    assert_empty(&control, config.stage_id);
+    assert_unit_free(breaker_only().as_ref(), &config, &control);
 }
 
 #[test]
 fn failed_batch_preflight_does_not_partially_commit_other_authority() {
     let limiter: Box<dyn MiddlewareFactory> = Box::new(rate_limit(10.0));
     let limiter_config = stage_config(limiter.as_ref());
-    let control = Arc::new(ControlMiddlewareAggregator::new());
+    let control = Control::default();
     materialize(limiter.as_ref(), &limiter_config, &control)
         .expect("standalone limiter should register");
 
@@ -565,13 +593,6 @@ fn failed_batch_preflight_does_not_partially_commit_other_authority() {
         error.contains("rate limiter is already registered"),
         "{error}"
     );
-    assert!(control
-        .effect_circuit_breaker_snapshotters(&limiter_config.stage_id)
-        .is_empty());
-    assert_eq!(
-        control
-            .effect_rate_limiter_snapshotters(&limiter_config.stage_id)
-            .len(),
-        1
-    );
+    assert_unit_free(breaker_only().as_ref(), &aggregate_config, &control);
+    assert_registered(limiter.as_ref(), &limiter_config, &control, "rate limiter");
 }

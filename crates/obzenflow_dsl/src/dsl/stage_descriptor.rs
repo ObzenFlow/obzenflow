@@ -7,16 +7,16 @@
 //! This is the core of the let bindings approach - each stage macro creates a
 //! descriptor that encapsulates both the handler and how to create its supervisor.
 
+use crate::dsl::binder::ControlWiring;
 use crate::dsl::typing::StageTypingMetadata;
 use crate::dsl::StageCreationResult;
 use crate::stage_handle_adapter::StageHandleAdapter;
 use async_trait::async_trait;
-use obzenflow_adapters::middleware::control::ControlMiddlewareAggregator;
+use obzenflow_adapters::middleware::control::{ControlPolicies, ControlPolicyTelemetryRegistry};
 use obzenflow_adapters::middleware::StageObserverSet;
 use obzenflow_adapters::middleware::{
     validate_middleware_safety, MiddlewareAttachmentSite, MiddlewareDeclaration, MiddlewareFactory,
     MiddlewareSurfaceKind, PerEffectPolicyBoundary, PerSourcePolicyBoundary,
-    TopologyMiddlewareConfigSlot,
 };
 use obzenflow_core::event::context::StageType;
 use obzenflow_core::{StageId, WriterId};
@@ -70,10 +70,6 @@ use std::time::Duration;
 
 pub(crate) mod sealed {
     pub trait Sealed {}
-}
-
-fn factory_declares_circuit_breaker(factory: &dyn MiddlewareFactory) -> bool {
-    factory.topology_config_slot() == Some(TopologyMiddlewareConfigSlot::CircuitBreaker)
 }
 
 /// Marker name used by stage macros when the runtime name should be derived from the enclosing
@@ -143,7 +139,7 @@ fn incompatible_observer_surface_message(
 struct EffectObserverMaterialization<'a> {
     config: &'a StageConfig,
     stage_type: StageType,
-    control_middleware: &'a Arc<ControlMiddlewareAggregator>,
+    control: ControlWiring<'a>,
     authored_site: MiddlewareAttachmentSite,
     effect_declarations: &'a [EffectDeclaration],
 }
@@ -174,7 +170,7 @@ fn materialize_logical_observer(
                     factory,
                     materialization.config,
                     materialization.stage_type,
-                    materialization.control_middleware,
+                    materialization.control,
                     kind,
                     materialization.authored_site,
                 )?);
@@ -189,7 +185,7 @@ fn materialize_logical_observer(
                     factory,
                     materialization.config,
                     materialization.stage_type,
-                    materialization.control_middleware,
+                    materialization.control,
                     effect,
                     materialization.authored_site,
                 )?,
@@ -220,18 +216,7 @@ fn materialize_logical_observer(
 struct SourceMiddlewareBinding {
     observers: StageObserverSet,
     source_boundary: Option<Arc<dyn SourceBoundary>>,
-    /// FLOWIP-115b: the source completion gate companion supplied by a
-    /// hook-bound source control middleware (the circuit breaker), sharing its
-    /// state view. Replaces the old `has_circuit_breaker` + `try_new` lookup.
     completion_gate: Option<Arc<dyn CompletionGate>>,
-    expects_circuit_breaker: bool,
-    expects_rate_limiter: bool,
-}
-
-struct MiddlewarePlacement {
-    observers: StageObserverSet,
-    expects_circuit_breaker: bool,
-    expects_rate_limiter: bool,
 }
 
 /// Grammar-owned source middleware inputs kept together so the source planner
@@ -260,8 +245,8 @@ fn plan_stage_observers(
     config: &StageConfig,
     stage_type: StageType,
     observer_factories: Vec<Box<dyn MiddlewareFactory>>,
-    control_middleware: &Arc<ControlMiddlewareAggregator>,
-) -> StageCreationResult<MiddlewarePlacement> {
+    control: ControlWiring<'_>,
+) -> StageCreationResult<StageObserverSet> {
     let mut observers = StageObserverSet::default();
     for factory in observer_factories {
         materialize_logical_observer(
@@ -270,7 +255,7 @@ fn plan_stage_observers(
             EffectObserverMaterialization {
                 config,
                 stage_type,
-                control_middleware,
+                control,
                 authored_site: MiddlewareAttachmentSite::Implementation,
                 effect_declarations: &[],
             },
@@ -278,11 +263,7 @@ fn plan_stage_observers(
         )?;
     }
 
-    Ok(MiddlewarePlacement {
-        observers,
-        expects_circuit_breaker: false,
-        expects_rate_limiter: false,
-    })
+    Ok(observers)
 }
 
 fn build_source_middleware_and_register_policies(
@@ -290,7 +271,7 @@ fn build_source_middleware_and_register_policies(
     stage_type: StageType,
     writer_id: WriterId,
     plan: SourceMiddlewarePlan,
-    control_middleware: &Arc<ControlMiddlewareAggregator>,
+    control: ControlWiring<'_>,
 ) -> StageCreationResult<SourceMiddlewareBinding> {
     let SourceMiddlewarePlan {
         source_policy_factories,
@@ -298,28 +279,11 @@ fn build_source_middleware_and_register_policies(
         observer_factories,
         hosted_ingress_slot,
     } = plan;
-    let observer_placement =
-        plan_stage_observers(config, stage_type, observer_factories, control_middleware)?;
-    let observers = observer_placement.observers;
-    let expects_circuit_breaker = source_policy_factories
-        .iter()
-        .chain(ingress_policy_factory.iter())
-        .any(|factory| factory_declares_circuit_breaker(factory.as_ref()));
-    let expects_rate_limiter = source_policy_factories
-        .iter()
-        .chain(ingress_policy_factory.iter())
-        .any(|factory| {
-            factory.topology_config_slot() == Some(TopologyMiddlewareConfigSlot::RateLimiter)
-        });
+    let observers = plan_stage_observers(config, stage_type, observer_factories, control)?;
 
     let mut completion_gate: Option<Arc<dyn CompletionGate>> = None;
-    // Source-policy composition is binder-local. The flow-scoped control
-    // aggregator publishes read-only snapshots only and is not a policy
-    // registration backchannel available to factories.
     let mut source_policies: Vec<Arc<dyn obzenflow_adapters::middleware::SourcePolicy>> =
         Vec::new();
-    // FLOWIP-115d: the ingress boundary materialized for a source-backed hosted
-    // ingress source, filled into the shared binding slot below.
     let mut ingress_boundary: Option<Arc<dyn obzenflow_core::ingress::IngressBoundaryMiddleware>> =
         None;
 
@@ -328,7 +292,7 @@ fn build_source_middleware_and_register_policies(
             factory.as_ref(),
             config,
             stage_type,
-            control_middleware,
+            control,
             MiddlewareAttachmentSite::Implementation,
         )?;
         source_policies.push(binding.policy);
@@ -348,7 +312,7 @@ fn build_source_middleware_and_register_policies(
             factory.as_ref(),
             config,
             stage_type,
-            control_middleware,
+            control,
             slot.ingress_key(),
             MiddlewareAttachmentSite::Implementation,
         )?);
@@ -380,8 +344,6 @@ fn build_source_middleware_and_register_policies(
         observers,
         source_boundary,
         completion_gate,
-        expects_circuit_breaker,
-        expects_rate_limiter,
     })
 }
 
@@ -509,13 +471,14 @@ pub trait StageDescriptor: sealed::Sealed + Send + Sync {
     /// it holds until then, classified by the flow build.
     fn set_merge_producers(&mut self, _first_phase: Vec<StageId>, _held: Vec<StageId>) {}
 
-    /// Create the handle for this stage with the flow's shared control-plane
-    /// aggregation carrier.
+    /// `StageDescriptor::create_handle` creates the handle of this stage with the control
+    /// policies of the flow and the telemetry registry of the run, when the run has one.
     async fn create_handle(
         self: Box<Self>,
         config: StageConfig,
         resources: StageResources,
-        control_middleware: Arc<ControlMiddlewareAggregator>,
+        policies: Arc<ControlPolicies>,
+        telemetry: Option<Arc<ControlPolicyTelemetryRegistry>>,
     ) -> StageCreationResult<BoxedStageHandle>;
 
     /// Structural: return configured stage-level middleware names (for topology)
@@ -765,8 +728,13 @@ impl<H: UnifiedAsyncFiniteSourceHandler + Send + Sync + 'static> StageDescriptor
         self: Box<Self>,
         config: StageConfig,
         mut resources: StageResources,
-        control_middleware: Arc<ControlMiddlewareAggregator>,
+        policies: Arc<ControlPolicies>,
+        telemetry: Option<Arc<ControlPolicyTelemetryRegistry>>,
     ) -> StageCreationResult<BoxedStageHandle> {
+        let control = ControlWiring {
+            policies: &policies,
+            telemetry: telemetry.as_deref(),
+        };
         resources.effect_declarations = self
             .effect_declarations()
             .iter()
@@ -776,9 +744,7 @@ impl<H: UnifiedAsyncFiniteSourceHandler + Send + Sync + 'static> StageDescriptor
 
         // Create instrumentation configuration
         let instrumentation_config = InstrumentationConfig::default();
-        let mut instrumentation = StageInstrumentation::new_with_config(instrumentation_config);
-        let control_provider: Arc<dyn obzenflow_runtime::control_plane::ControlPlaneProvider> =
-            control_middleware.clone();
+        let instrumentation = StageInstrumentation::new_with_config(instrumentation_config);
 
         let source_binding = build_source_middleware_and_register_policies(
             &config,
@@ -790,17 +756,9 @@ impl<H: UnifiedAsyncFiniteSourceHandler + Send + Sync + 'static> StageDescriptor
                 observer_factories: self.observers,
                 hosted_ingress_slot: None,
             },
-            &control_middleware,
+            control,
         )?;
 
-        instrumentation
-            .bind_control_plane(
-                &config.stage_id,
-                &control_provider,
-                source_binding.expects_circuit_breaker,
-                source_binding.expects_rate_limiter,
-            )
-            .map_err(|e| e.to_string())?;
         let instrumentation = Arc::new(instrumentation);
 
         // Create the stage configuration
@@ -933,8 +891,13 @@ impl<H: UnifiedAsyncInfiniteSourceHandler + Send + Sync + 'static> StageDescript
         self: Box<Self>,
         config: StageConfig,
         mut resources: StageResources,
-        control_middleware: Arc<ControlMiddlewareAggregator>,
+        policies: Arc<ControlPolicies>,
+        telemetry: Option<Arc<ControlPolicyTelemetryRegistry>>,
     ) -> StageCreationResult<BoxedStageHandle> {
+        let control = ControlWiring {
+            policies: &policies,
+            telemetry: telemetry.as_deref(),
+        };
         resources.effect_declarations = self
             .effect_declarations()
             .iter()
@@ -943,9 +906,7 @@ impl<H: UnifiedAsyncInfiniteSourceHandler + Send + Sync + 'static> StageDescript
         let writer_id = WriterId::from(config.stage_id);
 
         let instrumentation_config = InstrumentationConfig::default();
-        let mut instrumentation = StageInstrumentation::new_with_config(instrumentation_config);
-        let control_provider: Arc<dyn obzenflow_runtime::control_plane::ControlPlaneProvider> =
-            control_middleware.clone();
+        let instrumentation = StageInstrumentation::new_with_config(instrumentation_config);
 
         let hosted_ingress_slot = self.hosted_ingress_slot.clone();
 
@@ -959,17 +920,9 @@ impl<H: UnifiedAsyncInfiniteSourceHandler + Send + Sync + 'static> StageDescript
                 observer_factories: self.observers,
                 hosted_ingress_slot,
             },
-            &control_middleware,
+            control,
         )?;
 
-        instrumentation
-            .bind_control_plane(
-                &config.stage_id,
-                &control_provider,
-                source_binding.expects_circuit_breaker,
-                source_binding.expects_rate_limiter,
-            )
-            .map_err(|e| e.to_string())?;
         let instrumentation = Arc::new(instrumentation);
 
         let mut source_config =
@@ -1047,8 +1000,13 @@ impl<H: TransformHandler + Clone + std::fmt::Debug + Send + Sync + 'static> Stag
         self: Box<Self>,
         config: StageConfig,
         resources: StageResources,
-        control_middleware: Arc<ControlMiddlewareAggregator>,
+        policies: Arc<ControlPolicies>,
+        telemetry: Option<Arc<ControlPolicyTelemetryRegistry>>,
     ) -> StageCreationResult<BoxedStageHandle> {
+        let control = ControlWiring {
+            policies: &policies,
+            telemetry: telemetry.as_deref(),
+        };
         // Validate middleware safety
         for factory in &self.observers {
             // Validate safety
@@ -1069,25 +1027,10 @@ impl<H: TransformHandler + Clone + std::fmt::Debug + Send + Sync + 'static> Stag
 
         // Create instrumentation configuration
         let instrumentation_config = InstrumentationConfig::default();
-        let mut instrumentation = StageInstrumentation::new_with_config(instrumentation_config);
-        let control_provider: Arc<dyn obzenflow_runtime::control_plane::ControlPlaneProvider> =
-            control_middleware.clone();
+        let instrumentation = StageInstrumentation::new_with_config(instrumentation_config);
 
-        let placement = plan_stage_observers(
-            &config,
-            StageType::Transform,
-            observers,
-            &control_middleware,
-        )?;
+        let observers = plan_stage_observers(&config, StageType::Transform, observers, control)?;
 
-        instrumentation
-            .bind_control_plane(
-                &config.stage_id,
-                &control_provider,
-                placement.expects_circuit_breaker,
-                placement.expects_rate_limiter,
-            )
-            .map_err(|e| e.to_string())?;
         let instrumentation = Arc::new(instrumentation);
 
         // Create the stage configuration
@@ -1097,7 +1040,7 @@ impl<H: TransformHandler + Clone + std::fmt::Debug + Send + Sync + 'static> Stag
             &config.flow_name,
             resources.upstream_stages.clone(),
         )
-        .with_observer_bindings(placement.observers.into_bindings());
+        .with_observer_bindings(observers.into_bindings());
         transform_config.control_strategy = Some(control_strategy);
         transform_config.cycle_guard = config.cycle_guard;
 
@@ -1204,7 +1147,7 @@ fn materialize_effect_boundary(
     stage_name: &str,
     stage_type: StageType,
     config: &StageConfig,
-    control_middleware: &Arc<ControlMiddlewareAggregator>,
+    control: ControlWiring<'_>,
     effect_declarations: &[EffectDeclaration],
     effect_policies: &[EffectPolicyAttachment],
     owner: &obzenflow_adapters::middleware::ProtectedUnitOwner,
@@ -1257,7 +1200,7 @@ fn materialize_effect_boundary(
             ),
             config,
             stage_type,
-            control_middleware,
+            control,
             effect_declaration,
             attachment.authored_site,
             owner,
@@ -1544,8 +1487,13 @@ impl<H: EffectfulTransformHandler + Clone + std::fmt::Debug + Send + Sync + 'sta
         self: Box<Self>,
         config: StageConfig,
         mut resources: StageResources,
-        control_middleware: Arc<ControlMiddlewareAggregator>,
+        policies: Arc<ControlPolicies>,
+        telemetry: Option<Arc<ControlPolicyTelemetryRegistry>>,
     ) -> StageCreationResult<BoxedStageHandle> {
+        let control = ControlWiring {
+            policies: &policies,
+            telemetry: telemetry.as_deref(),
+        };
         if let Some(bound) = self.direct_fact_plan.maximum_bound() {
             let surface = self.generated_surface.unwrap_or("generated stage");
             resources
@@ -1593,12 +1541,8 @@ impl<H: EffectfulTransformHandler + Clone + std::fmt::Debug + Send + Sync + 'sta
         let control_strategy = create_default_signal_strategy();
 
         let instrumentation_config = InstrumentationConfig::default();
-        let mut instrumentation = StageInstrumentation::new_with_config(instrumentation_config);
-        let control_provider: Arc<dyn obzenflow_runtime::control_plane::ControlPlaneProvider> =
-            control_middleware.clone();
+        let instrumentation = StageInstrumentation::new_with_config(instrumentation_config);
 
-        // Every product of one authored observer shares its run-local
-        // quarantine across shell surfaces and declared effect subjects.
         let mut effect_observers = StageObserverSet::default();
         for factory in observer_factories {
             materialize_logical_observer(
@@ -1606,8 +1550,8 @@ impl<H: EffectfulTransformHandler + Clone + std::fmt::Debug + Send + Sync + 'sta
                 factory.as_ref(),
                 EffectObserverMaterialization {
                     config: &config,
-                    stage_type: StageType::Transform,
-                    control_middleware: &control_middleware,
+                    stage_type: self.role,
+                    control,
                     authored_site: MiddlewareAttachmentSite::Implementation,
                     effect_declarations: &effect_declarations,
                 },
@@ -1628,8 +1572,8 @@ impl<H: EffectfulTransformHandler + Clone + std::fmt::Debug + Send + Sync + 'sta
                 attachment.factory.as_ref(),
                 EffectObserverMaterialization {
                     config: &config,
-                    stage_type: StageType::Transform,
-                    control_middleware: &control_middleware,
+                    stage_type: self.role,
+                    control,
                     authored_site: attachment.authored_site,
                     effect_declarations: std::slice::from_ref(effect),
                 },
@@ -1638,9 +1582,9 @@ impl<H: EffectfulTransformHandler + Clone + std::fmt::Debug + Send + Sync + 'sta
 
         let effect_boundary = materialize_effect_boundary(
             &self.name,
-            StageType::Transform,
+            self.role,
             &config,
-            &control_middleware,
+            control,
             &effect_declarations,
             &self.effect_policies,
             &self.policy_owner,
@@ -1648,12 +1592,6 @@ impl<H: EffectfulTransformHandler + Clone + std::fmt::Debug + Send + Sync + 'sta
 
         let observers = effect_observers;
 
-        // Stage-level control binding covers shell instances only; per-effect
-        // instances register under their effect key and surface through the
-        // per-effect snapshot extension (FLOWIP-120c phase 4).
-        instrumentation
-            .bind_control_plane(&config.stage_id, &control_provider, false, false)
-            .map_err(|e| e.to_string())?;
         let instrumentation = Arc::new(instrumentation);
 
         let mut transform_config = TransformConfig::new(
@@ -1878,8 +1816,13 @@ impl<H: UnifiedStatefulHandler + Clone + std::fmt::Debug + Send + Sync + 'static
         self: Box<Self>,
         config: StageConfig,
         resources: StageResources,
-        control_middleware: Arc<ControlMiddlewareAggregator>,
+        policies: Arc<ControlPolicies>,
+        telemetry: Option<Arc<ControlPolicyTelemetryRegistry>>,
     ) -> StageCreationResult<BoxedStageHandle> {
+        let control = ControlWiring {
+            policies: &policies,
+            telemetry: telemetry.as_deref(),
+        };
         // Validate middleware safety
         for factory in &self.observers {
             let validation_result =
@@ -1897,21 +1840,10 @@ impl<H: UnifiedStatefulHandler + Clone + std::fmt::Debug + Send + Sync + 'static
 
         // Create instrumentation configuration
         let instrumentation_config = InstrumentationConfig::default();
-        let mut instrumentation = StageInstrumentation::new_with_config(instrumentation_config);
-        let control_provider: Arc<dyn obzenflow_runtime::control_plane::ControlPlaneProvider> =
-            control_middleware.clone();
+        let instrumentation = StageInstrumentation::new_with_config(instrumentation_config);
 
-        let placement =
-            plan_stage_observers(&config, StageType::Stateful, observers, &control_middleware)?;
+        let observers = plan_stage_observers(&config, StageType::Stateful, observers, control)?;
 
-        instrumentation
-            .bind_control_plane(
-                &config.stage_id,
-                &control_provider,
-                placement.expects_circuit_breaker,
-                placement.expects_rate_limiter,
-            )
-            .map_err(|e| e.to_string())?;
         let instrumentation = Arc::new(instrumentation);
 
         // Create the stage configuration
@@ -1921,7 +1853,7 @@ impl<H: UnifiedStatefulHandler + Clone + std::fmt::Debug + Send + Sync + 'static
             &config.flow_name,
             resources.upstream_stages.clone(),
         )
-        .with_observer_bindings(placement.observers.into_bindings());
+        .with_observer_bindings(observers.into_bindings());
         stateful_config.emit_interval = self.emit_interval;
         stateful_config.control_strategy = Some(control_strategy);
 
@@ -2064,8 +1996,13 @@ where
         self: Box<Self>,
         config: StageConfig,
         mut resources: StageResources,
-        control_middleware: Arc<ControlMiddlewareAggregator>,
+        policies: Arc<ControlPolicies>,
+        telemetry: Option<Arc<ControlPolicyTelemetryRegistry>>,
     ) -> StageCreationResult<BoxedStageHandle> {
+        let control = ControlWiring {
+            policies: &policies,
+            telemetry: telemetry.as_deref(),
+        };
         let effect_declarations = self
             .effects
             .iter()
@@ -2101,9 +2038,7 @@ where
         let control_strategy = create_default_signal_strategy();
 
         let instrumentation_config = InstrumentationConfig::default();
-        let mut instrumentation = StageInstrumentation::new_with_config(instrumentation_config);
-        let control_provider: Arc<dyn obzenflow_runtime::control_plane::ControlPlaneProvider> =
-            control_middleware.clone();
+        let instrumentation = StageInstrumentation::new_with_config(instrumentation_config);
 
         let mut effect_observers = StageObserverSet::default();
         for factory in observer_factories {
@@ -2113,7 +2048,7 @@ where
                 EffectObserverMaterialization {
                     config: &config,
                     stage_type: StageType::Stateful,
-                    control_middleware: &control_middleware,
+                    control,
                     authored_site: MiddlewareAttachmentSite::Implementation,
                     effect_declarations: &effect_declarations,
                 },
@@ -2135,7 +2070,7 @@ where
                 EffectObserverMaterialization {
                     config: &config,
                     stage_type: StageType::Stateful,
-                    control_middleware: &control_middleware,
+                    control,
                     authored_site: attachment.authored_site,
                     effect_declarations: std::slice::from_ref(effect),
                 },
@@ -2146,7 +2081,7 @@ where
             &self.name,
             StageType::Stateful,
             &config,
-            &control_middleware,
+            control,
             &effect_declarations,
             &self.effect_policies,
             &obzenflow_adapters::middleware::ProtectedUnitOwner::Stage,
@@ -2154,9 +2089,6 @@ where
 
         let observers = effect_observers;
 
-        instrumentation
-            .bind_control_plane(&config.stage_id, &control_provider, false, false)
-            .map_err(|e| e.to_string())?;
         let instrumentation = Arc::new(instrumentation);
 
         let mut stateful_config = StatefulConfig::new(
@@ -2321,8 +2253,13 @@ impl<H: UnifiedJoinHandler + Clone + std::fmt::Debug + Send + Sync + 'static> St
         self: Box<Self>,
         config: StageConfig,
         resources: StageResources,
-        control_middleware: Arc<ControlMiddlewareAggregator>,
+        policies: Arc<ControlPolicies>,
+        telemetry: Option<Arc<ControlPolicyTelemetryRegistry>>,
     ) -> StageCreationResult<BoxedStageHandle> {
+        let control = ControlWiring {
+            policies: &policies,
+            telemetry: telemetry.as_deref(),
+        };
         // Validate middleware safety
         for factory in &self.observers {
             let validation_result =
@@ -2340,21 +2277,10 @@ impl<H: UnifiedJoinHandler + Clone + std::fmt::Debug + Send + Sync + 'static> St
 
         // Create instrumentation configuration
         let instrumentation_config = InstrumentationConfig::default();
-        let mut instrumentation = StageInstrumentation::new_with_config(instrumentation_config);
-        let control_provider: Arc<dyn obzenflow_runtime::control_plane::ControlPlaneProvider> =
-            control_middleware.clone();
+        let instrumentation = StageInstrumentation::new_with_config(instrumentation_config);
 
-        let placement =
-            plan_stage_observers(&config, StageType::Join, observers, &control_middleware)?;
+        let observers = plan_stage_observers(&config, StageType::Join, observers, control)?;
 
-        instrumentation
-            .bind_control_plane(
-                &config.stage_id,
-                &control_provider,
-                placement.expects_circuit_breaker,
-                placement.expects_rate_limiter,
-            )
-            .map_err(|e| e.to_string())?;
         let instrumentation = Arc::new(instrumentation);
 
         // Extract join-mode configuration from the handler before moving it into the runtime.
@@ -2384,7 +2310,7 @@ impl<H: UnifiedJoinHandler + Clone + std::fmt::Debug + Send + Sync + 'static> St
             reference_source_id,
             stream_source_id,
         )
-        .with_observer_bindings(placement.observers.into_bindings());
+        .with_observer_bindings(observers.into_bindings());
         join_config.reference_mode = reference_mode;
         join_config.reference_batch_cap = reference_batch_cap;
         join_config.phase_witnesses = self.phase_witnesses;
@@ -2512,16 +2438,12 @@ impl StageDescriptor for MergeDescriptor {
         self: Box<Self>,
         config: StageConfig,
         resources: StageResources,
-        control_middleware: Arc<ControlMiddlewareAggregator>,
+        _policies: Arc<ControlPolicies>,
+        _telemetry: Option<Arc<ControlPolicyTelemetryRegistry>>,
     ) -> StageCreationResult<BoxedStageHandle> {
         let control_strategy = create_default_signal_strategy();
-        let mut instrumentation =
+        let instrumentation =
             StageInstrumentation::new_with_config(InstrumentationConfig::default());
-        let control_provider: Arc<dyn obzenflow_runtime::control_plane::ControlPlaneProvider> =
-            control_middleware;
-        instrumentation
-            .bind_control_plane(&config.stage_id, &control_provider, false, false)
-            .map_err(|e| e.to_string())?;
 
         let mut merge_config = MergeConfig::new(
             config.stage_id,
@@ -2601,7 +2523,6 @@ mod tests {
     use obzenflow_core::{
         BoundedBindingEvidence, ChainEvent, FlowId, JournalRecord, StageKey, TypedPayload,
     };
-    use obzenflow_runtime::control_plane::ControlPlaneProvider;
     use obzenflow_runtime::effects::{
         BoundEffect, Effect, EffectBinding, EffectBindingEvidence, EffectBindingUse, EffectContext,
         EffectError, EffectGuarantee, EffectPortSlotSet, EffectRegistrationBuilder,
@@ -3110,7 +3031,11 @@ mod tests {
             lineage: obzenflow_core::config::LineagePolicy::default(),
             effective_config: effective_config_for_stage("accounts", &[&limiter]),
         };
-        let control = Arc::new(ControlMiddlewareAggregator::new());
+        let policies = ControlPolicies::new();
+        let control = ControlWiring {
+            policies: &policies,
+            telemetry: None,
+        };
         let slot = HostedIngressBindingSlot::new("bank.accounts");
 
         // A hosted ingress source with a rate limiter in the explicit ingress
@@ -3125,7 +3050,7 @@ mod tests {
                 observer_factories: vec![],
                 hosted_ingress_slot: Some(slot.clone()),
             },
-            &control,
+            control,
         )
         .expect("source middleware build");
 
@@ -3183,7 +3108,10 @@ mod tests {
                 observer_factories: vec![],
                 hosted_ingress_slot: None,
             },
-            &Arc::new(ControlMiddlewareAggregator::new()),
+            ControlWiring {
+                policies: &ControlPolicies::new(),
+                telemetry: None,
+            },
         ) {
             Ok(_) => panic!("an ingress position without a hosted route must fail"),
             Err(error) => error,
@@ -3240,7 +3168,10 @@ mod tests {
                 observer_factories: observers,
                 hosted_ingress_slot: Some(slot.clone()),
             },
-            &Arc::new(ControlMiddlewareAggregator::new()),
+            ControlWiring {
+                policies: &ControlPolicies::new(),
+                telemetry: None,
+            },
         )
         .expect("both controls bind on their protected units");
         assert!(slot.is_filled());
@@ -3354,7 +3285,11 @@ mod tests {
                 obzenflow_runtime::runtime_config::FlowEffectiveConfig::default(),
             ),
         };
-        let control = Arc::new(ControlMiddlewareAggregator::new());
+        let policies = ControlPolicies::new();
+        let control = ControlWiring {
+            policies: &policies,
+            telemetry: None,
+        };
         let slot = HostedIngressBindingSlot::new("bank.accounts");
 
         // The same build -> materialize carrier path as the built-in limiter,
@@ -3369,7 +3304,7 @@ mod tests {
                 observer_factories: vec![],
                 hosted_ingress_slot: Some(slot.clone()),
             },
-            &control,
+            control,
         )
         .expect("source middleware build");
 
@@ -3578,21 +3513,46 @@ mod tests {
             AsyncFiniteSourceDescriptor::new("cb_source", AdmittedSource::finite_placeholder(None));
         descriptor.source_policies = vec![Box::new(breaker)];
 
-        let control_middleware = Arc::new(ControlMiddlewareAggregator::new());
+        let registry = Arc::new(ControlPolicyTelemetryRegistry::new());
         let boxed: Box<dyn StageDescriptor> = Box::new(descriptor);
         let handle = boxed
-            .create_handle(config, resources, control_middleware.clone())
+            .create_handle(
+                config,
+                resources,
+                Arc::new(ControlPolicies::new()),
+                Some(registry.clone()),
+            )
             .await
             .expect("handle creation should succeed");
 
-        // Ensure the breaker state is registered via the flow-scoped provider.
-        let cb_state = control_middleware.circuit_breaker_state_view(&stage_id);
+        let probe = obzenflow_adapters::middleware::circuit_breaker().consecutive_failures(1);
+        let probe_config = StageConfig {
+            stage_id,
+            name: "cb_source".to_string(),
+            flow_name: "test_flow".to_string(),
+            cycle_guard: None,
+            lineage: obzenflow_core::config::LineagePolicy::default(),
+            effective_config: effective_config_for_stage("cb_source", &[&probe]),
+        };
+        let error = match crate::dsl::binder::materialize_source_poll(
+            &probe,
+            &probe_config,
+            StageType::FiniteSource,
+            ControlWiring {
+                policies: &ControlPolicies::new(),
+                telemetry: Some(&registry),
+            },
+            MiddlewareAttachmentSite::Implementation,
+        ) {
+            Ok(_) => panic!("the registry of the run already holds the breaker of the source"),
+            Err(error) => error,
+        };
         assert!(
-            cb_state.is_some(),
-            "circuit breaker state view should be registered for source with circuit_breaker middleware"
+            error.contains(&format!(
+                "a circuit breaker is already registered for the source_poll unit of stage {stage_id}"
+            )),
+            "{error}"
         );
-
-        // Avoid unused variable warning
         drop(handle);
     }
 }
@@ -3970,12 +3930,16 @@ mod observer_placement_negative_tests {
                     obzenflow_runtime::runtime_config::FlowEffectiveConfig::default(),
                 ),
             };
-            let control = Arc::new(ControlMiddlewareAggregator::new());
+            let policies = ControlPolicies::new();
+            let control = ControlWiring {
+                policies: &policies,
+                telemetry: None,
+            };
             plan_stage_observers(
                 &config,
                 stage_type,
                 vec![Box::new(LoudObserverFactory)],
-                &control,
+                control,
             )
             .unwrap_or_else(|err| {
                 panic!("observer placement must succeed for {stage_type:?}: {err}")
@@ -4112,7 +4076,11 @@ mod observer_placement_negative_tests {
                 obzenflow_runtime::runtime_config::FlowEffectiveConfig::default(),
             ),
         };
-        let control = Arc::new(ControlMiddlewareAggregator::new());
+        let policies = ControlPolicies::new();
+        let control = ControlWiring {
+            policies: &policies,
+            telemetry: None,
+        };
         let calls = Arc::new(Mutex::new(Vec::new()));
 
         plan_stage_observers(
@@ -4128,7 +4096,7 @@ mod observer_placement_negative_tests {
                     calls: calls.clone(),
                 }),
             ],
-            &control,
+            control,
         )
         .expect("observer fan-out should materialize");
 
@@ -4171,7 +4139,11 @@ mod observer_placement_negative_tests {
                 obzenflow_runtime::runtime_config::FlowEffectiveConfig::default(),
             ),
         };
-        let control = Arc::new(ControlMiddlewareAggregator::new());
+        let policies = ControlPolicies::new();
+        let control = ControlWiring {
+            policies: &policies,
+            telemetry: None,
+        };
         let calls = Arc::new(Mutex::new(Vec::new()));
         let factory = RecordingEffectObserverFactory {
             calls: calls.clone(),
@@ -4188,7 +4160,7 @@ mod observer_placement_negative_tests {
             EffectObserverMaterialization {
                 config: &config,
                 stage_type: StageType::Transform,
-                control_middleware: &control,
+                control,
                 authored_site: MiddlewareAttachmentSite::Implementation,
                 effect_declarations: &effects,
             },
@@ -4210,7 +4182,7 @@ mod observer_placement_negative_tests {
     }
 
     #[test]
-    fn source_controls_and_observers_share_the_implementation_site() {
+    fn source_controls_observers_return_implementation_site() {
         let stage_id = StageId::new();
         let config = StageConfig {
             stage_id,
@@ -4222,7 +4194,11 @@ mod observer_placement_negative_tests {
                 obzenflow_runtime::runtime_config::FlowEffectiveConfig::default(),
             ),
         };
-        let control = Arc::new(ControlMiddlewareAggregator::new());
+        let policies = ControlPolicies::new();
+        let control = ControlWiring {
+            policies: &policies,
+            telemetry: None,
+        };
         let calls = Arc::new(Mutex::new(Vec::new()));
 
         build_source_middleware_and_register_policies(
@@ -4253,7 +4229,7 @@ mod observer_placement_negative_tests {
                 })],
                 hosted_ingress_slot: None,
             },
-            &control,
+            control,
         )
         .expect("positioned source middleware should materialize");
 
@@ -4298,12 +4274,16 @@ mod observer_placement_negative_tests {
                 obzenflow_runtime::runtime_config::FlowEffectiveConfig::default(),
             ),
         };
-        let control = Arc::new(ControlMiddlewareAggregator::new());
+        let policies = ControlPolicies::new();
+        let control = ControlWiring {
+            policies: &policies,
+            telemetry: None,
+        };
         let wrong_surface = match crate::dsl::binder::materialize_observer(
             &WrongSurfaceObserverFactory,
             &config,
             StageType::InfiniteSource,
-            &control,
+            control,
             MiddlewareSurfaceKind::SourcePoll,
             MiddlewareAttachmentSite::Implementation,
         ) {
@@ -4316,7 +4296,7 @@ mod observer_placement_negative_tests {
             &ObserverReturningControlFactory,
             &config,
             StageType::InfiniteSource,
-            &control,
+            control,
             MiddlewareSurfaceKind::SourcePoll,
             MiddlewareAttachmentSite::Implementation,
         ) {
@@ -4338,12 +4318,16 @@ mod observer_placement_negative_tests {
                 obzenflow_runtime::runtime_config::FlowEffectiveConfig::default(),
             ),
         };
-        let control = Arc::new(ControlMiddlewareAggregator::new());
+        let policies = ControlPolicies::new();
+        let control = ControlWiring {
+            policies: &policies,
+            telemetry: None,
+        };
         let error = match plan_stage_observers(
             &config,
             StageType::Transform,
             vec![Box::new(source_poll_observer("poll-trace", NoopObserver))],
-            &control,
+            control,
         ) {
             Ok(_) => panic!("a source-poll observer cannot attach to a transform"),
             Err(error) => error,

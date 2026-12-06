@@ -440,21 +440,21 @@ mod tests {
     }
 
     #[test]
-    fn superseded_removal_reports_unshared_bytes() {
+    fn superseded_removal_excludes_hard_linked_bytes() {
         let target = target_with_incremental_state();
         let unit = target.path().join("debug/incremental/core-1");
-        let shared = unit.join(NEWER_SESSION).join("shared.o");
-        fs::write(&shared, vec![0; 128 * 1024]).unwrap();
-        fs::hard_link(&shared, unit.join(OLDER_SESSION).join("shared.o")).unwrap();
-        let unshared = fs::metadata(unit.join(OLDER_SESSION).join("query-cache.bin"))
+        let linked = unit.join(NEWER_SESSION).join("linked.o");
+        fs::write(&linked, vec![0; 128 * 1024]).unwrap();
+        fs::hard_link(&linked, unit.join(OLDER_SESSION).join("linked.o")).unwrap();
+        let unlinked = fs::metadata(unit.join(OLDER_SESSION).join("query-cache.bin"))
             .unwrap()
             .blocks()
             * 512;
-        let budget = directory_bytes(target.path()) - unshared;
+        let budget = directory_bytes(target.path()) - unlinked;
         let record = trim(target.path(), &[], budget);
         assert!(!unit.join(OLDER_SESSION).exists());
-        assert!(shared.is_file());
+        assert!(linked.is_file());
         assert_eq!(kinds(&record), [RemovalKind::SupersededSessions]);
-        assert_eq!(record.removed[0].bytes, unshared);
+        assert_eq!(record.removed[0].bytes, unlinked);
     }
 }

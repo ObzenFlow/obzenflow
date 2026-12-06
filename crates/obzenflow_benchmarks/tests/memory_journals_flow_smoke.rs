@@ -70,7 +70,7 @@ async fn memory_journals_flow_runs_to_completion() {
                 }
             })
         })
-        .build(obzenflow_runtime::run_context::FlowBuildContext::for_tests())
+        .build(obzenflow_dsl::FlowBuildContext::for_tests())
         .await
     })
     .await

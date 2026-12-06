@@ -7,13 +7,12 @@ use super::config::{
     HalfOpenPolicy, OpenForCurve, OpenForMode, RateThreshold,
 };
 use super::hook_adapters::{CircuitBreakerCompletionGate, CircuitBreakerSourcePolicy};
-use super::state::CircuitBreakerStateViewImpl;
 use super::window::{FailureWindow, FailureWindowState};
 use super::{
     CircuitBreakerFamily, CircuitBreakerMiddleware, FailureClassificationClassifier, FailureHealth,
 };
 use crate::middleware::carrier::MaterializationClaim;
-use crate::middleware::control::provider::PendingControlRegistration;
+use crate::middleware::control::PendingControlRegistration;
 use crate::middleware::{
     validate_attachment_request, MiddlewareAttachmentRequest, MiddlewareDeclaration,
     MiddlewareFactory, MiddlewareFactoryError, MiddlewareHints, MiddlewareMaterializationContext,
@@ -21,15 +20,11 @@ use crate::middleware::{
     MiddlewareSurfaceAttachmentKind, MiddlewareSurfaceKind, SourcePolicy, SourcePollAttachment,
     TopologyMiddlewareConfigSlot,
 };
-use obzenflow_runtime::control_plane::{
-    CircuitBreakerMetrics, CircuitBreakerSnapshotter, CircuitBreakerState, CircuitBreakerStateView,
-};
 use obzenflow_runtime::effects::EffectError;
 use obzenflow_runtime::pipeline::config::StageConfig;
 use obzenflow_runtime::stages::source::strategies::CompletionGate;
 use serde_json::json;
 use std::num::NonZeroU32;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -284,8 +279,6 @@ impl CircuitBreaker {
     }
 }
 
-/// Internal state-core materializer shared by the three final boundary
-/// adapters. It is deliberately not a public factory.
 pub(in crate::middleware::control) struct CircuitBreakerFactory {
     config: EffectCircuitBreakerConfig,
 }
@@ -304,11 +297,7 @@ impl CircuitBreakerFactory {
         config: &StageConfig,
         context: &MiddlewareMaterializationContext<'_>,
         claimant: MaterializationClaim,
-        effect_type: Option<crate::middleware::EffectTypeKey>,
-    ) -> crate::middleware::MiddlewareFactoryResult<(
-        CircuitBreakerMiddleware,
-        Arc<dyn CircuitBreakerStateView>,
-    )> {
+    ) -> crate::middleware::MiddlewareFactoryResult<CircuitBreakerMiddleware> {
         let threshold = match &self.config.failure_mode {
             CircuitBreakerFailureMode::Consecutive { max_failures } => max_failures.get() as usize,
             CircuitBreakerFailureMode::RateBased { window, .. } => match window {
@@ -330,6 +319,7 @@ impl CircuitBreakerFactory {
             self.config.open_for,
             config.stage_id,
             context.unit_name(),
+            context.control_surface(),
         );
         middleware.failure_mode = self.config.failure_mode.clone();
         middleware.open_for_curve = self.config.open_for_curve;
@@ -338,80 +328,25 @@ impl CircuitBreakerFactory {
         middleware.failure_classification_classifier = self.config.classifier.clone();
         middleware.rate_limited_counts_as_failure = self.config.rate_limited_counts_as_failure;
 
-        let state_view: Arc<dyn CircuitBreakerStateView> = Arc::new(CircuitBreakerStateViewImpl {
-            state: middleware.state.clone(),
-            generation: middleware.probe_generation.clone(),
-        });
-        let state_view_for_snapshot = state_view.clone();
-        let requests_total = middleware.requests_total.clone();
-        let successes_total = middleware.successes_total.clone();
-        let failures_total = middleware.failures_total.clone();
-        let slow_total = middleware.slow_total.clone();
-        let rejections_total = middleware.rejections_total.clone();
-        let opened_total = middleware.opened_total.clone();
-        let time_in_closed = middleware.time_in_closed.clone();
-        let time_in_open = middleware.time_in_open.clone();
-        let time_in_half_open = middleware.time_in_half_open.clone();
-        let last_state_change = middleware.last_state_change.clone();
-        let snapshotter: Arc<CircuitBreakerSnapshotter> = Arc::new(move || {
-            let state = state_view_for_snapshot.snapshot().state;
-            // Skip this optional snapshot if a lock is busy or poisoned.
-            // Copy each duration and release its lock before reading the next.
-            let mut closed_duration = match time_in_closed.try_lock() {
-                Ok(duration) => *duration,
-                Err(_) => return None,
-            };
-            let mut open_duration = match time_in_open.try_lock() {
-                Ok(duration) => *duration,
-                Err(_) => return None,
-            };
-            let mut half_open_duration = match time_in_half_open.try_lock() {
-                Ok(duration) => *duration,
-                Err(_) => return None,
-            };
-            let elapsed_current = match last_state_change.try_lock() {
-                Ok(last_change) => last_change.elapsed(),
-                Err(_) => return None,
-            };
-            match state {
-                CircuitBreakerState::Closed => closed_duration += elapsed_current,
-                CircuitBreakerState::Open => open_duration += elapsed_current,
-                CircuitBreakerState::HalfOpen => half_open_duration += elapsed_current,
-            }
-            Some(CircuitBreakerMetrics {
-                requests_total: requests_total.load(Ordering::Relaxed),
-                successes_total: successes_total.load(Ordering::Relaxed),
-                failures_total: failures_total.load(Ordering::Relaxed),
-                slow_total: slow_total.load(Ordering::Relaxed),
-                rejections_total: rejections_total.load(Ordering::Relaxed),
-                opened_total: opened_total.load(Ordering::Relaxed),
-                time_closed_seconds: closed_duration.as_secs_f64(),
-                time_open_seconds: open_duration.as_secs_f64(),
-                time_half_open_seconds: half_open_duration.as_secs_f64(),
-                state,
-            })
-        });
-
         let middleware = Arc::new(middleware);
-        context
-            .stage_control_registration(
-                claimant,
-                PendingControlRegistration::CircuitBreaker {
-                    stage_id: config.stage_id,
-                    effect_type,
-                    metrics_fn: snapshotter,
-                    state_view: state_view.clone(),
-                    shared: middleware.clone(),
-                },
-            )
-            .map_err(|error| {
-                MiddlewareFactoryError::materialization_failed(
-                    "circuit_breaker",
-                    &config.name,
-                    error,
+        if let Some(unit) = context.control_unit() {
+            context
+                .stage_control_registration(
+                    claimant,
+                    PendingControlRegistration::CircuitBreaker {
+                        unit: unit.clone(),
+                        policy: middleware.clone(),
+                    },
                 )
-            })?;
-        Ok((middleware.handle_for(config.stage_id), state_view))
+                .map_err(|error| {
+                    MiddlewareFactoryError::materialization_failed(
+                        "circuit_breaker",
+                        &config.name,
+                        error,
+                    )
+                })?;
+        }
+        Ok(middleware.handle_for(config.stage_id))
     }
 }
 
@@ -501,15 +436,14 @@ impl MiddlewareFactory for CircuitBreaker {
 
         match request.surface {
             MiddlewareSurface::SourcePoll(_) => {
-                let (breaker, view) = materializer.build_middleware_keyed(
+                let breaker = materializer.build_middleware_keyed(
                     context.config,
                     context,
                     MaterializationClaim::CircuitBreaker,
-                    None,
                 )?;
-                let breaker = Arc::new(breaker);
                 let completion_gate: Arc<dyn CompletionGate> =
-                    Arc::new(CircuitBreakerCompletionGate::new(view));
+                    Arc::new(CircuitBreakerCompletionGate::new(breaker.state_view()));
+                let breaker = Arc::new(breaker);
                 let policy: Arc<dyn SourcePolicy> =
                     Arc::new(CircuitBreakerSourcePolicy { breaker });
                 MiddlewareSurfaceAttachment::claimed(

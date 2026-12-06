@@ -154,9 +154,9 @@ pub fn retain_archive_frames(
     .map(|counts| counts.removed_records)
 }
 
-/// Damage exactly one non-final chain frame in a closed test archive without
-/// changing its length or subsequent offsets. First localise all definitions so
-/// the selected corruption cannot invalidate another journal's shared carrier.
+/// `corrupt_chain_frame` damages one chain frame of a closed test archive, but not its last
+/// frame, and keeps the length and the offsets of the journal. It first writes each definition
+/// into each journal that uses it, so the damage cannot change a definition of another journal.
 pub fn corrupt_chain_frame(
     run: &Path,
     journal: &Path,
@@ -358,7 +358,7 @@ pub struct StorageAudit {
     pub provenance_bytes: u64,
     pub observability_bytes: u64,
     pub payload_bytes: u64,
-    pub shared_bytes: u64,
+    pub framing_bytes: u64,
     pub logical_provenance_bytes: u64,
     pub logical_observability_bytes: u64,
     pub logical_payload_bytes: u64,
@@ -447,7 +447,7 @@ pub fn audit_archive(run: &Path) -> Result<StorageAudit, Box<dyn std::error::Err
         audit.provenance_bytes
             + audit.observability_bytes
             + audit.payload_bytes
-            + audit.shared_bytes
+            + audit.framing_bytes
     );
     audit.ordinary_provenance = SizeDistribution::from_samples(samples.provenance);
     audit.root_provenance = SizeDistribution::from_samples(samples.roots);
@@ -506,7 +506,7 @@ fn audit_file<T: JournalEvent>(
         if group.is_some() {
             samples
                 .groups
-                .push((sizes.provenance + sizes.observability + sizes.shared) as f64);
+                .push((sizes.provenance + sizes.observability + sizes.framing) as f64);
         }
         let logical: Vec<_> = records
             .iter()
@@ -535,7 +535,7 @@ fn audit_file<T: JournalEvent>(
         audit.provenance_bytes += sizes.provenance as u64;
         audit.observability_bytes += sizes.observability as u64;
         audit.payload_bytes += sizes.payload as u64;
-        audit.shared_bytes += sizes.shared as u64;
+        audit.framing_bytes += sizes.framing as u64;
         for index in 0..7 {
             audit.inline_definition_counts[index] += sizes.inline_definition_counts[index] as u64;
             audit.inline_definition_bytes[index] += sizes.inline_definition_bytes[index] as u64;
@@ -546,26 +546,21 @@ fn audit_file<T: JournalEvent>(
             None => serde_json::json!({"record": logical[0]}),
         };
         audit.uncompressed_control_bytes += serde_json::to_vec(&control)?.len() as u64 + 32;
-        // Shared bytes are split equally between populated envelope sections.
-        // No absent packet is included in an attached-packet mean.
-        let observation_shared = if sizes.packets == 0 {
+        let observation_framing = if sizes.packets == 0 {
             0.0
         } else {
-            sizes.shared as f64 / 2.0
+            sizes.framing as f64 / 2.0
         };
-        let p = (sizes.provenance as f64 + sizes.shared as f64 - observation_shared)
+        let p = (sizes.provenance as f64 + sizes.framing as f64 - observation_framing)
             / sizes.records as f64;
         let o = if sizes.packets == 0 {
             0.0
         } else {
-            (sizes.observability as f64 + observation_shared) / sizes.packets as f64
+            (sizes.observability as f64 + observation_framing) / sizes.packets as f64
         };
         for record in &logical {
             let provenance = &record["envelope"]["provenance"];
             let event = &provenance["event"];
-            // These inclusive figures retain every activation and relationship;
-            // they are not the ordinary-record population or a context-stripped
-            // 512-byte estimate. Group members share their group's total cost.
             if event.get("effect_provenance").is_some() {
                 samples.effects.push(p + o);
             }

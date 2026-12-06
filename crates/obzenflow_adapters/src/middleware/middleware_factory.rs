@@ -15,7 +15,6 @@ use obzenflow_runtime::runtime_config::DslConfigDefault;
 use std::any::TypeId;
 use std::error::Error as StdError;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
 use thiserror::Error;
 
 use super::carrier::{
@@ -24,7 +23,9 @@ use super::carrier::{
     MiddlewareAttachmentValidationError, MiddlewareAuthorityError, MiddlewareDeclaration,
     MiddlewareMaterializationContext, MiddlewareSurfaceAttachment,
 };
-use super::control::{composition::BuiltinControlContribution, ControlMiddlewareAggregator};
+use super::control::{
+    composition::BuiltinControlContribution, ControlPolicies, ControlPolicyTelemetryRegistry,
+};
 pub type MiddlewareFactorySource = Box<dyn StdError + Send + Sync + 'static>;
 
 #[derive(Debug, Error)]
@@ -69,17 +70,14 @@ pub enum MiddlewareBindingError {
     AuthorityCommit(String),
 }
 
-/// Complete-mediation gateway for one factory invocation. The context is
-/// bound to the declaration's sealed semantic claim, registrations remain
-/// invocation-local until the returned attachment is fully validated, and the
-/// shared aggregator changes only through one atomic batch commit.
 #[doc(hidden)]
 pub fn materialize_factory_checked(
     factory: &dyn MiddlewareFactory,
     request: MiddlewareAttachmentRequest<'_>,
     config: &StageConfig,
     stage_type: StageType,
-    control_middleware: &Arc<ControlMiddlewareAggregator>,
+    policies: &ControlPolicies,
+    telemetry: Option<&ControlPolicyTelemetryRegistry>,
 ) -> Result<CheckedMiddlewareSurfaceAttachment, MiddlewareBindingError> {
     let declaration = factory.declaration();
     materialize_factory_checked_with_declaration(
@@ -88,7 +86,8 @@ pub fn materialize_factory_checked(
         request,
         config,
         stage_type,
-        control_middleware,
+        policies,
+        telemetry,
     )
 }
 
@@ -102,16 +101,17 @@ pub fn materialize_factory_checked_with_declaration(
     request: MiddlewareAttachmentRequest<'_>,
     config: &StageConfig,
     stage_type: StageType,
-    control_middleware: &Arc<ControlMiddlewareAggregator>,
+    policies: &ControlPolicies,
+    telemetry: Option<&ControlPolicyTelemetryRegistry>,
 ) -> Result<CheckedMiddlewareSurfaceAttachment, MiddlewareBindingError> {
     validate_attachment_request(declaration, &request)?;
     let context = MiddlewareMaterializationContext::new(config, stage_type, declaration, &request)
-        .with_control(control_middleware);
+        .with_control(policies, telemetry);
     let attachment = factory.materialize(request, &context)?;
     validate_materialized_attachment(declaration, &request, &attachment)?;
     context.validate_returned_attachment(&attachment)?;
-    control_middleware
-        .commit_batch(context.take_pending(), context.owner())
+    context
+        .commit_registrations()
         .map_err(MiddlewareBindingError::AuthorityCommit)?;
     Ok(CheckedMiddlewareSurfaceAttachment::from_validated(
         declaration.label,
@@ -202,10 +202,9 @@ pub trait MiddlewareFactory: Send + Sync {
         None
     }
 
-    /// Materialize one typed surface attachment for one concrete protected
-    /// unit. The adapter-owned checked gateway validates the declaration before
-    /// invoking this method and validates the returned claim before committing
-    /// staged shared authority.
+    /// `MiddlewareFactory::materialize` builds one typed surface attachment for one protected unit.
+    /// The checked gateway of the adapters validates the declaration before it calls this method,
+    /// and it validates the returned claim before it commits the staged registrations.
     fn materialize(
         &self,
         request: MiddlewareAttachmentRequest<'_>,
@@ -678,6 +677,7 @@ pub enum TopologyMiddlewareConfigSlot {
 mod tests {
     use super::*;
     use std::collections::hash_map::DefaultHasher;
+    use std::sync::Arc;
 
     struct TestFamily;
 

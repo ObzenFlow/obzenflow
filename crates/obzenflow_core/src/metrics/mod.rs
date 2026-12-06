@@ -33,7 +33,7 @@ pub use snapshot_exporter::MetricsSnapshotExporter;
 pub use snapshots::{
     AiChunkingMetricsSnapshot, AppMetricsSnapshot, ContractMetricEdgeKey, ContractMetricResultKey,
     ContractMetricViolationKey, ContractMetricsSnapshot, ContractViolationCauseLabel, ControlUnit,
-    FlowLifecycleMetricsSnapshot, FlowMetricsSnapshot, HistogramSnapshot, InfraMetricsSnapshot,
-    JournalMetricsSnapshot, JournalReaderPosition, JournalWriteHealth, StageInfraMetrics,
-    StageMetadata, StageMetricsSnapshot,
+    ControlUnitOwner, FlowLifecycleMetricsSnapshot, FlowMetricsSnapshot, HistogramSnapshot,
+    InfraMetricsSnapshot, JournalMetricsSnapshot, JournalReaderPosition, JournalWriteHealth,
+    StageInfraMetrics, StageMetadata, StageMetricsSnapshot,
 };

@@ -9,7 +9,7 @@
 //! the adapter-owned checked materialisation gateway and hands only neutral
 //! seams inward (a composed source boundary, a completion gate).
 
-use obzenflow_adapters::middleware::control::ControlMiddlewareAggregator;
+use obzenflow_adapters::middleware::control::{ControlPolicies, ControlPolicyTelemetryRegistry};
 use obzenflow_adapters::middleware::{
     materialize_factory_checked, materialize_factory_checked_with_declaration,
     CheckedMiddlewareSurfaceAttachment, EffectPolicyAttachment, EffectSurface, EffectTypeKey,
@@ -227,13 +227,19 @@ impl<'a> DeclaredMiddlewareFactory<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ControlWiring<'a> {
+    pub(crate) policies: &'a ControlPolicies,
+    pub(crate) telemetry: Option<&'a ControlPolicyTelemetryRegistry>,
+}
+
 /// Materialize one hook-bound control middleware onto the source-poll surface,
 /// returning the neutral pieces the descriptor wires into source runtime config.
 pub(crate) fn materialize_source_poll(
     factory: &dyn MiddlewareFactory,
     config: &StageConfig,
     stage_type: StageType,
-    control_middleware: &Arc<ControlMiddlewareAggregator>,
+    control: ControlWiring<'_>,
     authored_site: MiddlewareAttachmentSite,
 ) -> Result<SourcePollBinding, String> {
     let surface = MiddlewareSurface::SourcePoll(SourcePollSurface {
@@ -250,9 +256,16 @@ pub(crate) fn materialize_source_poll(
         protected_unit: &protected_unit,
         authored_site,
     };
-    match materialize_factory_checked(factory, request, config, stage_type, control_middleware)
-        .map_err(|error| error.to_string())?
-        .into_source_poll()
+    match materialize_factory_checked(
+        factory,
+        request,
+        config,
+        stage_type,
+        control.policies,
+        control.telemetry,
+    )
+    .map_err(|error| error.to_string())?
+    .into_source_poll()
     {
         Some(attachment) => Ok(SourcePollBinding {
             policy: attachment.policy,
@@ -273,7 +286,7 @@ pub(crate) fn bind_effect_policy(
     declared_factory: DeclaredMiddlewareFactory<'_>,
     config: &StageConfig,
     stage_type: StageType,
-    control_middleware: &Arc<ControlMiddlewareAggregator>,
+    control: ControlWiring<'_>,
     effect: &EffectDeclaration,
     authored_site: MiddlewareAttachmentSite,
     owner: &ProtectedUnitOwner,
@@ -305,7 +318,8 @@ pub(crate) fn bind_effect_policy(
         request,
         config,
         stage_type,
-        control_middleware,
+        control.policies,
+        control.telemetry,
     )
     .map_err(|error| error.to_string())?
     .into_effect()
@@ -322,7 +336,7 @@ pub(crate) fn materialize_effect_observer(
     factory: &dyn MiddlewareFactory,
     config: &StageConfig,
     stage_type: StageType,
-    control_middleware: &Arc<ControlMiddlewareAggregator>,
+    control: ControlWiring<'_>,
     effect: &EffectDeclaration,
     authored_site: MiddlewareAttachmentSite,
 ) -> Result<CheckedMiddlewareSurfaceAttachment, String> {
@@ -345,15 +359,22 @@ pub(crate) fn materialize_effect_observer(
         protected_unit: &protected_unit,
         authored_site,
     };
-    materialize_factory_checked(factory, request, config, stage_type, control_middleware)
-        .map_err(|error| error.to_string())
+    materialize_factory_checked(
+        factory,
+        request,
+        config,
+        stage_type,
+        control.policies,
+        control.telemetry,
+    )
+    .map_err(|error| error.to_string())
 }
 
 pub(crate) fn materialize_observer(
     factory: &dyn MiddlewareFactory,
     config: &StageConfig,
     stage_type: StageType,
-    control_middleware: &Arc<ControlMiddlewareAggregator>,
+    control: ControlWiring<'_>,
     surface_kind: MiddlewareSurfaceKind,
     authored_site: MiddlewareAttachmentSite,
 ) -> Result<CheckedMiddlewareSurfaceAttachment, String> {
@@ -399,8 +420,15 @@ pub(crate) fn materialize_observer(
         protected_unit: &protected_unit,
         authored_site,
     };
-    materialize_factory_checked(factory, request, config, stage_type, control_middleware)
-        .map_err(|error| error.to_string())
+    materialize_factory_checked(
+        factory,
+        request,
+        config,
+        stage_type,
+        control.policies,
+        control.telemetry,
+    )
+    .map_err(|error| error.to_string())
 }
 
 /// Materialize one hook-bound control middleware onto the source-backed hosted
@@ -413,7 +441,7 @@ pub(crate) fn materialize_ingress(
     factory: &dyn MiddlewareFactory,
     config: &StageConfig,
     stage_type: StageType,
-    control_middleware: &Arc<ControlMiddlewareAggregator>,
+    control: ControlWiring<'_>,
     ingress_key: &IngressKey,
     authored_site: MiddlewareAttachmentSite,
 ) -> Result<Arc<dyn IngressBoundaryMiddleware>, String> {
@@ -443,9 +471,16 @@ pub(crate) fn materialize_ingress(
         protected_unit: &protected_unit,
         authored_site,
     };
-    match materialize_factory_checked(factory, request, config, stage_type, control_middleware)
-        .map_err(|error| error.to_string())?
-        .into_ingress()
+    match materialize_factory_checked(
+        factory,
+        request,
+        config,
+        stage_type,
+        control.policies,
+        control.telemetry,
+    )
+    .map_err(|error| error.to_string())?
+    .into_ingress()
     {
         Some(boundary) => Ok(boundary),
         None => Err(format!(

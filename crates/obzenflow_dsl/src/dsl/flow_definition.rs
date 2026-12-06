@@ -6,9 +6,9 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 
+use crate::FlowBuildContext;
 use obzenflow_core::journal::factory::RunSubstrateState;
 use obzenflow_runtime::prelude::FlowHandle;
-use obzenflow_runtime::run_context::FlowBuildContext;
 use obzenflow_runtime::runtime_config::ResolvedRuntimeConfig;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -161,7 +161,7 @@ mod tests {
     use std::sync::Arc;
     use std::task::{Context, Poll, Waker};
 
-    use obzenflow_runtime::run_context::FlowBuildContext;
+    use crate::FlowBuildContext;
     use obzenflow_runtime::runtime_config::{
         AppTable, ApplicationSettingsError, ResolvedRuntimeConfig,
     };
@@ -224,6 +224,10 @@ mod tests {
         let exporter: std::sync::Arc<dyn obzenflow_core::metrics::MetricsSnapshotExporter> =
             std::sync::Arc::new(obzenflow_adapters::monitoring::MetricsReadModel::default());
         let inner_exporter = exporter.clone();
+        let registry = Arc::new(
+            obzenflow_adapters::middleware::control::ControlPolicyTelemetryRegistry::new(),
+        );
+        let inner_registry = registry.clone();
         let snapshot = Arc::new(ResolvedRuntimeConfig::builtin_defaults());
         let factory_snapshot = Arc::clone(&snapshot);
         let inner_snapshot = Arc::clone(&snapshot);
@@ -240,6 +244,10 @@ mod tests {
                     ctx.metrics_exporter().unwrap(),
                     &inner_exporter
                 ));
+                assert!(Arc::ptr_eq(
+                    ctx.control_policy_telemetry().unwrap(),
+                    &inner_registry
+                ));
                 Err(FlowBuildFailure::from(
                     FlowBuildError::StageResourcesFailed("inner sentinel".to_string()),
                 ))
@@ -247,7 +255,11 @@ mod tests {
         });
 
         let failure = match flow
-            .build(FlowBuildContext::new(snapshot).with_metrics_exporter(exporter))
+            .build(
+                FlowBuildContext::new(snapshot)
+                    .with_metrics_exporter(exporter)
+                    .with_control_policy_telemetry(registry),
+            )
             .await
         {
             Ok(_) => panic!("the inner sentinel must end the focused build"),

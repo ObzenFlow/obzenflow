@@ -220,6 +220,7 @@ where
                 .iter()
                 .cloned()
                 .map(|event| AtomicCommitEntry {
+                    call_surface: None,
                     event,
                     options: match kind {
                         EffectOutcomeKind::DomainFacts => CommitOptions {

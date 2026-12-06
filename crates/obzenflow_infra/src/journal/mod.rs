@@ -26,8 +26,6 @@ pub use factory::{DiskJournalFactory, MemoryJournalFactory};
 use obzenflow_core::journal::journal_error::JournalError;
 use obzenflow_core::journal::journal_owner::JournalOwner;
 
-/// Shared unowned-journal write guard. A journal with no owner rejects appends
-/// with one identical error across both backends.
 pub(crate) fn ensure_owned(owner: Option<&JournalOwner>) -> Result<(), JournalError> {
     if owner.is_none() {
         return Err(JournalError::Implementation {

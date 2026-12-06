@@ -4,13 +4,16 @@
 
 //! Deterministic Prometheus projection of application and infrastructure observations.
 
+use crate::middleware::control::ControlPolicySamples;
 use crate::monitoring::read_model::MetricsReadView;
+use crate::monitoring::readout::{control_readout, BreakerReadout, ControlReadout, LimiterReadout};
 use obzenflow_core::event::observability::StageActivityKind;
+use obzenflow_core::event::payloads::execution_payload::CircuitState;
 use obzenflow_core::event::provenance::RetryCallOutcome;
 use obzenflow_core::event::status::processing_status::ErrorKind;
 use obzenflow_core::journal::read::{RunJournal, RunJournalKind};
 use obzenflow_core::metrics::{
-    AppMetricsSnapshot, ContractMetricEdgeKey, ControlUnit, HistogramSnapshot,
+    AppMetricsSnapshot, ContractMetricEdgeKey, ControlUnit, ControlUnitOwner, HistogramSnapshot,
     InfraMetricsSnapshot, JournalMetricsSnapshot, JournalWriteHealth, StageMetadata,
 };
 use obzenflow_core::{FlowId, StageId, StageKey};
@@ -61,7 +64,7 @@ impl PrometheusProjection {
         writeln!(&mut output)?;
 
         if let Some(snapshot) = &view.app {
-            self.render_app_metrics(&mut output, snapshot)?;
+            self.render_app_metrics(&mut output, snapshot, view.control.as_deref())?;
         }
         if let Some(snapshot) = &view.infra {
             self.render_infra_metrics(&mut output, snapshot)?;
@@ -77,6 +80,7 @@ impl PrometheusProjection {
         &self,
         output: &mut String,
         snapshot: &AppMetricsSnapshot,
+        control: Option<&ControlPolicySamples>,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         tracing::debug!(
             "render_app_metrics: event_counts={}, error_counts={}, processing_times={}",
@@ -760,413 +764,7 @@ impl PrometheusProjection {
             writeln!(output)?;
         }
 
-        // Circuit breaker state
-        if !snapshot.circuit_breaker_state.is_empty() {
-            writeln!(output, "# HELP obzenflow_circuit_breaker_state Circuit breaker state (0=closed, 0.5=half_open, 1=open)")?;
-            writeln!(output, "# TYPE obzenflow_circuit_breaker_state gauge")?;
-
-            for (unit, value) in &snapshot.circuit_breaker_state {
-                if let Some(labels) = format_unit_labels(unit, snapshot) {
-                    writeln!(
-                        output,
-                        "obzenflow_circuit_breaker_state{{{labels}}} {value}"
-                    )?;
-                }
-            }
-            writeln!(output)?;
-        }
-
-        // Circuit breaker rejection rate
-        if !snapshot.circuit_breaker_rejection_rate.is_empty() {
-            writeln!(output, "# HELP obzenflow_circuit_breaker_rejection_rate Circuit breaker rejection rate (0.0-1.0)")?;
-            writeln!(
-                output,
-                "# TYPE obzenflow_circuit_breaker_rejection_rate gauge"
-            )?;
-
-            for (unit, value) in &snapshot.circuit_breaker_rejection_rate {
-                if let Some(labels) = format_unit_labels(unit, snapshot) {
-                    writeln!(
-                        output,
-                        "obzenflow_circuit_breaker_rejection_rate{{{labels}}} {value}"
-                    )?;
-                }
-            }
-            writeln!(output)?;
-        }
-
-        // Circuit breaker consecutive failures
-        if !snapshot.circuit_breaker_consecutive_failures.is_empty() {
-            writeln!(output, "# HELP obzenflow_circuit_breaker_consecutive_failures Consecutive failures in circuit breaker")?;
-            writeln!(
-                output,
-                "# TYPE obzenflow_circuit_breaker_consecutive_failures gauge"
-            )?;
-
-            for (unit, value) in &snapshot.circuit_breaker_consecutive_failures {
-                if let Some(labels) = format_unit_labels(unit, snapshot) {
-                    writeln!(
-                        output,
-                        "obzenflow_circuit_breaker_consecutive_failures{{{labels}}} {value}"
-                    )?;
-                }
-            }
-            writeln!(output)?;
-        }
-
-        // Circuit breaker requests total
-        if !snapshot.circuit_breaker_requests_total.is_empty() {
-            writeln!(
-                output,
-                "# HELP obzenflow_circuit_breaker_requests_total Total requests processed by the circuit breaker"
-            )?;
-            writeln!(
-                output,
-                "# TYPE obzenflow_circuit_breaker_requests_total counter"
-            )?;
-
-            for (stage_id, count) in &snapshot.circuit_breaker_requests_total {
-                if let Some(metadata) = snapshot.stage_metadata.get(stage_id) {
-                    writeln!(
-                        output,
-                        "obzenflow_circuit_breaker_requests_total{{{}}} {}",
-                        format_stage_labels(stage_id, metadata),
-                        count
-                    )?;
-                }
-            }
-            writeln!(output)?;
-        }
-
-        // Circuit breaker rejections total
-        if !snapshot.circuit_breaker_rejections_total.is_empty() {
-            writeln!(
-                output,
-                "# HELP obzenflow_circuit_breaker_rejections_total Total requests rejected by the circuit breaker"
-            )?;
-            writeln!(
-                output,
-                "# TYPE obzenflow_circuit_breaker_rejections_total counter"
-            )?;
-
-            for (stage_id, count) in &snapshot.circuit_breaker_rejections_total {
-                if let Some(metadata) = snapshot.stage_metadata.get(stage_id) {
-                    writeln!(
-                        output,
-                        "obzenflow_circuit_breaker_rejections_total{{{}}} {}",
-                        format_stage_labels(stage_id, metadata),
-                        count
-                    )?;
-                }
-            }
-            writeln!(output)?;
-        }
-
-        // Circuit breaker opened total
-        if !snapshot.circuit_breaker_opened_total.is_empty() {
-            writeln!(
-                output,
-                "# HELP obzenflow_circuit_breaker_opened_total Total times circuit breaker has opened"
-            )?;
-            writeln!(
-                output,
-                "# TYPE obzenflow_circuit_breaker_opened_total counter"
-            )?;
-
-            for (unit, count) in &snapshot.circuit_breaker_opened_total {
-                if let Some(labels) = format_unit_labels(unit, snapshot) {
-                    writeln!(
-                        output,
-                        "obzenflow_circuit_breaker_opened_total{{{labels}}} {count}"
-                    )?;
-                }
-            }
-            writeln!(output)?;
-        }
-
-        // Circuit breaker successes total
-        if !snapshot.circuit_breaker_successes_total.is_empty() {
-            writeln!(
-                output,
-                "# HELP obzenflow_circuit_breaker_successes_total Total calls allowed by the breaker that did not count as failures"
-            )?;
-            writeln!(
-                output,
-                "# TYPE obzenflow_circuit_breaker_successes_total counter"
-            )?;
-
-            for (unit, count) in &snapshot.circuit_breaker_successes_total {
-                if let Some(labels) = format_unit_labels(unit, snapshot) {
-                    writeln!(
-                        output,
-                        "obzenflow_circuit_breaker_successes_total{{{labels}}} {count}"
-                    )?;
-                }
-            }
-            writeln!(output)?;
-        }
-
-        // Circuit breaker failures total
-        if !snapshot.circuit_breaker_failures_total.is_empty() {
-            writeln!(
-                output,
-                "# HELP obzenflow_circuit_breaker_failures_total Total calls allowed by the breaker that counted as failures"
-            )?;
-            writeln!(
-                output,
-                "# TYPE obzenflow_circuit_breaker_failures_total counter"
-            )?;
-
-            for (unit, count) in &snapshot.circuit_breaker_failures_total {
-                if let Some(labels) = format_unit_labels(unit, snapshot) {
-                    writeln!(
-                        output,
-                        "obzenflow_circuit_breaker_failures_total{{{labels}}} {count}"
-                    )?;
-                }
-            }
-            writeln!(output)?;
-        }
-
-        // Circuit breaker slow physical calls total
-        if !snapshot.circuit_breaker_slow_total.is_empty() {
-            writeln!(
-                output,
-                "# HELP obzenflow_circuit_breaker_slow_total Physical calls at or above the configured slow threshold"
-            )?;
-            writeln!(
-                output,
-                "# TYPE obzenflow_circuit_breaker_slow_total counter"
-            )?;
-
-            for (stage_id, count) in &snapshot.circuit_breaker_slow_total {
-                if let Some(metadata) = snapshot.stage_metadata.get(stage_id) {
-                    writeln!(
-                        output,
-                        "obzenflow_circuit_breaker_slow_total{{{}}} {}",
-                        format_stage_labels(stage_id, metadata),
-                        count
-                    )?;
-                }
-            }
-            writeln!(output)?;
-        }
-
-        // Circuit breaker time in each state (monotonic)
-        if !snapshot
-            .circuit_breaker_time_in_state_seconds_total
-            .is_empty()
-        {
-            writeln!(
-                output,
-                "# HELP obzenflow_circuit_breaker_time_in_state_seconds_total Total time spent in each circuit breaker state"
-            )?;
-            writeln!(
-                output,
-                "# TYPE obzenflow_circuit_breaker_time_in_state_seconds_total counter"
-            )?;
-
-            for ((unit, state), seconds_total) in
-                &snapshot.circuit_breaker_time_in_state_seconds_total
-            {
-                if let Some(labels) = format_unit_labels(unit, snapshot) {
-                    writeln!(
-                        output,
-                        "obzenflow_circuit_breaker_time_in_state_seconds_total{{{},state=\"{}\"}} {}",
-                        labels,
-                        escape_label(state),
-                        seconds_total
-                    )?;
-                }
-            }
-            writeln!(output)?;
-        }
-
-        // Circuit breaker state transitions (monotonic)
-        if !snapshot.circuit_breaker_state_transitions_total.is_empty() {
-            writeln!(
-                output,
-                "# HELP obzenflow_circuit_breaker_state_transitions_total Total circuit breaker state transitions"
-            )?;
-            writeln!(
-                output,
-                "# TYPE obzenflow_circuit_breaker_state_transitions_total counter"
-            )?;
-
-            for ((stage_id, from_state, to_state), count) in
-                &snapshot.circuit_breaker_state_transitions_total
-            {
-                if let Some(metadata) = snapshot.stage_metadata.get(stage_id) {
-                    writeln!(
-                        output,
-                        "obzenflow_circuit_breaker_state_transitions_total{{{},from_state=\"{}\",to_state=\"{}\"}} {}",
-                        format_stage_labels(stage_id, metadata),
-                        escape_label(from_state),
-                        escape_label(to_state),
-                        count
-                    )?;
-                }
-            }
-            writeln!(output)?;
-        }
-
-        // Rate limiter utilization
-        if !snapshot.rate_limiter_utilization.is_empty() {
-            writeln!(
-                output,
-                "# HELP obzenflow_rate_limiter_utilization Rate limiter utilization (0.0-1.0)"
-            )?;
-            writeln!(output, "# TYPE obzenflow_rate_limiter_utilization gauge")?;
-
-            for (unit, value) in &snapshot.rate_limiter_utilization {
-                if let Some(labels) = format_unit_labels(unit, snapshot) {
-                    writeln!(
-                        output,
-                        "obzenflow_rate_limiter_utilization{{{labels}}} {value}"
-                    )?;
-                }
-            }
-            writeln!(output)?;
-        }
-
-        // Rate limiter events total
-        if !snapshot.rate_limiter_events_total.is_empty() {
-            writeln!(
-                output,
-                "# HELP obzenflow_rate_limiter_events_total Total events processed by the rate limiter"
-            )?;
-            writeln!(output, "# TYPE obzenflow_rate_limiter_events_total counter")?;
-
-            for (stage_id, count) in &snapshot.rate_limiter_events_total {
-                if let Some(metadata) = snapshot.stage_metadata.get(stage_id) {
-                    writeln!(
-                        output,
-                        "obzenflow_rate_limiter_events_total{{{}}} {}",
-                        format_stage_labels(stage_id, metadata),
-                        count
-                    )?;
-                }
-            }
-            writeln!(output)?;
-        }
-
-        // Rate limiter delayed total
-        if !snapshot.rate_limiter_delayed_total.is_empty() {
-            writeln!(
-                output,
-                "# HELP obzenflow_rate_limiter_delayed_total Total events delayed by the rate limiter"
-            )?;
-            writeln!(
-                output,
-                "# TYPE obzenflow_rate_limiter_delayed_total counter"
-            )?;
-
-            for (stage_id, count) in &snapshot.rate_limiter_delayed_total {
-                if let Some(metadata) = snapshot.stage_metadata.get(stage_id) {
-                    writeln!(
-                        output,
-                        "obzenflow_rate_limiter_delayed_total{{{}}} {}",
-                        format_stage_labels(stage_id, metadata),
-                        count
-                    )?;
-                }
-            }
-            writeln!(output)?;
-        }
-
-        // Rate limiter tokens consumed total (monotonic)
-        if !snapshot.rate_limiter_tokens_consumed_total.is_empty() {
-            writeln!(
-                output,
-                "# HELP obzenflow_rate_limiter_tokens_consumed_total Total tokens consumed by the rate limiter"
-            )?;
-            writeln!(
-                output,
-                "# TYPE obzenflow_rate_limiter_tokens_consumed_total counter"
-            )?;
-
-            for (stage_id, tokens) in &snapshot.rate_limiter_tokens_consumed_total {
-                if let Some(metadata) = snapshot.stage_metadata.get(stage_id) {
-                    writeln!(
-                        output,
-                        "obzenflow_rate_limiter_tokens_consumed_total{{{}}} {}",
-                        format_stage_labels(stage_id, metadata),
-                        tokens
-                    )?;
-                }
-            }
-            writeln!(output)?;
-        }
-
-        // Rate limiter delay seconds total (monotonic)
-        if !snapshot.rate_limiter_delay_seconds_total.is_empty() {
-            writeln!(
-                output,
-                "# HELP obzenflow_rate_limiter_delay_seconds_total Total time spent blocked waiting for tokens"
-            )?;
-            writeln!(
-                output,
-                "# TYPE obzenflow_rate_limiter_delay_seconds_total counter"
-            )?;
-
-            for (stage_id, seconds) in &snapshot.rate_limiter_delay_seconds_total {
-                if let Some(metadata) = snapshot.stage_metadata.get(stage_id) {
-                    writeln!(
-                        output,
-                        "obzenflow_rate_limiter_delay_seconds_total{{{}}} {}",
-                        format_stage_labels(stage_id, metadata),
-                        seconds
-                    )?;
-                }
-            }
-            writeln!(output)?;
-        }
-
-        // Rate limiter bucket tokens (FLOWIP-059a-3 Issue 3)
-        if !snapshot.rate_limiter_bucket_tokens.is_empty() {
-            writeln!(
-                output,
-                "# HELP obzenflow_rate_limiter_bucket_tokens Current tokens available in the rate limiter bucket"
-            )?;
-            writeln!(output, "# TYPE obzenflow_rate_limiter_bucket_tokens gauge")?;
-
-            for (stage_id, tokens) in &snapshot.rate_limiter_bucket_tokens {
-                if let Some(metadata) = snapshot.stage_metadata.get(stage_id) {
-                    writeln!(
-                        output,
-                        "obzenflow_rate_limiter_bucket_tokens{{{}}} {}",
-                        format_stage_labels(stage_id, metadata),
-                        tokens
-                    )?;
-                }
-            }
-            writeln!(output)?;
-        }
-
-        // Rate limiter bucket capacity (FLOWIP-059a-3 Issue 3)
-        if !snapshot.rate_limiter_bucket_capacity.is_empty() {
-            writeln!(
-                output,
-                "# HELP obzenflow_rate_limiter_bucket_capacity Maximum capacity of the rate limiter bucket"
-            )?;
-            writeln!(
-                output,
-                "# TYPE obzenflow_rate_limiter_bucket_capacity gauge"
-            )?;
-
-            for (stage_id, capacity) in &snapshot.rate_limiter_bucket_capacity {
-                if let Some(metadata) = snapshot.stage_metadata.get(stage_id) {
-                    writeln!(
-                        output,
-                        "obzenflow_rate_limiter_bucket_capacity{{{}}} {}",
-                        format_stage_labels(stage_id, metadata),
-                        capacity
-                    )?;
-                }
-            }
-            writeln!(output)?;
-        }
-
+        render_control_metrics(output, snapshot, &control_readout(snapshot, control))?;
         render_retry_metrics(output, snapshot)?;
 
         // Backpressure metrics (FLOWIP-086k)
@@ -2785,7 +2383,7 @@ fn render_retry_metrics(output: &mut String, snapshot: &AppMetricsSnapshot) -> s
         .retry_metrics
         .iter()
         .filter_map(|(unit, retry)| {
-            format_unit_labels(unit, snapshot).map(|labels| (labels, retry))
+            format_control_unit_labels(unit, snapshot).map(|labels| (labels, retry))
         })
         .collect();
     if units.is_empty() {
@@ -2795,7 +2393,7 @@ fn render_retry_metrics(output: &mut String, snapshot: &AppMetricsSnapshot) -> s
 
     writeln!(
         output,
-        "# HELP obzenflow_retry_scheduled_total Retries and breaker waits the stage's retry policy scheduled"
+        "# HELP obzenflow_retry_scheduled_total Retries and breaker waits that the retry policy of the unit scheduled"
     )?;
     writeln!(output, "# TYPE obzenflow_retry_scheduled_total counter")?;
     for (labels, retry) in &units {
@@ -2826,7 +2424,7 @@ fn render_retry_metrics(output: &mut String, snapshot: &AppMetricsSnapshot) -> s
 
     writeln!(
         output,
-        "# HELP obzenflow_retry_backoff_seconds_total Time the stage's calls spent waiting to retry"
+        "# HELP obzenflow_retry_backoff_seconds_total Time that the calls of the unit waited to retry"
     )?;
     writeln!(
         output,
@@ -2849,18 +2447,248 @@ fn escape_label(value: &str) -> String {
         .replace('\n', "\\n")
 }
 
-fn format_unit_labels(unit: &ControlUnit, snapshot: &AppMetricsSnapshot) -> Option<String> {
-    match unit {
-        ControlUnit::Stage(stage_id) => snapshot
-            .stage_metadata
-            .get(stage_id)
-            .map(|metadata| format_stage_labels(stage_id, metadata)),
-        ControlUnit::Composite(composite) => snapshot
-            .stage_metadata
-            .values()
-            .next()
-            .map(|metadata| format_composite_unit_labels(composite, metadata)),
+fn format_control_unit_labels(unit: &ControlUnit, snapshot: &AppMetricsSnapshot) -> Option<String> {
+    let owner = match &unit.owner {
+        ControlUnitOwner::Stage(stage_id) => {
+            format_stage_labels(stage_id, snapshot.stage_metadata.get(stage_id)?)
+        }
+        ControlUnitOwner::Composite(composite) => {
+            format_composite_unit_labels(composite, snapshot.stage_metadata.values().next()?)
+        }
+    };
+    Some(format!(
+        "{owner},surface=\"{}\",effect_type=\"{}\"",
+        unit.surface.label(),
+        escape_label(unit.surface.effect_type_label())
+    ))
+}
+
+fn circuit_state_gauge(state: CircuitState) -> f64 {
+    match state {
+        CircuitState::Closed => 0.0,
+        CircuitState::HalfOpen => 0.5,
+        CircuitState::Open => 1.0,
     }
+}
+
+fn write_family(
+    output: &mut String,
+    name: &str,
+    help: &str,
+    kind: &str,
+    series: &[(String, String)],
+) -> std::fmt::Result {
+    if series.is_empty() {
+        return Ok(());
+    }
+    writeln!(output, "# HELP {name} {help}")?;
+    writeln!(output, "# TYPE {name} {kind}")?;
+    for (labels, value) in series {
+        writeln!(output, "{name}{{{labels}}} {value}")?;
+    }
+    writeln!(output)
+}
+
+fn render_control_metrics(
+    output: &mut String,
+    snapshot: &AppMetricsSnapshot,
+    readout: &ControlReadout,
+) -> std::fmt::Result {
+    let breakers: Vec<(String, &BreakerReadout)> = readout
+        .breakers
+        .iter()
+        .filter_map(|(unit, breaker)| {
+            format_control_unit_labels(unit, snapshot).map(|labels| (labels, breaker))
+        })
+        .collect();
+    let breaker_series = |value: &dyn Fn(&BreakerReadout) -> Option<String>| {
+        breakers
+            .iter()
+            .filter_map(|(labels, breaker)| value(breaker).map(|value| (labels.clone(), value)))
+            .collect::<Vec<_>>()
+    };
+    write_family(
+        output,
+        "obzenflow_circuit_breaker_state",
+        "Circuit breaker state (0=closed, 0.5=half_open, 1=open)",
+        "gauge",
+        &breaker_series(&|breaker| {
+            breaker
+                .state
+                .map(|state| circuit_state_gauge(state).to_string())
+        }),
+    )?;
+    write_family(
+        output,
+        "obzenflow_circuit_breaker_rejection_rate",
+        "Circuit breaker rejection rate (0.0-1.0)",
+        "gauge",
+        &breaker_series(&|breaker| breaker.live.map(|live| live.rejection_rate.to_string())),
+    )?;
+    write_family(
+        output,
+        "obzenflow_circuit_breaker_consecutive_failures",
+        "Consecutive failures in circuit breaker",
+        "gauge",
+        &breaker_series(&|breaker| {
+            breaker
+                .live
+                .map(|live| live.consecutive_failures.to_string())
+        }),
+    )?;
+    write_family(
+        output,
+        "obzenflow_circuit_breaker_requests_total",
+        "Total requests processed by the circuit breaker",
+        "counter",
+        &breaker_series(&|breaker| {
+            breaker
+                .counts
+                .map(|counts| counts.requests_total.to_string())
+        }),
+    )?;
+    write_family(
+        output,
+        "obzenflow_circuit_breaker_rejections_total",
+        "Total requests rejected by the circuit breaker",
+        "counter",
+        &breaker_series(&|breaker| breaker.live.map(|live| live.rejections_total.to_string())),
+    )?;
+    write_family(
+        output,
+        "obzenflow_circuit_breaker_opened_total",
+        "Total times circuit breaker has opened",
+        "counter",
+        &breaker_series(&|breaker| breaker.counts.map(|counts| counts.opened_total.to_string())),
+    )?;
+    write_family(
+        output,
+        "obzenflow_circuit_breaker_successes_total",
+        "Physical calls of the unit that the breaker classified as a success",
+        "counter",
+        &breaker_series(&|breaker| {
+            breaker
+                .counts
+                .map(|counts| counts.successes_total.to_string())
+        }),
+    )?;
+    write_family(
+        output,
+        "obzenflow_circuit_breaker_failures_total",
+        "Physical calls of the unit that the breaker counted as a failure, except rate-limited calls",
+        "counter",
+        &breaker_series(&|breaker| {
+            breaker
+                .counts
+                .map(|counts| counts.failures_total.to_string())
+        }),
+    )?;
+    write_family(
+        output,
+        "obzenflow_circuit_breaker_slow_total",
+        "Physical calls at or above the configured slow threshold",
+        "counter",
+        &breaker_series(&|breaker| breaker.counts.map(|counts| counts.slow_total.to_string())),
+    )?;
+    let time_in_state: Vec<(String, String)> = breakers
+        .iter()
+        .filter_map(|(labels, breaker)| breaker.live.map(|live| (labels, live)))
+        .flat_map(|(labels, live)| {
+            [
+                ("closed", live.time_in_closed_seconds),
+                ("open", live.time_in_open_seconds),
+                ("half_open", live.time_in_half_open_seconds),
+            ]
+            .map(|(state, seconds)| (format!("{labels},state=\"{state}\""), seconds.to_string()))
+        })
+        .collect();
+    write_family(
+        output,
+        "obzenflow_circuit_breaker_time_in_state_seconds_total",
+        "Seconds that the breaker of the unit spent in each state until the last stage that calls it stopped",
+        "counter",
+        &time_in_state,
+    )?;
+
+    let limiters: Vec<(String, &LimiterReadout)> = readout
+        .limiters
+        .iter()
+        .filter_map(|(unit, limiter)| {
+            format_control_unit_labels(unit, snapshot).map(|labels| (labels, limiter))
+        })
+        .collect();
+    let limiter_series = |value: &dyn Fn(&LimiterReadout) -> Option<String>| {
+        limiters
+            .iter()
+            .filter_map(|(labels, limiter)| value(limiter).map(|value| (labels.clone(), value)))
+            .collect::<Vec<_>>()
+    };
+    write_family(
+        output,
+        "obzenflow_rate_limiter_utilization",
+        "Rate limiter utilization (0.0-1.0)",
+        "gauge",
+        &limiter_series(&|limiter| {
+            limiter
+                .live
+                .and_then(|live| live.utilization)
+                .map(|utilization| utilization.to_string())
+        }),
+    )?;
+    write_family(
+        output,
+        "obzenflow_rate_limiter_events_total",
+        "Total events processed by the rate limiter",
+        "counter",
+        &limiter_series(&|limiter| limiter.live.map(|live| live.events_total.to_string())),
+    )?;
+    write_family(
+        output,
+        "obzenflow_rate_limiter_delayed_total",
+        "Total events delayed by the rate limiter",
+        "counter",
+        &limiter_series(&|limiter| {
+            limiter
+                .counts
+                .map(|counts| counts.delayed_total.to_string())
+        }),
+    )?;
+    write_family(
+        output,
+        "obzenflow_rate_limiter_tokens_consumed_total",
+        "Total tokens consumed by the rate limiter",
+        "counter",
+        &limiter_series(&|limiter| {
+            limiter
+                .live
+                .map(|live| live.tokens_consumed_total.to_string())
+        }),
+    )?;
+    write_family(
+        output,
+        "obzenflow_rate_limiter_delay_seconds_total",
+        "Time that the limiter set as the first wait of each delayed call of the unit",
+        "counter",
+        &limiter_series(&|limiter| {
+            limiter
+                .counts
+                .map(|counts| (counts.delay_ms_total as f64 / 1000.0).to_string())
+        }),
+    )?;
+    write_family(
+        output,
+        "obzenflow_rate_limiter_bucket_tokens",
+        "Current tokens available in the rate limiter bucket",
+        "gauge",
+        &limiter_series(&|limiter| limiter.live.map(|live| live.bucket_tokens.to_string())),
+    )?;
+    write_family(
+        output,
+        "obzenflow_rate_limiter_bucket_capacity",
+        "Maximum capacity of the rate limiter bucket",
+        "gauge",
+        &limiter_series(&|limiter| limiter.live.map(|live| live.bucket_capacity.to_string())),
+    )
 }
 
 fn format_composite_unit_labels(composite: &StageKey, metadata: &StageMetadata) -> String {
@@ -3053,14 +2881,24 @@ mod tests {
                 flow_id: None,
             },
         );
-        snapshot
-            .retry_metrics
-            .insert(ControlUnit::Stage(stage_id), retry);
+        snapshot.retry_metrics.insert(
+            ControlUnit {
+                owner: ControlUnitOwner::Stage(stage_id),
+                surface: payment_effect(),
+            },
+            retry,
+        );
         let view = MetricsReadView {
             app: Some(std::sync::Arc::new(snapshot)),
             ..Default::default()
         };
         (stage_id, view)
+    }
+
+    fn payment_effect() -> obzenflow_core::event::payloads::execution_payload::ControlSurface {
+        obzenflow_core::event::payloads::execution_payload::ControlSurface::Effect {
+            effect_type: "payment.authorize".into(),
+        }
     }
 
     fn retry_series(output: &str) -> Vec<&str> {
@@ -3094,7 +2932,7 @@ mod tests {
         let (stage_id, view) = retry_view(Default::default());
         let output = PrometheusProjection::new().render(&view).unwrap();
         let labels = format!(
-            "flow=\"payment_gateway_resilience_demo\",stage=\"authorize_payment\",stage_id=\"{}\"",
+            "flow=\"payment_gateway_resilience_demo\",stage=\"authorize_payment\",stage_id=\"{}\",surface=\"effect\",effect_type=\"payment.authorize\"",
             escape_label(&stage_id.to_string())
         );
         assert_eq!(retry_series(&output), zero_retry_series(&labels));
@@ -3113,9 +2951,13 @@ mod tests {
                 flow_id: None,
             },
         );
-        snapshot
-            .retry_metrics
-            .insert(ControlUnit::Composite("digest".into()), Default::default());
+        snapshot.retry_metrics.insert(
+            ControlUnit {
+                owner: ControlUnitOwner::Composite("digest".into()),
+                surface: chat_effect(),
+            },
+            Default::default(),
+        );
         let view = MetricsReadView {
             app: Some(std::sync::Arc::new(snapshot)),
             ..Default::default()
@@ -3123,7 +2965,9 @@ mod tests {
         let output = PrometheusProjection::new().render(&view).unwrap();
         assert_eq!(
             retry_series(&output),
-            zero_retry_series("flow=\"hn_ai_digest_demo\",stage=\"digest\"")
+            zero_retry_series(
+                "flow=\"hn_ai_digest_demo\",stage=\"digest\",surface=\"effect\",effect_type=\"obzenflow.ai.chat_completion\""
+            )
         );
     }
 
@@ -3148,10 +2992,17 @@ mod tests {
         assert_eq!(values, ["4", "1", "0", "1", "0", "0", "0", "15.479"]);
     }
 
+    fn chat_effect() -> obzenflow_core::event::payloads::execution_payload::ControlSurface {
+        obzenflow_core::event::payloads::execution_payload::ControlSurface::Effect {
+            effect_type: "obzenflow.ai.chat_completion".into(),
+        }
+    }
+
     #[test]
-    fn a_composite_breaker_is_one_series_labelled_by_the_authored_stage() {
+    fn unit_label_composite_returns_authored_stage() {
         let exporter = PrometheusProjection::new();
         let (map, reduce, other) = (StageId::new(), StageId::new(), StageId::new());
+        let flow_id = obzenflow_core::id::FlowId::new();
         let mut snapshot = AppMetricsSnapshot::default();
         for (stage_id, name) in [
             (map, "digest__map"),
@@ -3165,59 +3016,175 @@ mod tests {
                     flow_name: "hn_ai_digest".to_string(),
                     stage_type: obzenflow_core::event::context::StageType::Transform,
                     reference_mode: None,
-                    flow_id: None,
+                    flow_id: Some(flow_id),
                 },
             );
         }
+        let digest = ControlUnit {
+            owner: ControlUnitOwner::Composite("digest".into()),
+            surface: chat_effect(),
+        };
+        let other_unit = ControlUnit {
+            owner: ControlUnitOwner::Stage(other),
+            surface: chat_effect(),
+        };
         snapshot
             .circuit_breaker_state
-            .insert(ControlUnit::Composite("digest".into()), 1.0);
+            .insert(digest.clone(), CircuitState::Open);
         snapshot
             .circuit_breaker_state
-            .insert(ControlUnit::Stage(other), 0.0);
-        snapshot
-            .circuit_breaker_successes_total
-            .insert(ControlUnit::Composite("digest".into()), 9);
-        snapshot
-            .circuit_breaker_successes_total
-            .insert(ControlUnit::Stage(other), 3);
-        snapshot
-            .rate_limiter_utilization
-            .insert(ControlUnit::Composite("digest".into()), 0.5);
+            .insert(other_unit, CircuitState::Closed);
         let view = MetricsReadView {
             app: Some(std::sync::Arc::new(snapshot)),
             ..Default::default()
         };
 
         let output = exporter.render(&view).unwrap();
-        let series = |metric: &str| {
-            output
-                .lines()
-                .filter(|line| line.starts_with(&format!("{metric}{{")))
-                .collect::<Vec<_>>()
+        let mut state: Vec<&str> = output
+            .lines()
+            .filter(|line| line.starts_with("obzenflow_circuit_breaker_state{"))
+            .collect();
+        state.sort_unstable();
+        let mut expected = vec![
+            format!(
+                "obzenflow_circuit_breaker_state{{flow=\"hn_ai_digest\",flow_id=\"{flow_id}\",stage=\"digest\",surface=\"effect\",effect_type=\"obzenflow.ai.chat_completion\"}} 1"
+            ),
+            format!(
+                "obzenflow_circuit_breaker_state{{flow=\"hn_ai_digest\",flow_id=\"{flow_id}\",stage=\"other\",stage_id=\"{other}\",surface=\"effect\",effect_type=\"obzenflow.ai.chat_completion\"}} 0"
+            ),
+        ];
+        expected.sort_unstable();
+        assert_eq!(state, expected);
+    }
+
+    fn registry_of(
+        breakers: Vec<obzenflow_core::metrics::ControlUnit>,
+    ) -> std::sync::Arc<crate::middleware::control::ControlPolicyTelemetryRegistry> {
+        use crate::middleware::control::circuit_breaker::CircuitBreakerMiddleware;
+        use crate::middleware::control::{
+            ControlPolicies, ControlPolicyTelemetryRegistry, PendingControlRegistration,
         };
-        let other_labels = format!(
-            "flow=\"hn_ai_digest\",stage=\"other\",stage_id=\"{}\"",
-            escape_label(&other.to_string())
+        let registry = std::sync::Arc::new(ControlPolicyTelemetryRegistry::new());
+        ControlPolicies::new()
+            .commit_batch(
+                breakers
+                    .into_iter()
+                    .map(|unit| PendingControlRegistration::CircuitBreaker {
+                        unit,
+                        policy: std::sync::Arc::new(CircuitBreakerMiddleware::new(1)),
+                    })
+                    .collect(),
+                Some(&registry),
+            )
+            .expect("distinct units register");
+        registry
+    }
+
+    #[test]
+    fn stage_two_calls_renders_two_series() {
+        use crate::monitoring::test_support::{flow_app, scrape, series, unit_labels};
+        let (flow_id, stage) = (obzenflow_core::id::FlowId::new(), StageId::new());
+        let authorize = payment_effect();
+        let capture = obzenflow_core::event::payloads::execution_payload::ControlSurface::Effect {
+            effect_type: "payment.capture".into(),
+        };
+        let registry = registry_of(
+            [&authorize, &capture]
+                .map(|surface| ControlUnit {
+                    owner: ControlUnitOwner::Stage(stage),
+                    surface: surface.clone(),
+                })
+                .into(),
         );
-        let state = series("obzenflow_circuit_breaker_state");
-        assert_eq!(state.len(), 2);
-        assert!(state.contains(
-            &"obzenflow_circuit_breaker_state{flow=\"hn_ai_digest\",stage=\"digest\"} 1"
-        ));
-        assert!(state
-            .contains(&format!("obzenflow_circuit_breaker_state{{{other_labels}}} 0").as_str()));
-        let successes = series("obzenflow_circuit_breaker_successes_total");
-        assert_eq!(successes.len(), 2);
-        assert!(successes.contains(
-            &"obzenflow_circuit_breaker_successes_total{flow=\"hn_ai_digest\",stage=\"digest\"} 9"
-        ));
-        assert!(successes.contains(
-            &format!("obzenflow_circuit_breaker_successes_total{{{other_labels}}} 3").as_str()
-        ));
+
+        let output = scrape(
+            Some(&registry),
+            flow_app(flow_id, &[(stage, "authorize_payment")]),
+        );
+
+        let labels = |surface| unit_labels(flow_id, "authorize_payment", Some(stage), surface);
         assert_eq!(
-            series("obzenflow_rate_limiter_utilization"),
-            ["obzenflow_rate_limiter_utilization{flow=\"hn_ai_digest\",stage=\"digest\"} 0.5"]
+            series(&output, "obzenflow_circuit_breaker_requests_total"),
+            [
+                format!(
+                    "obzenflow_circuit_breaker_requests_total{{{}}} 0",
+                    labels(&authorize)
+                ),
+                format!(
+                    "obzenflow_circuit_breaker_requests_total{{{}}} 0",
+                    labels(&capture)
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn readout_without_registry_returns_journal_series() {
+        use crate::monitoring::test_support::{flow_app, scrape, series, unit_labels};
+        use obzenflow_core::event::payloads::execution_payload::CircuitBreakerHealthClassification;
+        use obzenflow_core::event::provenance::CircuitBreakerAccounting;
+        let (flow_id, stage) = (obzenflow_core::id::FlowId::new(), StageId::new());
+        let unit = ControlUnit {
+            owner: ControlUnitOwner::Stage(stage),
+            surface: payment_effect(),
+        };
+        let mut app = flow_app(flow_id, &[(stage, "authorize_payment")]);
+        app.circuit_breaker_state
+            .insert(unit.clone(), CircuitState::Open);
+        app.circuit_breaker_metrics.insert(
+            unit,
+            CircuitBreakerAccounting {
+                opened_total: 1,
+                calls_by_health: [
+                    (CircuitBreakerHealthClassification::Success, 3),
+                    (CircuitBreakerHealthClassification::TransientFailure, 2),
+                ]
+                .into(),
+                slow_total: 1,
+            },
+        );
+
+        let output = scrape(None, app);
+
+        let labels = unit_labels(flow_id, "authorize_payment", Some(stage), &payment_effect());
+        let breaker_lines: Vec<&str> = output
+            .lines()
+            .filter(|line| line.starts_with("obzenflow_circuit_breaker_"))
+            .collect();
+        assert_eq!(
+            breaker_lines,
+            [
+                format!("obzenflow_circuit_breaker_state{{{labels}}} 1"),
+                format!("obzenflow_circuit_breaker_requests_total{{{labels}}} 5"),
+                format!("obzenflow_circuit_breaker_opened_total{{{labels}}} 1"),
+                format!("obzenflow_circuit_breaker_successes_total{{{labels}}} 3"),
+                format!("obzenflow_circuit_breaker_failures_total{{{labels}}} 2"),
+                format!("obzenflow_circuit_breaker_slow_total{{{labels}}} 1"),
+            ]
+        );
+        assert!(series(&output, "obzenflow_rate_limiter_events_total").is_empty());
+    }
+
+    #[test]
+    fn breaker_state_reproduced_opening_returns_closed() {
+        use crate::monitoring::test_support::{flow_app, scrape, series, unit_labels};
+        let (flow_id, stage) = (obzenflow_core::id::FlowId::new(), StageId::new());
+        let unit = ControlUnit {
+            owner: ControlUnitOwner::Stage(stage),
+            surface: payment_effect(),
+        };
+        let registry = registry_of(vec![unit.clone()]);
+        let mut app = flow_app(flow_id, &[(stage, "authorize_payment")]);
+        app.circuit_breaker_state.insert(unit, CircuitState::Open);
+
+        let output = scrape(Some(&registry), app);
+
+        assert_eq!(
+            series(&output, "obzenflow_circuit_breaker_state"),
+            [format!(
+                "obzenflow_circuit_breaker_state{{{}}} 0",
+                unit_labels(flow_id, "authorize_payment", Some(stage), &payment_effect())
+            )]
         );
     }
 

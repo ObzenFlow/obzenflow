@@ -98,7 +98,7 @@ async fn waiting_window() -> anyhow::Result<Duration> {
     });
 
     let handle = flow_definition
-        .build(obzenflow_runtime::run_context::FlowBuildContext::for_tests())
+        .build(obzenflow_dsl::FlowBuildContext::for_tests())
         .await
         .map_err(|e| anyhow::anyhow!("Failed to create flow: {e:?}"))?;
 

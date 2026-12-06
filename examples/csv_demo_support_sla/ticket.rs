@@ -44,7 +44,6 @@ pub fn priority_sla_hours(priority: &str) -> u32 {
     }
 }
 
-/// Deterministic domain projection shared by the example and its replay oracle.
 pub fn triage_ticket(ticket: Ticket) -> TriagedTicket {
     let priority_sla_hours = priority_sla_hours(&ticket.priority);
     TriagedTicket {

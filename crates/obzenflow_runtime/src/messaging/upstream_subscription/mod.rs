@@ -34,7 +34,6 @@ pub use types::{
 };
 
 use crate::contracts::ContractChain;
-use crate::control_plane::ControlPlaneProvider;
 use crate::messaging::reader_positions::{ReaderCell, ReaderPositions};
 use crate::messaging::upstream_subscription_policy::ContractPolicyStack;
 use obzenflow_core::event::types::SeqNo;
@@ -226,9 +225,6 @@ where
     /// and each entry holds the policy stack for the corresponding edge.
     contract_policies: Vec<Option<ContractPolicyStack>>,
     advisory_contract_upstreams: std::collections::HashSet<obzenflow_core::StageId>,
-
-    /// Flow-scoped typed control-state provider used by lifecycle policies.
-    control_plane: Arc<dyn ControlPlaneProvider>,
 
     /// Last EOF accounting outcome (set when an EOF is observed)
     last_eof_outcome: Option<EofOutcome>,

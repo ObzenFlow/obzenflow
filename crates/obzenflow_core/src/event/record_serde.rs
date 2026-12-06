@@ -2,8 +2,6 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! Shared record-boundary diagnostics without a second JSON decoding pass.
-
 use serde::{de::Error, Deserialize, Deserializer};
 
 #[derive(Deserialize)]

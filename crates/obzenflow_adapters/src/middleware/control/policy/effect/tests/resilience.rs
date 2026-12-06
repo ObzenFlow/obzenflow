@@ -2,9 +2,6 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! Recovery timing, cancellation, and shared-authority laws for the final
-//! `EffectResilience` attachment (FLOWIP-115n).
-
 use super::support::*;
 use crate::middleware::control::resilience::EffectPlanFactory;
 use obzenflow_core::event::payloads::execution_payload::RecoveryFact;
@@ -51,9 +48,7 @@ async fn breaker_free_retry_has_independent_budget_admission_and_evidence() {
         }
         let factory = compose_effect_controls(controls).expect("supported breaker-free plan");
         let (attachment, control, stage_id) = materialized_resilience(factory);
-        assert!(control
-            .effect_circuit_breaker_snapshotters(&stage_id)
-            .is_empty());
+        assert!(control.breakers_of(&stage_id).is_empty());
         let boundary = boundary_with_chain(vec![attachment]);
         for input_seq in [101, 102] {
             let calls = Arc::new(AtomicUsize::new(0));
@@ -117,9 +112,7 @@ async fn limiter_only_records_each_physical_call_without_retrying_or_breaker_hea
     .expect("limiter-only plan");
     let (attachment, control, stage_id) = materialized_resilience(factory);
     let boundary = boundary_with_chain(vec![attachment]);
-    assert!(control
-        .effect_circuit_breaker_snapshotters(&stage_id)
-        .is_empty());
+    assert!(control.breakers_of(&stage_id).is_empty());
     for succeeds in [false, true] {
         let calls = Arc::new(AtomicUsize::new(0));
         let report = boundary
@@ -420,7 +413,7 @@ async fn stage_broadcast_configuration_cannot_create_omitted_retry_or_limiter_co
             .is_none());
     }
 
-    let (attachment, control, stage_id) = materialized_resilience_with_snapshot(factory, &snapshot);
+    let (attachment, control, _) = materialized_resilience_with_snapshot(factory, &snapshot);
     let boundary = boundary_with_chain(vec![attachment]);
     let calls = Arc::new(AtomicUsize::new(0));
     let report = boundary
@@ -434,9 +427,7 @@ async fn stage_broadcast_configuration_cannot_create_omitted_retry_or_limiter_co
         .await;
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert!(retry_delays(&report).is_empty());
-    assert!(control
-        .effect_rate_limiter_snapshotters(&stage_id)
-        .is_empty());
+    assert!(control.limiter_units().is_empty());
 }
 
 #[tokio::test]
@@ -1381,7 +1372,7 @@ async fn stale_retry_reservation_preserves_last_physical_error_after_recovery_cy
 }
 
 #[tokio::test(start_paused = true)]
-async fn open_half_open_recovery_and_chronic_failure_share_one_authority() {
+async fn breaker_recovery_cycle_counts_each_call() {
     let factory = EffectPlanFactory::with_breaker(
         crate::middleware::control::circuit_breaker()
             .consecutive_failures(1)
@@ -1455,17 +1446,13 @@ async fn open_half_open_recovery_and_chronic_failure_share_one_authority() {
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 3);
 
-    let breaker = control.effect_circuit_breaker_snapshotters(&stage_id);
-    let metrics = breaker[0].1().expect("measurement captured");
+    let metrics = control.breaker_of(&stage_id);
     assert_eq!(metrics.requests_total, 3);
     assert_eq!(metrics.successes_total, 1);
     assert_eq!(metrics.failures_total, 2);
     assert_eq!(metrics.rejections_total, 1);
     assert_eq!(metrics.opened_total, 2);
-    assert!(matches!(
-        metrics.state,
-        obzenflow_runtime::control_plane::CircuitBreakerState::Open
-    ));
+    assert!(matches!(metrics.state, CircuitState::Open));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1565,8 +1552,7 @@ async fn probe_busy_rejection_has_no_attempt_or_committed_permit() {
         EffectBoundaryOutcome::Executed(Ok(_))
     ));
 
-    let breaker = control.effect_circuit_breaker_snapshotters(&stage_id);
-    let metrics = breaker[0].1().expect("measurement captured");
+    let metrics = control.breaker_of(&stage_id);
     assert_eq!(metrics.requests_total, 2);
     assert_eq!(metrics.failures_total, 1);
     assert_eq!(metrics.successes_total, 1);
@@ -1574,7 +1560,7 @@ async fn probe_busy_rejection_has_no_attempt_or_committed_permit() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn composite_members_share_one_breaker_and_write_their_own_evidence() {
+async fn composite_members_call_one_breaker() {
     let factory = EffectPlanFactory::with_breaker(
         crate::middleware::control::circuit_breaker()
             .consecutive_failures(1)
@@ -1643,14 +1629,17 @@ async fn composite_members_share_one_breaker_and_write_their_own_evidence() {
         "the member whose call caused a transition writes it"
     );
 
-    assert!(
-        control
-            .effect_circuit_breaker_snapshotters(&reduce)
-            .is_empty(),
-        "the shared unit registers its measurements once"
+    let breakers = control.telemetry.sample().breakers;
+    assert_eq!(
+        breakers.len(),
+        1,
+        "the unit of the composite registers its measurements once"
     );
-    let shared = control.effect_circuit_breaker_snapshotters(&map);
-    let metrics = shared[0].1().expect("measurement captured");
+    assert_eq!(
+        breakers[0].0.owner,
+        ControlUnitOwner::Composite(StageKey::from("digest"))
+    );
+    let metrics = breakers[0].1.clone().expect("measurement captured");
     assert_eq!(metrics.requests_total, 2);
     assert_eq!(metrics.failures_total, 1);
     assert_eq!(metrics.successes_total, 1);
@@ -1669,14 +1658,16 @@ async fn half_open_admits_one_probe_across_composite_members() {
     .rate_limit_each_attempt(crate::middleware::control::rate_limit(1_000.0).burst_capacity(3.0))
     .build()
     .expect("composite resilience aggregate");
-    let (control, map, map_boundary, reduce, reduce_boundary) = composite_members(factory.as_ref());
+    let (control, _, map_boundary, _, reduce_boundary) = composite_members(factory.as_ref());
 
     map_boundary
         .around_repeatable_effect(
             &identity_at(1),
             &data_event(),
             RepeatableEffectOperation::new(|| async {
-                Err(EffectError::Timeout("open the shared unit".to_string()))
+                Err(EffectError::Timeout(
+                    "open the unit of the composite".to_string(),
+                ))
             }),
         )
         .await;
@@ -1729,12 +1720,21 @@ async fn half_open_admits_one_probe_across_composite_members() {
         probe.outcome,
         EffectBoundaryOutcome::Executed(Ok(_))
     ));
+    let limiters = control.telemetry.sample().limiters;
+    assert_eq!(limiters.len(), 1);
     assert_eq!(
-        effect_limiter_events(control.as_ref(), map),
+        limiters[0].0.owner,
+        ControlUnitOwner::Composite(StageKey::from("digest"))
+    );
+    assert_eq!(
+        limiters[0]
+            .1
+            .as_ref()
+            .expect("uncontended limiter sample")
+            .events_total,
         2,
         "one bucket paces both members"
     );
-    assert!(control.effect_rate_limiter_snapshotters(&reduce).is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -1798,8 +1798,7 @@ async fn limiter_wait_is_not_a_slow_dependency_sample() {
         EffectBoundaryOutcome::Executed(Ok(_))
     ));
 
-    let breaker = control.effect_circuit_breaker_snapshotters(&stage_id);
-    let metrics = breaker[0].1().expect("measurement captured");
+    let metrics = control.breaker_of(&stage_id);
     assert_eq!(metrics.requests_total, 2);
     assert_eq!(metrics.successes_total, 2);
     assert_eq!(metrics.failures_total, 0);
@@ -1881,8 +1880,7 @@ async fn circuit_opening_cancels_a_queued_limiter_reservation() {
         "the breaker-rejected reservation must not become a committed permit"
     );
 
-    let breaker = control.effect_circuit_breaker_snapshotters(&stage_id);
-    let metrics = breaker[0].1().expect("measurement captured");
+    let metrics = control.breaker_of(&stage_id);
     assert_eq!(metrics.requests_total, 1);
     assert_eq!(metrics.failures_total, 1);
     assert_eq!(metrics.rejections_total, 1);
@@ -1936,14 +1934,14 @@ async fn cancellation_during_limiter_wait_commits_no_permit_or_attempt() {
 
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(effect_limiter_events(control.as_ref(), stage_id), 1);
-        let breaker = control.effect_circuit_breaker_snapshotters(&stage_id);
+        let breakers = control.breakers_of(&stage_id);
         if with_breaker {
-            let metrics = breaker[0].1().expect("measurement captured");
+            let metrics = breakers[0].clone();
             assert_eq!(metrics.requests_total, 1);
             assert_eq!(metrics.successes_total, 1);
             assert_eq!(metrics.failures_total, 0);
         } else {
-            assert!(breaker.is_empty());
+            assert!(breakers.is_empty());
         }
     }
 }
@@ -1986,14 +1984,14 @@ async fn cancellation_in_flight_records_an_attempt_without_a_health_sample() {
         task.abort();
         assert!(matches!(task.await, Err(error) if error.is_cancelled()));
         assert_eq!(effect_limiter_events(control.as_ref(), stage_id), 1);
-        let breaker = control.effect_circuit_breaker_snapshotters(&stage_id);
+        let breakers = control.breakers_of(&stage_id);
         if with_breaker {
-            let metrics = breaker[0].1().expect("measurement captured");
+            let metrics = breakers[0].clone();
             assert_eq!(metrics.requests_total, 1);
             assert_eq!(metrics.successes_total, 0);
             assert_eq!(metrics.failures_total, 0);
         } else {
-            assert!(breaker.is_empty());
+            assert!(breakers.is_empty());
         }
     }
 }
@@ -2187,5 +2185,82 @@ async fn probe_request_closes_group() {
     tokio::time::advance(Duration::from_secs(2)).await;
     assert!(
         matches!(boundary.admit_sink_request(&identity_at(3),&parent, obzenflow_runtime::effects::InputHolds::default()).await,SinkAdmission::Admitted(permit) if permit.closes_group)
+    );
+}
+
+fn effect_breaker() -> Box<dyn crate::middleware::MiddlewareFactory> {
+    EffectPlanFactory::with_breaker(
+        crate::middleware::control::circuit_breaker().consecutive_failures(1),
+    )
+    .build()
+    .expect("breaker aggregate")
+}
+
+#[test]
+fn unit_policy_metrics_off_builds_once() {
+    let factory = effect_breaker();
+    let policies = ControlPolicies::new();
+    let unit = ControlUnit {
+        owner: ControlUnitOwner::Composite(StageKey::from("digest")),
+        surface: obzenflow_core::event::payloads::execution_payload::ControlSurface::Effect {
+            effect_type: "effect.retry".into(),
+        },
+    };
+    let mut built = Vec::new();
+    for _ in 0..2 {
+        materialize_unit(
+            factory.as_ref(),
+            &test_stage_config(factory.as_ref()),
+            UnitPolicies {
+                stage_type: obzenflow_core::event::context::StageType::Transform,
+                policies: &policies,
+                telemetry: None,
+            },
+            EffectGuarantee::ExactlyOnceIdempotent,
+            ProtectedUnitOwner::Composite(StageKey::from("digest")),
+        )
+        .expect("a member materializes its part of the unit");
+        built.push(policies.breaker(&unit).expect("the unit holds one policy"));
+    }
+
+    assert!(Arc::ptr_eq(&built[0], &built[1]));
+}
+
+#[test]
+fn surface_label_sink_effect_returns_sink_delivery() {
+    use crate::monitoring::test_support::{flow_app, scrape, series, unit_labels};
+    let factory = effect_breaker();
+    let config = test_stage_config(factory.as_ref());
+    let policies = ControlPolicies::new();
+    let registry = Arc::new(ControlPolicyTelemetryRegistry::new());
+    materialize_unit(
+        factory.as_ref(),
+        &config,
+        UnitPolicies {
+            stage_type: obzenflow_core::event::context::StageType::Sink,
+            policies: &policies,
+            telemetry: Some(&registry),
+        },
+        EffectGuarantee::ExactlyOnceIdempotent,
+        ProtectedUnitOwner::Stage,
+    )
+    .expect("a sink materializes the breaker of its delivery");
+    let flow_id = obzenflow_core::FlowId::new();
+
+    let output = scrape(
+        Some(&registry),
+        flow_app(flow_id, &[(config.stage_id, config.name.as_str())]),
+    );
+
+    let delivery =
+        obzenflow_core::event::payloads::execution_payload::ControlSurface::SinkDelivery {
+            effect_type: "effect.retry".into(),
+        };
+    assert_eq!(
+        series(&output, "obzenflow_circuit_breaker_state"),
+        [format!(
+            "obzenflow_circuit_breaker_state{{{}}} 0",
+            unit_labels(flow_id, &config.name, Some(config.stage_id), &delivery)
+        )]
     );
 }

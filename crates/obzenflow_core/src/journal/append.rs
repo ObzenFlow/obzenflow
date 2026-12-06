@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! Inputs shared by individual and atomic-group appends.
+//! The `append` module holds the inputs of an individual append and of an atomic-group append.
 
 use crate::event::observability::ObservabilityContext;
 use crate::event::{CausalFrontier, JournalEvent};
@@ -41,23 +41,24 @@ impl<T: JournalEvent> Default for JournalCapture<T> {
     }
 }
 
-/// Causal evidence shared by a frame or supplied separately for each member.
+/// `AppendFrontiers` holds the causal evidence of an append, as one frontier for all the members
+/// of a frame or as one frontier for each member.
 pub enum AppendFrontiers {
-    Shared(CausalFrontier),
+    Frame(CausalFrontier),
     Members(Vec<CausalFrontier>),
 }
 
 impl AppendFrontiers {
     pub fn member(&self, index: usize) -> Result<&CausalFrontier, super::JournalError> {
         match self {
-            Self::Shared(frontier) => Ok(frontier),
+            Self::Frame(frontier) => Ok(frontier),
             Self::Members(members) => members.get(index).ok_or_else(Self::count_error),
         }
     }
 
     pub fn merge(&mut self, observed: &CausalFrontier) -> Result<(), super::JournalError> {
         match self {
-            Self::Shared(frontier) => frontier.merge(observed)?,
+            Self::Frame(frontier) => frontier.merge(observed)?,
             Self::Members(members) => {
                 for frontier in members {
                     frontier.merge(observed)?;
@@ -92,7 +93,7 @@ pub struct AppendOptions<T: JournalEvent> {
 impl<T: JournalEvent> AppendOptions<T> {
     pub fn new(frontier: CausalFrontier) -> Self {
         Self {
-            frontier: AppendFrontiers::Shared(frontier),
+            frontier: AppendFrontiers::Frame(frontier),
             capture: JournalCapture::default(),
         }
     }

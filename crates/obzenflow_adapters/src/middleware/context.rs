@@ -31,7 +31,6 @@ pub struct MiddlewareContext {
     /// suppression. Handler-level control middleware reads this to suppress side
     /// effects during deterministic replay reconstruction.
     execution_scope: MiddlewareExecutionScope,
-    effect_subject: Option<String>,
     input_holds: Option<InputHolds>,
 }
 
@@ -43,7 +42,6 @@ impl MiddlewareContext {
             recorder: Arc::new(NoObservations),
             slots: HashMap::new(),
             execution_scope: scope,
-            effect_subject: None,
             input_holds: None,
         }
     }
@@ -64,20 +62,7 @@ impl MiddlewareContext {
         self
     }
 
-    pub fn with_effect_subject(mut self, effect_type: &str) -> Self {
-        self.effect_subject = Some(effect_type.to_owned());
-        self
-    }
-
-    pub fn observe(&self, mut record: ObservationRecord) {
-        match &mut record {
-            ObservationRecord::CircuitBreakerSummary { effect_type, .. }
-            | ObservationRecord::RateLimiterActivity { effect_type, .. }
-            | ObservationRecord::RateLimiterUtilisation { effect_type, .. } => {
-                effect_type.clone_from(&self.effect_subject)
-            }
-            _ => {}
-        }
+    pub fn observe(&self, record: ObservationRecord) {
         if !self.execution_scope.is_deterministic_replay() {
             self.recorder.observe(record);
         }
@@ -208,6 +193,8 @@ mod tests {
             writer_id,
             CircuitBreakerOpenedEventParams {
                 unit: "stage".into(),
+                surface:
+                    obzenflow_core::event::payloads::execution_payload::ControlSurface::SourcePoll,
                 cooldown_ms: 5_000,
                 trigger: CircuitBreakerOpenTrigger::ConsecutiveFailures,
                 observed_calls: 10,

@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! Runtime-owned bootstrap settings shared across infra, DSL, adapters, and runtime.
+//! The `bootstrap` module holds the bootstrap settings that Runtime owns and that Infra, the DSL,
+//! the adapters and Runtime read.
 //!
 //! These values are resolved once by the hosting shell (typically `FlowApplication`)
 //! and then read by lower layers during flow build and execution.
@@ -57,7 +58,8 @@ pub struct ReplayBootstrap {
     pub stages: Vec<String>,
 }
 
-/// A resolved bootstrap snapshot shared across infra, DSL, adapters, and runtime.
+/// `BootstrapConfig` is a resolved bootstrap snapshot that Infra, the DSL, the adapters and
+/// Runtime read.
 ///
 /// These settings are resolved by the hosting shell (typically `FlowApplication`)
 /// and installed for the lifetime of a single run via [`install_bootstrap_config`].

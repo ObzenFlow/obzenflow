@@ -27,9 +27,6 @@ impl crate::middleware::EffectPolicy for RateLimiterMiddleware {
     }
 
     async fn admit(&self, ctx: &mut MiddlewareContext) -> crate::middleware::PolicyAdmission {
-        // FLOWIP-114o: shared with the source pacing path. Replay suppression at
-        // the effect boundary happens before `admit` is consulted, so this path
-        // carries no scope guard of its own.
         self.acquire_permit_async(ctx).await;
         crate::middleware::PolicyAdmission::Admit
     }
@@ -132,8 +129,6 @@ impl IngressBoundaryMiddleware for RateLimiterIngressPolicy {
     }
 
     fn on_ingress(&self, attempt: &IngressAttemptContext) -> IngressAdmissionDecision {
-        // FLOWIP-115d: charge one token per validation-accepted event so `/batch`
-        // cannot bypass the shared admission scope used by `/events`.
         match self.inner.try_admit_ingress(attempt.event_count) {
             None => IngressAdmissionDecision::Accept,
             Some(retry_after) => IngressAdmissionDecision::Reject {
@@ -282,6 +277,6 @@ mod tests {
 
         let stats = limiter.core.stats_for_test().lock().unwrap();
         assert_eq!(stats.delayed_total, 1);
-        assert!(stats.delay_seconds_total > 0.0);
+        assert!(stats.delay_ms_total > 0);
     }
 }

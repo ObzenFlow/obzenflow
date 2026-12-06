@@ -19,11 +19,10 @@ use super::ports::{
     StageLifecycleObserverContext, StatefulObserver, StatefulObserverContext,
 };
 
-/// A runtime-owned ordinary observer surface.
+/// `ObserverSurface` names a surface of an ordinary observer that Runtime owns.
 ///
-/// This closed vocabulary is shared with outer-layer diagnostics, while the
-/// runtime remains authoritative for whether a concrete stage target accepts a
-/// surface.
+/// Outer-layer diagnostics use the same closed set of surfaces. Runtime decides whether a stage
+/// target accepts a surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ObserverSurface {
     Handler,
@@ -165,9 +164,8 @@ impl ObserverBinding {
     /// subjects. Runtime dispatches only the matching subject product and gives
     /// the whole attachment one quarantine latch.
     ///
-    /// A caller that creates several bindings creates several sibling
-    /// attachments. Runtime does not infer shared attachment identity from
-    /// labels or `Arc` pointer identity.
+    /// Each binding that a caller creates is a sibling attachment. Runtime does not give two
+    /// bindings one attachment identity because they have the same label or the same `Arc`.
     pub fn effects(
         label: &'static str,
         subjects: Vec<(&'static str, Arc<dyn EffectObserver>)>,
@@ -384,10 +382,6 @@ impl<T: ?Sized> ObserverChild<T> {
     where
         F: FnOnce(&T),
     {
-        // Supported stage dispatch is serial for one materialised attachment.
-        // The atomic is shared by internal bundle clones as defensive one-way
-        // state; it cannot recall a call that an unsupported concurrent caller
-        // already advanced past this check.
         if self.quarantined.load(Ordering::Acquire) {
             return;
         }
@@ -434,8 +428,6 @@ impl<T: ?Sized> HardenedObserverPort<T> {
     ) where
         F: FnOnce(&T),
     {
-        // See `ObserverChild::invoke`: stage-local calls are serial, while the
-        // shared atomic defensively contains later calls through bundle clones.
         if self.quarantined.load(Ordering::Acquire) {
             return;
         }
@@ -600,9 +592,6 @@ struct EffectObserverChild {
 
 impl EffectObserverChild {
     fn invoke(&self, ctx: &EffectObserverContext<'_>) {
-        // All subject products belong to one logical stage attachment and
-        // share this declaration-wide latch. Supported effect dispatch is
-        // serial; the atomic also keeps internal bundle clones coherent.
         if self.quarantined.load(Ordering::Acquire) {
             return;
         }
@@ -1182,8 +1171,8 @@ mod tests {
         }
         let probe = Arc::new(Probe::default());
         let mut products = StageObserverBindings::default();
-        products.push(ObserverBinding::handler("shared", probe.clone()).unwrap());
-        products.push(ObserverBinding::effect("shared", "effect.a", probe.clone()).unwrap());
+        products.push(ObserverBinding::handler("attachment", probe.clone()).unwrap());
+        products.push(ObserverBinding::effect("attachment", "effect.a", probe.clone()).unwrap());
         let mut bindings = StageObserverBindings::default();
         bindings.extend_logical_attachment(products);
         let effects = [declared_effect("effect.a")];
@@ -1325,11 +1314,6 @@ mod tests {
     #[test]
     fn defensive_concurrent_calls_make_one_transition_and_post_race_calls_skip_child() {
         const WORKERS: usize = 8;
-
-        // Runtime stage dispatch is serial for one materialised attachment.
-        // This synthetic race proves only that defensive concurrent callers
-        // share one transition and warning. Calls already beyond the pre-check
-        // are allowed to finish; the serial post-race call must be skipped.
 
         let panics = Arc::new(PanicsOnce {
             calls: AtomicUsize::new(0),
@@ -1574,7 +1558,7 @@ mod tests {
     }
 
     #[test]
-    fn effect_declaration_shares_quarantine_across_subjects_but_not_siblings() {
+    fn effect_declaration_quarantines_every_subject() {
         let effects = [declared_effect("effect.a"), declared_effect("effect.b")];
         let grouped_b_calls = Arc::new(AtomicUsize::new(0));
         let sibling_calls = Arc::new(AtomicUsize::new(0));

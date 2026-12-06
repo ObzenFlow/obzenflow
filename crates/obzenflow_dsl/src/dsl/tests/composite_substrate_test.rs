@@ -132,14 +132,17 @@ mod tests {
             self: Box<Self>,
             config: obzenflow_runtime::pipeline::config::StageConfig,
             resources: obzenflow_runtime::stages::StageResources,
-            control_observers: std::sync::Arc<
-                obzenflow_adapters::middleware::control::ControlMiddlewareAggregator,
+            policies: std::sync::Arc<obzenflow_adapters::middleware::control::ControlPolicies>,
+            telemetry: Option<
+                std::sync::Arc<
+                    obzenflow_adapters::middleware::control::ControlPolicyTelemetryRegistry,
+                >,
             >,
         ) -> crate::dsl::StageCreationResult<
             obzenflow_runtime::stages::common::stage_handle::BoxedStageHandle,
         > {
             Box::new(self.inner)
-                .create_handle(config, resources, control_observers)
+                .create_handle(config, resources, policies, telemetry)
                 .await
         }
     }

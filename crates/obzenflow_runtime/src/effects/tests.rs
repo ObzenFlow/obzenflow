@@ -6049,7 +6049,7 @@ async fn binding_mismatches_leave_terminal_and_in_doubt_archives_untouched() {
 }
 
 #[tokio::test]
-async fn concurrent_fan_out_shares_resolver_verdict_but_not_fatal_latches() {
+async fn resolver_concurrent_fan_out_resolves_once() {
     let resolver_calls = Arc::new(AtomicUsize::new(0));
     let port_calls = Arc::new(AtomicUsize::new(0));
     let binding = deferred_named_affine_binding(81, resolver_calls.clone(), port_calls.clone());
@@ -6060,9 +6060,9 @@ async fn concurrent_fan_out_shares_resolver_verdict_but_not_fatal_latches() {
         Arc::new(AtomicUsize::new(0)),
     );
 
-    let shared_flow = FlowId::new();
-    let shared_stage = StageId::new();
-    let parent = parent_envelope(WriterId::from(shared_stage));
+    let fan_out_flow = FlowId::new();
+    let fan_out_stage = StageId::new();
+    let parent = parent_envelope(WriterId::from(fan_out_stage));
     let make_context =
         |position: u64, journal: Arc<MemoryJournal<ChainEvent>>, ports: EffectPortRegistry| {
             let mut context = named_affine_invocation_context_with_mode(
@@ -6073,17 +6073,17 @@ async fn concurrent_fan_out_shares_resolver_verdict_but_not_fatal_latches() {
                 ports,
                 &binding,
             );
-            stage_mut(&mut context).flow_id = shared_flow;
-            stage_mut(&mut context).stage_id = shared_stage;
+            stage_mut(&mut context).flow_id = fan_out_flow;
+            stage_mut(&mut context).stage_id = fan_out_stage;
             stage_mut(&mut context).stage_key = "fan_out_consumer".to_string();
-            stage_mut(&mut context).writer_id = WriterId::from(shared_stage);
+            stage_mut(&mut context).writer_id = WriterId::from(fan_out_stage);
             context.input_seq = StageInputPosition(position);
             context
         };
 
-    let first_journal = Arc::new(MemoryJournal::new(JournalOwner::stage(shared_stage)));
-    let second_journal = Arc::new(MemoryJournal::new(JournalOwner::stage(shared_stage)));
-    let fault_journal = Arc::new(MemoryJournal::new(JournalOwner::stage(shared_stage)));
+    let first_journal = Arc::new(MemoryJournal::new(JournalOwner::stage(fan_out_stage)));
+    let second_journal = Arc::new(MemoryJournal::new(JournalOwner::stage(fan_out_stage)));
+    let fault_journal = Arc::new(MemoryJournal::new(JournalOwner::stage(fan_out_stage)));
     let mut first = EffectsCore::new(make_context(1, first_journal.clone(), run_registry.clone()));
     let mut second = EffectsCore::new(make_context(
         2,
@@ -6185,7 +6185,7 @@ async fn rebuilt_named_binding_replays_by_evidence_and_changed_evidence_rejects(
     // descriptor and authorise strict replay without a registration.
     let replay_calls = Arc::new(AtomicUsize::new(0));
     let rebuilt_binding = zero_slot_named_binding(7);
-    assert!(!live_binding.shares_construction_family(&rebuilt_binding));
+    assert!(!live_binding.same_construction_family(&rebuilt_binding));
     let replay_journal = Arc::new(MemoryJournal::new(JournalOwner::stage(StageId::new())));
     let mut replay = EffectsCore::new(zero_slot_named_invocation_context_with_mode(
         replay_journal,
@@ -6206,9 +6206,6 @@ async fn rebuilt_named_binding_replays_by_evidence_and_changed_evidence_rejects(
     assert_eq!(replay_output, live_output);
     assert_eq!(replay_calls.load(Ordering::SeqCst), 0);
 
-    // Changing only evidence changes the durable descriptor. Declaration and
-    // invocation still share their new family, so rejection is a replay
-    // descriptor mismatch, before any live authority can be consulted.
     let changed_calls = Arc::new(AtomicUsize::new(0));
     let changed_binding = zero_slot_named_binding(8);
     let changed_journal = Arc::new(MemoryJournal::new(JournalOwner::stage(StageId::new())));
@@ -7301,6 +7298,10 @@ impl EffectBoundary for InvariantEvidenceBoundary {
                 CircuitBreakerAttemptSettledEventParams {
                     member_cursors: Vec::new(),
                     unit: "effectful".into(),
+                    surface:
+                        obzenflow_core::event::payloads::execution_payload::ControlSurface::Effect {
+                            effect_type: "test.effect".into(),
+                        },
                     cursor: identity.first.cursor.clone(),
                     attempt,
                     health_classification: CircuitBreakerHealthClassification::Ignored,
@@ -7676,7 +7677,7 @@ async fn recovery_abandonment_names_the_archived_attempt_and_replays_without_a_b
     let recovery_parent = parent_envelope(WriterId::from(stage_id));
     assert_ne!(
         parent.envelope.provenance.event.id, recovery_parent.envelope.provenance.event.id,
-        "the recovery invocation must not accidentally share the archived input identity"
+        "the recovery invocation and the archived input must have different identities"
     );
 
     let recovery_journal = Arc::new(MemoryJournal::new(JournalOwner::stage(stage_id)));

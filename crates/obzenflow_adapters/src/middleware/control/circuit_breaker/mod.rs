@@ -15,7 +15,8 @@ use crate::middleware::{
 use obzenflow_core::event::chain_event::ChainEvent;
 use obzenflow_core::event::observability::ObservationRecord;
 use obzenflow_core::event::payloads::execution_payload::{
-    CircuitBreakerFact, CircuitBreakerOpenTrigger, CircuitBreakerRejectionReason, ExecutionPayload,
+    CircuitBreakerFact, CircuitBreakerOpenTrigger, CircuitBreakerRejectionReason,
+    CircuitState as RecordedCircuitState, ControlSurface, ExecutionPayload,
 };
 use obzenflow_core::event::status::processing_status::{ErrorKind, ProcessingStatus};
 use obzenflow_core::event::{
@@ -23,7 +24,6 @@ use obzenflow_core::event::{
     RetryDisposition,
 };
 use obzenflow_core::{StageId, StageKey, WriterId};
-use obzenflow_runtime::control_plane::cb_state;
 use obzenflow_runtime::effects::EffectError;
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -54,6 +54,7 @@ pub use retry::{retry, OnRefusal, Retry};
 use classifier::FailureClassificationClassifier;
 pub(in crate::middleware::control) use config::CircuitBreakerFailureMode;
 use hook_adapters::{SourceAdmit, SourceOutcome, SourceProbeGuard};
+pub(crate) use state::CircuitBreakerStateView;
 use state::CircuitState;
 pub(in crate::middleware::control) use window::FailureWindow;
 use window::{CallSample, FailureWindowState};
@@ -137,10 +138,12 @@ impl CircuitBreakerOpenEvidence {
     fn into_event_params(
         self,
         unit: StageKey,
+        surface: ControlSurface,
         cooldown: Duration,
     ) -> CircuitBreakerOpenedEventParams {
         CircuitBreakerOpenedEventParams {
             unit,
+            surface,
             cooldown_ms: cooldown.as_millis().min(u64::MAX as u128) as u64,
             trigger: self.trigger,
             observed_calls: self.observed_calls,
@@ -267,9 +270,6 @@ pub(crate) struct CircuitBreakerMiddleware {
     probe_gate: Arc<Mutex<()>>,
     /// Monotonic epoch for half-open probe outcomes.
     probe_generation: Arc<AtomicU64>,
-    /// Serialises breaker transitions with recovery admission/continuation
-    /// checks. This makes the open epoch and state one logical snapshot for
-    /// effect recovery without changing the externally shared state view.
     effect_recovery_state_gate: Arc<Mutex<()>>,
     /// Monotonic count of successful transitions into Open. Recovery sessions
     /// capture the value at initial admission and reject any later physical
@@ -281,29 +281,120 @@ pub(crate) struct CircuitBreakerMiddleware {
     source_pending_probe: Arc<Mutex<Option<u64>>>,
     /// Statistics for periodic summaries
     stats: Arc<Mutex<CircuitBreakerStats>>,
-    /// When the last state change occurred
-    last_state_change: Arc<Mutex<Instant>>,
-    // ---- Cumulative circuit breaker metrics (FLOWIP-059a-2) ----
+    clock: Arc<Mutex<BreakerClock>>,
+    _handle: Option<BreakerHandle>,
     requests_total: Arc<AtomicU64>,
     successes_total: Arc<AtomicU64>,
     failures_total: Arc<AtomicU64>,
     slow_total: Arc<AtomicU64>,
     rejections_total: Arc<AtomicU64>,
     opened_total: Arc<AtomicU64>,
-    time_in_closed: Arc<Mutex<Duration>>,
-    time_in_open: Arc<Mutex<Duration>>,
-    time_in_half_open: Arc<Mutex<Duration>>,
     /// Writer identity used for durable observability/control events.
     ///
     /// This must match the stage's writer_id so vector-clock watermarks and
     /// stage attribution remain correct in downstream consumers.
     writer_id: WriterId,
     unit: StageKey,
+    surface: ControlSurface,
     /// Optional typed failure-only health override.
     failure_classification_classifier: Option<FailureClassificationClassifier>,
     /// Policy controlling behaviour while the circuit is HalfOpen.
     half_open_policy: HalfOpenPolicy,
     rate_limited_counts_as_failure: bool,
+    #[cfg(test)]
+    transition_gate: Arc<Mutex<Option<Arc<std::sync::Barrier>>>>,
+}
+
+#[derive(Debug)]
+struct BreakerClock {
+    state: CircuitState,
+    changed_at: Instant,
+    time_in: [Duration; 3],
+    handles: usize,
+    stopped_at: Option<Instant>,
+}
+
+impl BreakerClock {
+    fn new(now: Instant) -> Self {
+        Self {
+            state: CircuitState::Closed,
+            changed_at: now,
+            time_in: [Duration::ZERO; 3],
+            handles: 0,
+            stopped_at: None,
+        }
+    }
+
+    fn end(&self, now: Instant) -> Instant {
+        self.stopped_at.map_or(now, |stopped| stopped.min(now))
+    }
+
+    fn change(&mut self, to: CircuitState, now: Instant) -> Duration {
+        let end = self.end(now);
+        let elapsed = end.saturating_duration_since(self.changed_at);
+        self.time_in[self.state as usize] += elapsed;
+        self.state = to;
+        self.changed_at = end;
+        elapsed
+    }
+
+    fn times(&self, now: Instant) -> [Duration; 3] {
+        let mut times = self.time_in;
+        times[self.state as usize] += self.end(now).saturating_duration_since(self.changed_at);
+        times
+    }
+}
+
+#[derive(Debug)]
+struct BreakerHandle {
+    clock: Arc<Mutex<BreakerClock>>,
+}
+
+impl BreakerHandle {
+    fn new(clock: Arc<Mutex<BreakerClock>>) -> Self {
+        {
+            let mut record = clock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(stopped) = record.stopped_at.take() {
+                let state = record.state;
+                let elapsed = stopped.saturating_duration_since(record.changed_at);
+                record.time_in[state as usize] += elapsed;
+                record.changed_at = Instant::now();
+            }
+            record.handles += 1;
+        }
+        Self { clock }
+    }
+}
+
+impl Drop for BreakerHandle {
+    fn drop(&mut self) {
+        let mut record = self
+            .clock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        record.handles = record.handles.saturating_sub(1);
+        if record.handles == 0 && record.stopped_at.is_none() {
+            record.stopped_at = Some(Instant::now());
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct BreakerSample {
+    pub(crate) state: RecordedCircuitState,
+    pub(crate) requests_total: u64,
+    pub(crate) successes_total: u64,
+    pub(crate) failures_total: u64,
+    pub(crate) slow_total: u64,
+    pub(crate) rejections_total: u64,
+    pub(crate) opened_total: u64,
+    pub(crate) consecutive_failures: u64,
+    pub(crate) rejection_rate: f64,
+    pub(crate) time_in_closed_seconds: f64,
+    pub(crate) time_in_open_seconds: f64,
+    pub(crate) time_in_half_open_seconds: f64,
 }
 
 #[derive(Debug)]
@@ -332,7 +423,7 @@ impl CircuitBreakerMiddleware {
             Duration::from_secs(60),
             None,
             StageKey::from("breaker"),
-            None,
+            ControlSurface::SourcePoll,
         )
     }
 
@@ -341,8 +432,9 @@ impl CircuitBreakerMiddleware {
         cooldown: Duration,
         stage_id: StageId,
         unit: StageKey,
+        surface: ControlSurface,
     ) -> Self {
-        Self::construct(threshold, cooldown, Some(stage_id), unit, None)
+        Self::construct(threshold, cooldown, Some(stage_id), unit, surface)
     }
 
     pub(in crate::middleware::control) fn handle_for(&self, stage_id: StageId) -> Self {
@@ -365,21 +457,22 @@ impl CircuitBreakerMiddleware {
             effect_recovery_open_epoch: self.effect_recovery_open_epoch.clone(),
             source_pending_probe: self.source_pending_probe.clone(),
             stats: self.stats.clone(),
-            last_state_change: self.last_state_change.clone(),
+            clock: self.clock.clone(),
+            _handle: Some(BreakerHandle::new(self.clock.clone())),
             requests_total: self.requests_total.clone(),
             successes_total: self.successes_total.clone(),
             failures_total: self.failures_total.clone(),
             slow_total: self.slow_total.clone(),
             rejections_total: self.rejections_total.clone(),
             opened_total: self.opened_total.clone(),
-            time_in_closed: self.time_in_closed.clone(),
-            time_in_open: self.time_in_open.clone(),
-            time_in_half_open: self.time_in_half_open.clone(),
             writer_id: WriterId::from(stage_id),
             unit: self.unit.clone(),
+            surface: self.surface.clone(),
             failure_classification_classifier: self.failure_classification_classifier.clone(),
             half_open_policy: self.half_open_policy.clone(),
             rate_limited_counts_as_failure: self.rate_limited_counts_as_failure,
+            #[cfg(test)]
+            transition_gate: self.transition_gate.clone(),
         }
     }
 
@@ -388,7 +481,7 @@ impl CircuitBreakerMiddleware {
         cooldown: Duration,
         stage_id: Option<StageId>,
         unit: StageKey,
-        shared_state: Option<Arc<AtomicU8>>,
+        surface: ControlSurface,
     ) -> Self {
         debug_assert!(
             threshold > 0 && threshold <= u32::MAX as usize,
@@ -398,7 +491,7 @@ impl CircuitBreakerMiddleware {
             .expect("CircuitBreaker threshold must be greater than zero");
         let failure_mode = CircuitBreakerFailureMode::Consecutive { max_failures };
         Self {
-            state: shared_state.unwrap_or_else(|| Arc::new(AtomicU8::new(cb_state::CLOSED))),
+            state: Arc::new(AtomicU8::new(CircuitState::Closed as u8)),
             success_count: Arc::new(AtomicUsize::new(0)),
             failure_count: Arc::new(AtomicUsize::new(0)),
             failure_mode,
@@ -420,28 +513,82 @@ impl CircuitBreakerMiddleware {
                 requests_rejected: 0,
                 last_summary: Instant::now(),
             })),
-            last_state_change: Arc::new(Mutex::new(Instant::now())),
+            clock: Arc::new(Mutex::new(BreakerClock::new(Instant::now()))),
+            _handle: None,
             requests_total: Arc::new(AtomicU64::new(0)),
             successes_total: Arc::new(AtomicU64::new(0)),
             failures_total: Arc::new(AtomicU64::new(0)),
             slow_total: Arc::new(AtomicU64::new(0)),
             rejections_total: Arc::new(AtomicU64::new(0)),
             opened_total: Arc::new(AtomicU64::new(0)),
-            time_in_closed: Arc::new(Mutex::new(Duration::from_secs(0))),
-            time_in_open: Arc::new(Mutex::new(Duration::from_secs(0))),
-            time_in_half_open: Arc::new(Mutex::new(Duration::from_secs(0))),
             writer_id: stage_id
                 .map(WriterId::from)
                 .unwrap_or_else(|| WriterId::from(StageId::new())),
             unit,
+            surface,
             failure_classification_classifier: None,
             half_open_policy: HalfOpenPolicy::default(),
             rate_limited_counts_as_failure: false,
+            #[cfg(test)]
+            transition_gate: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    #[cfg(test)]
+    fn pause_mid_transition(&self) {
+        let gate = self
+            .transition_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(gate) = gate {
+            gate.wait();
+            gate.wait();
         }
     }
 
     pub(in crate::middleware::control) fn unit(&self) -> &StageKey {
         &self.unit
+    }
+
+    pub(in crate::middleware::control) fn surface(&self) -> &ControlSurface {
+        &self.surface
+    }
+
+    pub(crate) fn state_view(&self) -> CircuitBreakerStateView {
+        CircuitBreakerStateView {
+            state: self.state.clone(),
+        }
+    }
+
+    pub(crate) fn sample(&self) -> Option<BreakerSample> {
+        let clock = self.clock.try_lock().ok()?;
+        let times = clock.times(Instant::now());
+        let state = clock.state;
+        drop(clock);
+        let rejection_rate = {
+            let stats = self.stats.try_lock().ok()?;
+            let observed = stats.requests_processed + stats.requests_rejected;
+            if observed > 0 {
+                stats.requests_rejected as f64 / observed as f64
+            } else {
+                0.0
+            }
+        };
+        Some(BreakerSample {
+            state: state.into(),
+            requests_total: self.requests_total.load(Ordering::Relaxed),
+            successes_total: self.successes_total.load(Ordering::Relaxed),
+            failures_total: self.failures_total.load(Ordering::Relaxed),
+            slow_total: self.slow_total.load(Ordering::Relaxed),
+            rejections_total: self.rejections_total.load(Ordering::Relaxed),
+            opened_total: self.opened_total.load(Ordering::Relaxed),
+            consecutive_failures: self.failure_count.load(Ordering::SeqCst) as u64,
+            rejection_rate,
+            time_in_closed_seconds: times[CircuitState::Closed as usize].as_secs_f64(),
+            time_in_open_seconds: times[CircuitState::Open as usize].as_secs_f64(),
+            time_in_half_open_seconds: times[CircuitState::HalfOpen as usize].as_secs_f64(),
+        })
     }
 
     pub(in crate::middleware::control) fn needs_probe(&self) -> bool {
@@ -829,33 +976,17 @@ impl CircuitBreakerMiddleware {
             return (false, None);
         }
 
-        // Accumulate time-in-state for the state we're leaving and advance the transition timer.
-        let now = Instant::now();
-        let elapsed_in_old_state = if let Ok(mut last) = self.last_state_change.lock() {
-            let elapsed = now.duration_since(*last);
-            *last = now;
-            elapsed
-        } else {
-            Duration::from_secs(0)
+        #[cfg(test)]
+        self.pause_mid_transition();
+        let (now, elapsed_in_old_state) = {
+            let mut clock = self
+                .clock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now = Instant::now();
+            let elapsed = clock.change(new_state, now);
+            (now, elapsed)
         };
-
-        match old_state {
-            CircuitState::Closed => {
-                if let Ok(mut total) = self.time_in_closed.lock() {
-                    *total += elapsed_in_old_state;
-                }
-            }
-            CircuitState::Open => {
-                if let Ok(mut total) = self.time_in_open.lock() {
-                    *total += elapsed_in_old_state;
-                }
-            }
-            CircuitState::HalfOpen => {
-                if let Ok(mut total) = self.time_in_half_open.lock() {
-                    *total += elapsed_in_old_state;
-                }
-            }
-        }
 
         let mut open_period = self.cooldown;
         match new_state {
@@ -904,13 +1035,18 @@ impl CircuitBreakerMiddleware {
                     .expect("every transition into Open must carry decision-point evidence");
                 ChainEventFactory::circuit_breaker_opened(
                     self.writer_id,
-                    evidence.into_event_params(self.unit.clone(), open_period),
+                    evidence.into_event_params(
+                        self.unit.clone(),
+                        self.surface.clone(),
+                        open_period,
+                    ),
                 )
             }
             (CircuitState::Open, CircuitState::HalfOpen) => ChainEventFactory::execution_event(
                 self.writer_id,
                 ExecutionPayload::CircuitBreaker(CircuitBreakerFact::HalfOpen {
                     unit: self.unit.clone(),
+                    surface: self.surface.clone(),
                     test_request_count: 0,
                 }),
             ),
@@ -922,6 +1058,7 @@ impl CircuitBreakerMiddleware {
                     self.writer_id,
                     ExecutionPayload::CircuitBreaker(CircuitBreakerFact::Closed {
                         unit: self.unit.clone(),
+                        surface: self.surface.clone(),
                         success_count,
                         recovery_duration_ms,
                     }),
@@ -931,6 +1068,7 @@ impl CircuitBreakerMiddleware {
                 self.writer_id,
                 ExecutionPayload::CircuitBreaker(CircuitBreakerFact::StateChanged {
                     unit: self.unit.clone(),
+                    surface: self.surface.clone(),
                     from_state: old_state.into(),
                     to_state: new_state.into(),
                     timestamp: SystemTime::now()
@@ -1076,8 +1214,6 @@ impl CircuitBreakerMiddleware {
         }
     }
 
-    /// Reserve a half-open probe slot via the shared CAS loop, or back off
-    /// briefly when all slots are in use.
     fn source_reserve_probe(&self, event: Option<ChainEvent>) -> SourceAdmit {
         let _probe_gate = self
             .probe_gate
@@ -1234,32 +1370,15 @@ impl CircuitBreakerMiddleware {
     }
 
     fn maybe_emit_summary(&self, ctx: &mut MiddlewareContext) {
-        let mut stats = match self.stats.try_lock() {
-            Ok(stats) => stats,
-            Err(_) => {
-                // Skip this optional summary if stats are busy or poisoned.
-                return;
-            }
+        let Ok(mut stats) = self.stats.try_lock() else {
+            return;
         };
-
-        // Emit summary every 10 seconds or every 1000 requests
         let should_emit = stats.last_summary.elapsed() >= Duration::from_secs(10)
             || stats.requests_processed + stats.requests_rejected >= 1000;
-
         if should_emit {
-            let Some((time_in_closed_seconds, time_in_open_seconds, time_in_half_open_seconds)) =
-                self.time_in_state_seconds_total()
-            else {
-                return;
-            };
-            let successes_total = self.successes_total.load(Ordering::Relaxed);
-            let failures_total = self.failures_total.load(Ordering::Relaxed);
-            let opened_total = self.opened_total.load(Ordering::Relaxed);
-
-            // Emit a circuit breaker summary event
             ctx.observe(ObservationRecord::CircuitBreakerSummary {
                 unit: self.unit.clone(),
-                effect_type: None,
+                surface: self.surface.clone(),
                 window_duration_s: stats.last_summary.elapsed().as_secs(),
                 requests_processed: stats.requests_processed,
                 requests_rejected: stats.requests_rejected,
@@ -1271,50 +1390,11 @@ impl CircuitBreakerMiddleware {
                 } else {
                     0.0
                 },
-                successes_total,
-                failures_total,
-                opened_total,
-                time_in_closed_seconds,
-                time_in_open_seconds,
-                time_in_half_open_seconds,
             });
-
-            // Reset stats
             stats.requests_processed = 0;
             stats.requests_rejected = 0;
             stats.last_summary = Instant::now();
         }
-    }
-
-    fn time_in_state_seconds_total(&self) -> Option<(f64, f64, f64)> {
-        // Skip this optional summary if a lock is busy or poisoned.
-        // Copy each duration and release its lock before reading the next.
-        let mut closed_duration = match self.time_in_closed.try_lock() {
-            Ok(duration) => *duration,
-            Err(_) => return None,
-        };
-        let mut open_duration = match self.time_in_open.try_lock() {
-            Ok(duration) => *duration,
-            Err(_) => return None,
-        };
-        let mut half_open_duration = match self.time_in_half_open.try_lock() {
-            Ok(duration) => *duration,
-            Err(_) => return None,
-        };
-        let elapsed_current = match self.last_state_change.try_lock() {
-            Ok(last_change) => last_change.elapsed(),
-            Err(_) => return None,
-        };
-        match self.current_state() {
-            CircuitState::Closed => closed_duration += elapsed_current,
-            CircuitState::Open => open_duration += elapsed_current,
-            CircuitState::HalfOpen => half_open_duration += elapsed_current,
-        }
-        Some((
-            closed_duration.as_secs_f64(),
-            open_duration.as_secs_f64(),
-            half_open_duration.as_secs_f64(),
-        ))
     }
 }
 
@@ -1613,7 +1693,9 @@ mod tests {
     #[test]
     fn open_effect_path_returns_a_stable_framework_rejection() {
         let breaker = CircuitBreakerMiddleware::new(1);
-        breaker.state.store(cb_state::OPEN, Ordering::SeqCst);
+        breaker
+            .state
+            .store(CircuitState::Open as u8, Ordering::SeqCst);
         *breaker.opened_at.lock().unwrap() = Some(Instant::now());
         let mut ctx = MiddlewareContext::with_scope(MiddlewareExecutionScope::LiveEffectBoundary);
 
@@ -1627,7 +1709,9 @@ mod tests {
     #[test]
     fn busy_half_open_probe_returns_a_stable_framework_rejection() {
         let breaker = CircuitBreakerMiddleware::new(1);
-        breaker.state.store(cb_state::HALF_OPEN, Ordering::SeqCst);
+        breaker
+            .state
+            .store(CircuitState::HalfOpen as u8, Ordering::SeqCst);
         let mut first = MiddlewareContext::with_scope(MiddlewareExecutionScope::LiveEffectBoundary);
         let mut second =
             MiddlewareContext::with_scope(MiddlewareExecutionScope::LiveEffectBoundary);
@@ -1673,6 +1757,7 @@ mod tests {
             Duration::from_millis(10),
             StageId::new(),
             StageKey::from("breaker"),
+            ControlSurface::SourcePoll,
         );
         breaker.open_for_curve = OpenForCurve::Exponential {
             multiplier: 2.0,
@@ -1770,7 +1855,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn handle_shares_grown_period() {
+    async fn handle_returns_grown_period() {
         let breaker = growing_breaker();
         let member = breaker.handle_for(StageId::new());
         settle(&breaker, FailureClassification::TransientFailure);
@@ -1867,5 +1952,425 @@ mod tests {
             FailureClassification::Ignored
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    mod scrape {
+        use super::*;
+        use crate::middleware::control::{
+            ControlPolicies, ControlPolicyTelemetryRegistry, PendingControlRegistration,
+        };
+        use crate::monitoring::test_support::{flow_app, scrape, series, unit_labels, value};
+        use obzenflow_core::event::payloads::execution_payload::CircuitBreakerHealthClassification;
+        use obzenflow_core::event::provenance::CircuitBreakerAccounting;
+        use obzenflow_core::metrics::{ControlUnit, ControlUnitOwner};
+        use obzenflow_core::FlowId;
+        use std::sync::Barrier;
+
+        const TIME_IN_STATE: &str = "obzenflow_circuit_breaker_time_in_state_seconds_total";
+
+        fn payment() -> ControlSurface {
+            ControlSurface::Effect {
+                effect_type: "payment.authorize".into(),
+            }
+        }
+
+        fn chat_completion() -> ControlSurface {
+            ControlSurface::Effect {
+                effect_type: "obzenflow.ai.chat_completion".into(),
+            }
+        }
+
+        fn stage_unit(stage: StageId) -> ControlUnit {
+            ControlUnit {
+                owner: ControlUnitOwner::Stage(stage),
+                surface: payment(),
+            }
+        }
+
+        fn digest_unit() -> ControlUnit {
+            ControlUnit {
+                owner: ControlUnitOwner::Composite(StageKey::from("digest")),
+                surface: chat_completion(),
+            }
+        }
+
+        fn unit_breaker(unit: &ControlUnit, threshold: usize) -> CircuitBreakerMiddleware {
+            CircuitBreakerMiddleware::with_cooldown_for_stage(
+                threshold,
+                Duration::from_secs(1),
+                StageId::new(),
+                StageKey::from("unit"),
+                unit.surface.clone(),
+            )
+        }
+
+        struct Registered {
+            _policies: ControlPolicies,
+            registry: Arc<ControlPolicyTelemetryRegistry>,
+            policy: Arc<CircuitBreakerMiddleware>,
+        }
+
+        fn registered(unit: &ControlUnit, breaker: CircuitBreakerMiddleware) -> Registered {
+            let policies = ControlPolicies::new();
+            let registry = Arc::new(ControlPolicyTelemetryRegistry::new());
+            let policy = Arc::new(breaker);
+            policies
+                .commit_batch(
+                    vec![PendingControlRegistration::CircuitBreaker {
+                        unit: unit.clone(),
+                        policy: policy.clone(),
+                    }],
+                    Some(&registry),
+                )
+                .expect("one unit registers");
+            Registered {
+                _policies: policies,
+                registry,
+                policy,
+            }
+        }
+
+        fn line(family: &str, labels: &str, value: impl std::fmt::Display) -> String {
+            format!("{family}{{{labels}}} {value}")
+        }
+
+        fn times_in_state(output: &str) -> Vec<f64> {
+            series(output, TIME_IN_STATE)
+                .into_iter()
+                .map(value)
+                .collect()
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn breaker_probe_in_flight_returns_half_open() {
+            let (flow_id, stage) = (FlowId::new(), StageId::new());
+            let unit = stage_unit(stage);
+            let control = registered(&unit, unit_breaker(&unit, 1));
+            let breaker = control.policy.handle_for(stage);
+            settle(&breaker, FailureClassification::TransientFailure);
+            tokio::time::advance(Duration::from_secs(1)).await;
+            let mut probe =
+                MiddlewareContext::with_scope(MiddlewareExecutionScope::LiveEffectBoundary);
+            let epoch = breaker.effect_precheck(&mut probe, None).unwrap();
+            assert!(matches!(
+                breaker.effect_admit(&mut probe, EffectAdmissionFence::new(epoch, epoch)),
+                crate::middleware::PolicyAdmission::Admit
+            ));
+
+            let output = scrape(
+                Some(&control.registry),
+                flow_app(flow_id, &[(stage, "authorize_payment")]),
+            );
+
+            assert_eq!(
+                series(&output, "obzenflow_circuit_breaker_state"),
+                [line(
+                    "obzenflow_circuit_breaker_state",
+                    &unit_labels(flow_id, "authorize_payment", Some(stage), &payment()),
+                    0.5
+                )]
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn registry_completed_stage_returns_final_totals() {
+            let (flow_id, stage) = (FlowId::new(), StageId::new());
+            let unit = stage_unit(stage);
+            let control = registered(&unit, unit_breaker(&unit, 3));
+            let breaker = control.policy.handle_for(stage);
+            settle(&breaker, FailureClassification::Success);
+            settle(&breaker, FailureClassification::TransientFailure);
+            tokio::time::advance(Duration::from_secs(5)).await;
+            drop(breaker);
+            let app = flow_app(flow_id, &[(stage, "authorize_payment")]);
+
+            let first = scrape(Some(&control.registry), app.clone());
+            tokio::time::advance(Duration::from_secs(5)).await;
+            let second = scrape(Some(&control.registry), app);
+
+            assert_eq!(first, second);
+            let labels = unit_labels(flow_id, "authorize_payment", Some(stage), &payment());
+            assert_eq!(
+                series(&second, "obzenflow_circuit_breaker_requests_total"),
+                [line("obzenflow_circuit_breaker_requests_total", &labels, 2)]
+            );
+            assert_eq!(
+                series(&second, TIME_IN_STATE),
+                [
+                    line(TIME_IN_STATE, &format!("{labels},state=\"closed\""), 5),
+                    line(TIME_IN_STATE, &format!("{labels},state=\"open\""), 0),
+                    line(TIME_IN_STATE, &format!("{labels},state=\"half_open\""), 0),
+                ]
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn composite_member_handle_held_advances_time() {
+            let (flow_id, map, reduce) = (FlowId::new(), StageId::new(), StageId::new());
+            let unit = digest_unit();
+            let control = registered(&unit, unit_breaker(&unit, 3));
+            let map_handle = control.policy.handle_for(map);
+            let reduce_handle = control.policy.handle_for(reduce);
+            let app = flow_app(flow_id, &[(map, "digest__map"), (reduce, "digest__reduce")]);
+            tokio::time::advance(Duration::from_secs(5)).await;
+            drop(map_handle);
+
+            let first = scrape(Some(&control.registry), app.clone());
+            tokio::time::advance(Duration::from_secs(5)).await;
+            let second = scrape(Some(&control.registry), app);
+
+            let closed = format!(
+                "{},state=\"closed\"",
+                unit_labels(flow_id, "digest", None, &chat_completion())
+            );
+            assert_eq!(
+                series(&first, TIME_IN_STATE)[0],
+                line(TIME_IN_STATE, &closed, 5)
+            );
+            assert_eq!(
+                series(&second, TIME_IN_STATE)[0],
+                line(TIME_IN_STATE, &closed, 10)
+            );
+            drop(reduce_handle);
+        }
+
+        #[test]
+        fn opened_total_reproduced_facts_adds_registry() {
+            let (flow_id, stage) = (FlowId::new(), StageId::new());
+            let unit = stage_unit(stage);
+            let control = registered(&unit, unit_breaker(&unit, 1));
+            settle(
+                &control.policy.handle_for(stage),
+                FailureClassification::TransientFailure,
+            );
+            let mut app = flow_app(flow_id, &[(stage, "authorize_payment")]);
+            app.circuit_breaker_metrics.insert(
+                unit,
+                CircuitBreakerAccounting {
+                    opened_total: 2,
+                    calls_by_health: [(CircuitBreakerHealthClassification::TransientFailure, 2)]
+                        .into(),
+                    slow_total: 0,
+                },
+            );
+
+            let output = scrape(Some(&control.registry), app);
+
+            let labels = unit_labels(flow_id, "authorize_payment", Some(stage), &payment());
+            assert_eq!(
+                series(&output, "obzenflow_circuit_breaker_opened_total"),
+                [line("obzenflow_circuit_breaker_opened_total", &labels, 3)]
+            );
+            assert_eq!(
+                series(&output, "obzenflow_circuit_breaker_failures_total"),
+                [line("obzenflow_circuit_breaker_failures_total", &labels, 3)]
+            );
+        }
+
+        #[test]
+        fn composite_mixed_members_returns_one_total() {
+            let (flow_id, map, reduce) = (FlowId::new(), StageId::new(), StageId::new());
+            let unit = digest_unit();
+            let control = registered(&unit, unit_breaker(&unit, 1));
+            let _map_handle = control.policy.handle_for(map);
+            settle(
+                &control.policy.handle_for(reduce),
+                FailureClassification::TransientFailure,
+            );
+            let mut app = flow_app(flow_id, &[(map, "digest__map"), (reduce, "digest__reduce")]);
+            app.circuit_breaker_metrics.insert(
+                unit,
+                CircuitBreakerAccounting {
+                    opened_total: 2,
+                    ..Default::default()
+                },
+            );
+
+            let output = scrape(Some(&control.registry), app);
+
+            assert_eq!(
+                series(&output, "obzenflow_circuit_breaker_opened_total"),
+                [line(
+                    "obzenflow_circuit_breaker_opened_total",
+                    &unit_labels(flow_id, "digest", None, &chat_completion()),
+                    3
+                )]
+            );
+        }
+
+        #[test]
+        fn opened_total_skipped_sample_omits_series() {
+            let (flow_id, stage) = (FlowId::new(), StageId::new());
+            let unit = stage_unit(stage);
+            let control = registered(&unit, unit_breaker(&unit, 1));
+            let mut app = flow_app(flow_id, &[(stage, "authorize_payment")]);
+            app.circuit_breaker_state
+                .insert(unit.clone(), RecordedCircuitState::Open);
+            app.circuit_breaker_metrics.insert(
+                unit,
+                CircuitBreakerAccounting {
+                    opened_total: 2,
+                    ..Default::default()
+                },
+            );
+
+            let busy = control.policy.clock.lock().unwrap();
+            let output = scrape(Some(&control.registry), app);
+            drop(busy);
+
+            assert_eq!(
+                output
+                    .lines()
+                    .filter(|line| line.contains("obzenflow_circuit_breaker_"))
+                    .count(),
+                0
+            );
+        }
+
+        #[test]
+        fn breaker_scrape_mid_transition_returns_monotonic() {
+            let (flow_id, stage) = (FlowId::new(), StageId::new());
+            let unit = stage_unit(stage);
+            let control = registered(&unit, unit_breaker(&unit, 1));
+            let breaker = control.policy.handle_for(stage);
+            let gate = Arc::new(Barrier::new(2));
+            *control.policy.transition_gate.lock().unwrap() = Some(gate.clone());
+            let app = flow_app(flow_id, &[(stage, "authorize_payment")]);
+            let pause = || std::thread::sleep(Duration::from_millis(5));
+
+            let before = times_in_state(&scrape(Some(&control.registry), app.clone()));
+            pause();
+            let opening = std::thread::spawn(move || {
+                settle(&breaker, FailureClassification::TransientFailure);
+                breaker
+            });
+            gate.wait();
+            pause();
+            let during = times_in_state(&scrape(Some(&control.registry), app.clone()));
+            gate.wait();
+            let breaker = opening.join().unwrap();
+            pause();
+            let after = times_in_state(&scrape(Some(&control.registry), app));
+
+            assert_eq!(breaker.current_state(), CircuitState::Open);
+            assert_eq!([before.len(), during.len(), after.len()], [3, 3, 3]);
+            for ((before, during), after) in before.iter().zip(&during).zip(&after) {
+                assert!(
+                    before <= during && during <= after,
+                    "{before} <= {during} <= {after}"
+                );
+            }
+        }
+
+        #[test]
+        fn scrape_concurrent_calls_returns_monotonic_totals() {
+            let (flow_id, stage) = (FlowId::new(), StageId::new());
+            let unit = stage_unit(stage);
+            let control = registered(&unit, unit_breaker(&unit, 1_000));
+            let app = flow_app(flow_id, &[(stage, "authorize_payment")]);
+            let callers: Vec<_> = (0..4)
+                .map(|caller| {
+                    let breaker = control.policy.handle_for(stage);
+                    std::thread::spawn(move || {
+                        for call in 0..200 {
+                            let classification = if (call + caller) % 3 == 0 {
+                                FailureClassification::TransientFailure
+                            } else {
+                                FailureClassification::Success
+                            };
+                            settle(&breaker, classification);
+                        }
+                    })
+                })
+                .collect();
+            let families = [
+                "obzenflow_circuit_breaker_requests_total",
+                "obzenflow_circuit_breaker_successes_total",
+                "obzenflow_circuit_breaker_failures_total",
+                TIME_IN_STATE,
+            ];
+            let mut last = vec![Vec::<f64>::new(); families.len()];
+            let mut present = 0;
+            while callers.iter().any(|caller| !caller.is_finished()) || present == 0 {
+                let output = scrape(Some(&control.registry), app.clone());
+                for (family, last) in families.iter().zip(&mut last) {
+                    let values: Vec<f64> = series(&output, family).into_iter().map(value).collect();
+                    if values.is_empty() {
+                        continue;
+                    }
+                    present += 1;
+                    for (previous, current) in last.iter().zip(&values) {
+                        assert!(previous <= current, "{family}: {previous} <= {current}");
+                    }
+                    *last = values;
+                }
+            }
+            for caller in callers {
+                caller.join().unwrap();
+            }
+            let output = scrape(Some(&control.registry), app);
+            assert_eq!(
+                series(&output, "obzenflow_circuit_breaker_requests_total"),
+                [line(
+                    "obzenflow_circuit_breaker_requests_total",
+                    &unit_labels(flow_id, "authorize_payment", Some(stage), &payment()),
+                    800
+                )]
+            );
+        }
+
+        #[test]
+        fn failures_total_rate_limited_call_returns_zero() {
+            let (flow_id, stage) = (FlowId::new(), StageId::new());
+            let unit = stage_unit(stage);
+            let mut breaker = unit_breaker(&unit, 3);
+            breaker.rate_limited_counts_as_failure = true;
+            let control = registered(&unit, breaker);
+            settle(
+                &control.policy.handle_for(stage),
+                FailureClassification::RateLimited(Duration::from_secs(1)),
+            );
+
+            let output = scrape(
+                Some(&control.registry),
+                flow_app(flow_id, &[(stage, "authorize_payment")]),
+            );
+
+            let labels = unit_labels(flow_id, "authorize_payment", Some(stage), &payment());
+            assert_eq!(
+                series(&output, "obzenflow_circuit_breaker_failures_total"),
+                [line("obzenflow_circuit_breaker_failures_total", &labels, 0)]
+            );
+            assert_eq!(
+                series(&output, "obzenflow_circuit_breaker_consecutive_failures"),
+                [line(
+                    "obzenflow_circuit_breaker_consecutive_failures",
+                    &labels,
+                    1
+                )]
+            );
+        }
+
+        #[test]
+        fn breaker_fact_effect_unit_returns_surface() {
+            let unit = stage_unit(StageId::new());
+            let breaker = unit_breaker(&unit, 1);
+            let mut ctx =
+                MiddlewareContext::with_scope(MiddlewareExecutionScope::LiveEffectBoundary);
+
+            breaker.settle_classified_call(&FailureClassification::TransientFailure, &mut ctx);
+
+            let surfaces: Vec<&ControlSurface> = ctx
+                .control_events()
+                .iter()
+                .filter_map(|event| match &event.payload {
+                    ChainPayload::Execution(ExecutionPayload::CircuitBreaker(fact)) => {
+                        Some(fact.surface())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(surfaces, [&payment()]);
+        }
     }
 }

@@ -977,7 +977,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_namespace_asserts_identity_and_matches() {
+    fn same_namespace_identity_comparison_matches() {
         let row = effect_row("flow_gen0", json!({"amount": 5}));
         let baseline = source(
             manifest(&topology(), None, "flow_gen0"),

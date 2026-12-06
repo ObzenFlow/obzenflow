@@ -3,7 +3,6 @@
 // https://obzenflow.dev
 
 //! Feed positional framework structures straight into their Core deserializers.
-//! Immutable definitions and uncommon dynamic values retain the shared decoder.
 
 use super::layout::{Field, Kind};
 use super::primitives::Cursor;

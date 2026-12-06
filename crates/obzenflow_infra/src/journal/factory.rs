@@ -34,7 +34,6 @@ pub struct DiskJournalFactory {
     base_path: PathBuf,
     flow_id: FlowId,
     sync: JournalSync,
-    // Cache journals so all consumers share the same instance (and shared locks)
     chain_journals: HashMap<JournalName, Arc<dyn Journal<ChainEvent>>>,
     system_journals: HashMap<JournalName, Arc<dyn Journal<SystemEvent>>>,
 }

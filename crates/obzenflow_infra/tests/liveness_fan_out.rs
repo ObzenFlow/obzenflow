@@ -19,9 +19,6 @@ use obzenflow_runtime::stages::common::handlers::{
 use obzenflow_runtime::stages::LivenessSnapshots;
 use serde::{Deserialize, Serialize};
 
-/// File-local payloads for the fan-out test. The JSON shape is shared, but each
-/// stage authors a distinct fact type, so the stage contracts mirror the actual
-/// event identities that move through the fan-out.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct ProbeEvent {
     value: u64,

@@ -2,9 +2,6 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! Explicit shared fixtures and measurement support for component benchmarks.
-//! Framework dependencies expose only their ordinary consumer contracts.
-
 mod data_event;
 pub use data_event::data_event;
 

@@ -4,6 +4,7 @@
 
 use super::classifier::FailureClassification;
 use super::state::CircuitState;
+use super::CircuitBreakerStateView;
 use super::{
     CircuitBreakerMiddleware, CircuitBreakerOpenEvidence, EffectAdmissionEpoch,
     EffectAdmissionFence,
@@ -20,7 +21,6 @@ use obzenflow_core::event::chain_event::ChainEvent;
 use obzenflow_core::event::payloads::execution_payload::{
     CircuitBreakerRejectionReason, SourcePollErrorKind,
 };
-use obzenflow_runtime::control_plane::CircuitBreakerStateView;
 use obzenflow_runtime::stages::source::strategies::{
     CompletionContext, CompletionDecision, CompletionGate,
 };
@@ -155,20 +155,13 @@ impl SourcePolicy for CircuitBreakerSourcePolicy {
 }
 
 /// FLOWIP-115b: source-completion companion for the circuit breaker.
-///
-/// Replaces the old `CircuitBreakerSourceStrategy`, which re-looked-up breaker
-/// state from the control provider as a second acquisition. This gate reads the
-/// same `CircuitBreakerStateView` the source-poll boundary policy published, so
-/// completion and the boundary share one state authority (FLOWIP-115b AC26). It
-/// is read-only and never drives breaker transitions; runtime still owns EOF,
-/// drain, poison semantics, and terminal emission.
 #[derive(Debug)]
 pub(crate) struct CircuitBreakerCompletionGate {
-    view: Arc<dyn CircuitBreakerStateView>,
+    view: CircuitBreakerStateView,
 }
 
 impl CircuitBreakerCompletionGate {
-    pub(crate) fn new(view: Arc<dyn CircuitBreakerStateView>) -> Self {
+    pub(crate) fn new(view: CircuitBreakerStateView) -> Self {
         Self { view }
     }
 }
@@ -361,7 +354,10 @@ impl CircuitBreakerMiddleware {
         let is_success = matches!(classification, FailureClassification::Success);
         let counted_as_failure = self.counts_as_failure(classification);
         let contributes_health = is_success || counted_as_failure;
-        if counted_as_failure {
+        if matches!(
+            classification,
+            FailureClassification::TransientFailure | FailureClassification::PermanentFailure
+        ) {
             self.failures_total.fetch_add(1, Ordering::Relaxed);
         } else if is_success {
             self.successes_total.fetch_add(1, Ordering::Relaxed);

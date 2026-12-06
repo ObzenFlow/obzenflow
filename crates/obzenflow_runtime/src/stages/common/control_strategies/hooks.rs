@@ -66,7 +66,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cloned_credit_wake_shares_its_notify() {
+    fn cloned_credit_wake_keeps_notify() {
         let waker = CreditWaker::new();
         let WakeOn::Notify(cloned) = WakeOn::Notify(waker.clone()).clone() else {
             panic!("a cloned credit wake stays a credit wake");

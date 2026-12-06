@@ -198,9 +198,23 @@ async fn metrics_tail_overwrites_and_preserves_sparse_families() {
 }
 
 #[tokio::test]
-async fn metrics_breaker_state_is_one_series_per_protected_unit() {
+async fn control_unit_member_fact_returns_composite() {
     metrics_backends(
-        obzenflow_runtime::testing::metrics::metrics_breaker_state_is_one_series_per_protected_unit,
+        obzenflow_runtime::testing::metrics::control_unit_member_fact_returns_composite,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn stage_two_breakers_separates_states() {
+    metrics_backends(obzenflow_runtime::testing::metrics::stage_two_breakers_separates_states)
+        .await;
+}
+
+#[tokio::test]
+async fn metrics_tail_reproduced_opening_returns_open() {
+    metrics_backends(
+        obzenflow_runtime::testing::metrics::metrics_tail_reproduced_opening_returns_open,
     )
     .await;
 }

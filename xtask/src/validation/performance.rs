@@ -361,7 +361,6 @@ pub(super) fn build_stage(
                             .incomparable(&plan.reference.commit)
                     }
                     Err(failure) => {
-                        // Nothing compiled; every executable shares the diagnosis.
                         let outcome = Outcome::of(&Err(failure));
                         Builds {
                             executables: BTreeMap::new(),
@@ -491,8 +490,6 @@ pub(super) fn run(root: &Path, tools: &Policy, directory: &Path) -> Result<()> {
         .to_string_lossy()
         .into_owned();
     let plan = write_plan(root, &run_id, directory)?;
-    // Two Cargo processes share the declared compilation budget, never target
-    // directories. Join both before any benchmark process can start.
     let jobs = (tools.environment.build_jobs / 2).max(1);
     let report = |kind: &str, name: &str, result: Result<()>| {
         if let Err(failure) = result {

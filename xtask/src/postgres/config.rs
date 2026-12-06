@@ -139,7 +139,7 @@ mod tests {
     }
 
     #[test]
-    fn repository_does_not_reintroduce_the_removed_shared_password() {
+    fn removed_postgres_password_absent() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .expect("xtask is a workspace member")
@@ -163,7 +163,7 @@ mod tests {
             } else if let Ok(contents) = fs::read_to_string(&path) {
                 assert!(
                     !contents.contains(&removed),
-                    "removed shared PostgreSQL password appears in {}",
+                    "the removed checked-in PostgreSQL password appears in {}",
                     path.display()
                 );
             }

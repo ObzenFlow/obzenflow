@@ -8,14 +8,14 @@ use crate::metrics::MetricsHandle;
 use crate::pipeline::fsm::PipelineFsmEvent;
 use crate::stages::common::stage_handle::{StageError, StageHandle};
 use crate::stages::common::stage_lifecycle::LifecycleExit;
-use crate::supervised_base::publication::{BoxError, PublicationScope, SharedError};
+use crate::supervised_base::publication::{BoxError, PublicationScope, RetainedError};
 use crate::supervised_base::{BuilderError, HandleError, SupervisorHandle};
 use futures::{future::BoxFuture, stream::FuturesUnordered, FutureExt};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 
-pub(crate) type OperationalFailure = Arc<OnceLock<SharedError>>;
+pub(crate) type OperationalFailure = Arc<OnceLock<RetainedError>>;
 pub(super) type Observations = Mutex<FuturesUnordered<BoxFuture<'static, PipelineFsmEvent>>>;
 
 pub(crate) struct PipelineResources {
@@ -52,7 +52,7 @@ impl Default for PipelineResources {
 
 impl PipelineResources {
     pub(super) fn retain_failure(&self, error: BoxError) {
-        self.failure.get_or_init(|| SharedError::from(error));
+        self.failure.get_or_init(|| RetainedError::from(error));
     }
 }
 
@@ -63,7 +63,6 @@ struct MetricsSlot {
     cancelled: bool,
 }
 
-/// One child slot shared by the context, flow handle and lifetime guard.
 #[derive(Default)]
 pub(crate) struct MetricsOwner(Mutex<MetricsSlot>);
 

@@ -346,7 +346,7 @@ async fn one_deferred_system_resolves_its_port_once_per_run_for_every_effect_it_
     let another_stage_write = declaration_for::<Call<LedgerWrite>, _>(&system);
     let registry =
         EffectPortRegistry::collect_from_declarations([&write, &check, &another_stage_write])
-            .expect("stages that hold one system share its registration");
+            .expect("stages that hold one system use one registration");
 
     let first_stage = vec![write.runtime_projection(), check.runtime_projection()];
     let second_stage = vec![another_stage_write.runtime_projection()];
@@ -395,9 +395,9 @@ fn port_type_inferred_from_system() {
     let by_value = Port::to(CountingLedger {
         calls: calls.clone(),
     });
-    let shared = Port::to(counting_ledger(&calls));
+    let in_arc = Port::to(counting_ledger(&calls));
     let deferred = Port::deferred(|| Ok(RefusingLedger));
-    let ports: [&Port<dyn LedgerPort>; 3] = [&by_value, &shared, &deferred];
+    let ports: [&Port<dyn LedgerPort>; 3] = [&by_value, &in_arc, &deferred];
     let declarations = ports.map(declaration_for::<Call<LedgerWrite>, _>);
     EffectPortRegistry::collect_from_declarations(declarations.iter())
         .expect("each inferred port declares the ledger write");

@@ -8,9 +8,8 @@
 //!
 //! There is deliberately no runtime predicate to borrow here. Source
 //! re-admission (`ChainEvent::is_source_replayable`) and effect-history
-//! re-admission (`EffectHistory`) are lane-specific replay mechanics; what to
-//! compare is a third concept, owned by this module and shared with the
-//! determinism tests.
+//! re-admission (`EffectHistory`) are lane-specific replay mechanics. This module owns the rows
+//! that a comparison reads, and the determinism tests use the same projection.
 //!
 //! Rows admitted, per stage journal, in journal order:
 //! - every `Data` row (user facts, `fx.emit` facts, effect outcome facts, and

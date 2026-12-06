@@ -59,7 +59,7 @@ async fn installed_replay_verb_without_opened_archive_fails_the_build() {
         })
     });
     let failure = flow_definition
-        .build(obzenflow_runtime::run_context::FlowBuildContext::for_tests())
+        .build(obzenflow_dsl::FlowBuildContext::for_tests())
         .await
         .err()
         .expect("an installed verb without an opened archive must fail the build");

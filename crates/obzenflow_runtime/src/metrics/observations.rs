@@ -601,7 +601,7 @@ mod tests {
     }
 
     #[test]
-    fn owners_share_sequence_across_helper_recreation_and_drop_on_contention() {
+    fn owner_sequence_survives_helper_recreation() {
         let execution = RuntimeExecution::new(RuntimeMode::Live, None);
         let observations = execution.observations();
         let scope = CaptureScope {

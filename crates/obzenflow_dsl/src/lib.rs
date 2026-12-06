@@ -4,9 +4,12 @@
 
 #![doc = include_str!("../README.md")]
 
+mod build_context;
 pub mod dsl;
 pub mod prelude;
 pub mod stage_handle_adapter;
+
+pub use build_context::FlowBuildContext;
 
 /// Implementation support resolved through the defining crate by exported macros.
 #[doc(hidden)]

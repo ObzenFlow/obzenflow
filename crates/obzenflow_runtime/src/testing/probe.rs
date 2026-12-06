@@ -340,8 +340,8 @@ impl JournalProbe {
     /// Matches `ChainEvent::cycle_scc_id == Some(scc_id)` and
     /// `ChainEvent::cycle_depth == Some(depth)`.
     ///
-    /// Under fan-out inside an SCC, multiple derived children may share the same
-    /// `(cycle_scc_id, cycle_depth)` pair; this method counts matching envelopes, not
+    /// Under fan-out inside an SCC, two or more derived children can have the same
+    /// `(cycle_scc_id, cycle_depth)` pair. This method counts the matching envelopes, not the
     /// logical cycle iterations.
     pub async fn expect_event_at_cycle_depth(
         &self,

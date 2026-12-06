@@ -120,10 +120,7 @@ impl TypedFiniteSourceHandler for SeedThenEofSource {
     }
 }
 
-fn enforced_backpressure(
-    window: u64,
-    stall_timeout_ms: u64,
-) -> obzenflow_runtime::run_context::FlowBuildContext {
+fn enforced_backpressure(window: u64, stall_timeout_ms: u64) -> obzenflow_dsl::FlowBuildContext {
     use obzenflow_core::config::{ConfigScope, ConfigSource};
     use obzenflow_runtime::runtime_config::{
         CandidateSet, ConfigValue, ResolvedRuntimeConfig, ScopedCandidate,
@@ -150,9 +147,7 @@ fn enforced_backpressure(
             .expect("the backpressure setting admits");
     }
     replay_testkit::admit_unsynced(&mut candidates);
-    obzenflow_runtime::run_context::FlowBuildContext::new(Arc::new(ResolvedRuntimeConfig::new(
-        candidates,
-    )))
+    obzenflow_dsl::FlowBuildContext::new(Arc::new(ResolvedRuntimeConfig::new(candidates)))
 }
 
 fn unique_journal_dir(prefix: &str) -> std::path::PathBuf {

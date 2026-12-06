@@ -12,10 +12,11 @@ use crate::event::observability::{
     EdgeLivenessState, HttpPullMeasurements, HttpSurfaceRouteMetricsSnapshot, MeasurementWindow,
     StageActivity, StageActivitySeconds,
 };
+use crate::event::payloads::execution_payload::{CircuitState, ControlSurface};
 use crate::event::payloads::system_payload::{
     ContractName, ContractResultStatusLabel, SystemFeedRole,
 };
-use crate::event::provenance::RetryAccounting;
+use crate::event::provenance::{CircuitBreakerAccounting, RateLimiterAccounting, RetryAccounting};
 use crate::event::status::processing_status::ErrorKind;
 use crate::id::{FlowId, JournalId, StageId, StageKey};
 use crate::journal::read::RunJournal;
@@ -87,66 +88,7 @@ pub struct AppMetricsSnapshot {
     /// Dropped events by flow name
     pub dropped_events: HashMap<StageId, f64>,
 
-    /// Circuit breaker state by protected unit (0=closed, 0.5=half_open, 1=open)
-    pub circuit_breaker_state: HashMap<ControlUnit, f64>,
-
-    /// Circuit breaker rejection rate by protected unit (0.0-1.0)
-    pub circuit_breaker_rejection_rate: HashMap<ControlUnit, f64>,
-
-    /// Circuit breaker consecutive failures by protected unit
-    pub circuit_breaker_consecutive_failures: HashMap<ControlUnit, f64>,
-
-    /// Circuit breaker requests processed total by stage (monotonic counter)
-    pub circuit_breaker_requests_total: HashMap<StageId, u64>,
-
-    /// Circuit breaker requests rejected total by stage (monotonic counter)
-    pub circuit_breaker_rejections_total: HashMap<StageId, u64>,
-
-    /// Circuit breaker times entered Open by protected unit (monotonic counter).
-    pub circuit_breaker_opened_total: HashMap<ControlUnit, u64>,
-
-    /// Circuit breaker allowed calls classified as non-failures by protected unit (monotonic counter).
-    ///
-    /// This is "success" from the breaker’s perspective (i.e., it did not count as an
-    /// infra failure toward opening), not necessarily domain-level success.
-    pub circuit_breaker_successes_total: HashMap<ControlUnit, u64>,
-
-    /// Circuit breaker allowed calls classified as failures by protected unit (monotonic counter).
-    ///
-    /// These are calls that counted toward breaker opening (e.g. Timeout/Remote failures).
-    pub circuit_breaker_failures_total: HashMap<ControlUnit, u64>,
-
-    /// Circuit breaker slow physical calls by stage (monotonic counter).
-    pub circuit_breaker_slow_total: HashMap<StageId, u64>,
-
-    /// Circuit breaker time spent in each state by protected unit (monotonic counter, seconds).
-    /// Maps (unit, state) -> seconds_total, where state is one of: "closed", "half_open", "open".
-    pub circuit_breaker_time_in_state_seconds_total: HashMap<(ControlUnit, String), f64>,
-
-    /// Circuit breaker state transitions by stage (monotonic counter).
-    /// Maps (StageId, from_state, to_state) -> transitions_total.
-    pub circuit_breaker_state_transitions_total: HashMap<(StageId, String, String), u64>,
-
-    /// Rate limiter utilization by protected unit (0.0-1.0)
-    pub rate_limiter_utilization: HashMap<ControlUnit, f64>,
-
-    /// Rate limiter events processed total by stage (monotonic counter)
-    pub rate_limiter_events_total: HashMap<StageId, u64>,
-
-    /// Rate limiter delayed events total by stage (monotonic counter)
-    pub rate_limiter_delayed_total: HashMap<StageId, u64>,
-
-    /// Rate limiter tokens consumed total by stage (monotonic counter).
-    pub rate_limiter_tokens_consumed_total: HashMap<StageId, f64>,
-
-    /// Rate limiter total time spent blocked waiting for tokens (seconds, monotonic counter).
-    pub rate_limiter_delay_seconds_total: HashMap<StageId, f64>,
-
-    /// Rate limiter current bucket tokens by stage (FLOWIP-059a-3 Issue 3).
-    pub rate_limiter_bucket_tokens: HashMap<StageId, f64>,
-
-    /// Rate limiter bucket capacity by stage (FLOWIP-059a-3 Issue 3).
-    pub rate_limiter_bucket_capacity: HashMap<StageId, f64>,
+    pub circuit_breaker_state: HashMap<ControlUnit, CircuitState>,
 
     /// Backpressure window per edge (upstream, downstream) (FLOWIP-086k).
     pub backpressure_window: HashMap<(StageId, StageId), u64>,
@@ -201,9 +143,9 @@ pub struct AppMetricsSnapshot {
     /// Keyed by stage ID.
     pub ai_chunking_metrics: HashMap<StageId, AiChunkingMetricsSnapshot>,
 
-    /// Retry facts committed per control unit, for every unit the topology gives a retry and
-    /// any other that committed one. A composite's members sum into the composite.
     pub retry_metrics: HashMap<ControlUnit, RetryAccounting>,
+    pub circuit_breaker_metrics: HashMap<ControlUnit, CircuitBreakerAccounting>,
+    pub rate_limiter_metrics: HashMap<ControlUnit, RateLimiterAccounting>,
 
     /// Flow-level metrics (if journey events are implemented)
     pub flow_metrics: Option<FlowMetricsSnapshot>,
@@ -559,12 +501,18 @@ pub struct StageInfraMetrics {
     pub in_flight: u64,
 }
 
-/// The protected unit whose control state a series reports.
+/// `ControlUnit` names one protected unit, which is its owner and its surface.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum ControlUnit {
-    /// A policy owned by one stage.
+pub struct ControlUnit {
+    pub owner: ControlUnitOwner,
+    pub surface: ControlSurface,
+}
+
+/// `ControlUnitOwner` names the stage that owns a protected unit, or the authored stage of an
+/// `ai!` stage whose members call one policy for the unit.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum ControlUnitOwner {
     Stage(StageId),
-    /// A policy shared by the generated members of an authored composite.
     Composite(StageKey),
 }
 
@@ -615,23 +563,6 @@ impl Default for AppMetricsSnapshot {
             flow_latency_seconds: HashMap::new(),
             dropped_events: HashMap::new(),
             circuit_breaker_state: HashMap::new(),
-            circuit_breaker_rejection_rate: HashMap::new(),
-            circuit_breaker_consecutive_failures: HashMap::new(),
-            circuit_breaker_requests_total: HashMap::new(),
-            circuit_breaker_rejections_total: HashMap::new(),
-            circuit_breaker_opened_total: HashMap::new(),
-            circuit_breaker_successes_total: HashMap::new(),
-            circuit_breaker_failures_total: HashMap::new(),
-            circuit_breaker_slow_total: HashMap::new(),
-            circuit_breaker_time_in_state_seconds_total: HashMap::new(),
-            circuit_breaker_state_transitions_total: HashMap::new(),
-            rate_limiter_utilization: HashMap::new(),
-            rate_limiter_events_total: HashMap::new(),
-            rate_limiter_delayed_total: HashMap::new(),
-            rate_limiter_tokens_consumed_total: HashMap::new(),
-            rate_limiter_delay_seconds_total: HashMap::new(),
-            rate_limiter_bucket_tokens: HashMap::new(),
-            rate_limiter_bucket_capacity: HashMap::new(),
             backpressure_window: HashMap::new(),
             backpressure_in_flight: HashMap::new(),
             backpressure_credits: HashMap::new(),
@@ -648,6 +579,8 @@ impl Default for AppMetricsSnapshot {
             source_remaining: HashMap::new(),
             ai_chunking_metrics: HashMap::new(),
             retry_metrics: HashMap::new(),
+            circuit_breaker_metrics: HashMap::new(),
+            rate_limiter_metrics: HashMap::new(),
             flow_metrics: None,
             stage_metadata: HashMap::new(),
             stage_first_event_time: HashMap::new(),

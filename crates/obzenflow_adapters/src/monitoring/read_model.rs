@@ -4,6 +4,7 @@
 
 //! Bounded, per-run latest-value observations with owned read views.
 
+use crate::middleware::control::{ControlPolicySamples, ControlPolicyTelemetryRegistry};
 use obzenflow_core::metrics::{AppMetricsSnapshot, InfraMetricsSnapshot, MetricsSnapshotExporter};
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -12,23 +13,42 @@ use tokio::sync::watch;
 pub struct MetricsReadView {
     pub app: Option<Arc<AppMetricsSnapshot>>,
     pub infra: Option<Arc<InfraMetricsSnapshot>>,
+    pub(crate) control: Option<Arc<ControlPolicySamples>>,
 }
 
 pub struct MetricsReadModel {
     latest: watch::Sender<MetricsReadView>,
+    control_policy_telemetry: Option<Arc<ControlPolicyTelemetryRegistry>>,
 }
 
 impl Default for MetricsReadModel {
     fn default() -> Self {
         Self {
             latest: watch::Sender::new(MetricsReadView::default()),
+            control_policy_telemetry: None,
         }
     }
 }
 
 impl MetricsReadModel {
+    /// `MetricsReadModel::with_control_policy_telemetry` gives a read model that samples the
+    /// breakers and limiters of `registry` in each view.
+    pub fn with_control_policy_telemetry(registry: Arc<ControlPolicyTelemetryRegistry>) -> Self {
+        Self {
+            control_policy_telemetry: Some(registry),
+            ..Self::default()
+        }
+    }
+
+    /// `MetricsReadModel::snapshot` gives the latest published snapshots and a sample of each
+    /// breaker and limiter of the run, which it takes after it releases the view.
     pub fn snapshot(&self) -> MetricsReadView {
-        self.latest.borrow().clone()
+        let mut view = self.latest.borrow().clone();
+        view.control = self
+            .control_policy_telemetry
+            .as_ref()
+            .map(|registry| Arc::new(registry.sample()));
+        view
     }
 }
 

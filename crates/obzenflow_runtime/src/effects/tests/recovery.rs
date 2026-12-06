@@ -426,3 +426,99 @@ async fn replay_waited_call_reconstructs_outcome() {
         ["runtime.retry.scheduled"]
     );
 }
+
+struct ScheduleThenCall;
+
+#[async_trait]
+impl EffectBoundary for ScheduleThenCall {
+    async fn around_repeatable_effect(
+        &self,
+        identity: &EffectIdentity,
+        event: &ChainEvent,
+        mut operation: RepeatableEffectOperation,
+    ) -> EffectBoundaryReport {
+        operation
+            .progress()
+            .commit(vec![scheduled(identity, event)])
+            .await
+            .expect("rows before the wait commit");
+        EffectBoundaryReport {
+            outcome: EffectBoundaryOutcome::Executed(operation.execute().await),
+            control_events: vec![completed(identity, event)],
+        }
+    }
+
+    async fn around_single_use_effect(
+        &self,
+        _identity: &EffectIdentity,
+        _event: &ChainEvent,
+        operation: SingleUseEffectOperation,
+    ) -> SingleUseEffectBoundaryReport {
+        operation.execute().await.into_report(Vec::new())
+    }
+}
+
+#[tokio::test]
+async fn retry_series_progress_group_returns_effect_type() {
+    use obzenflow_core::event::payloads::execution_payload::ControlSurface;
+    let stage = StageId::new();
+    let journal = Arc::new(MemoryJournal::new(JournalOwner::stage(stage)));
+    let mut ctx = invocation_context(journal.clone(), parent_envelope(stage.into()), None);
+    let instrumentation = Arc::new(crate::metrics::instrumentation::StageInstrumentation::new());
+    stage_mut(&mut ctx).instrumentation = Some(instrumentation.clone());
+    ctx.effect_boundary = Some(Arc::new(ScheduleThenCall));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut effects = EffectsCore::new(ctx);
+
+    effects
+        .perform(counting(&calls))
+        .await
+        .expect("the first call succeeds");
+    effects
+        .perform(RecordedReplyEffect {
+            binding: bound(),
+            value: 41,
+            calls: calls.clone(),
+        })
+        .await
+        .expect("the second call succeeds");
+
+    let effect = |effect_type: &str| ControlSurface::Effect {
+        effect_type: effect_type.into(),
+    };
+    let accounting = instrumentation.snapshot().accounting;
+    let retries: Vec<(ControlSurface, u64, u64)> = accounting
+        .control_by_unit
+        .iter()
+        .map(|unit| {
+            (
+                unit.surface.clone(),
+                unit.retry.scheduled_total,
+                unit.retry.backoff_ms_total,
+            )
+        })
+        .collect();
+    assert_eq!(
+        retries,
+        [
+            (effect("test.counting"), 1, 5_000),
+            (effect("test.recorded_reply"), 1, 5_000),
+        ]
+    );
+    let last = journal
+        .events()
+        .last()
+        .cloned()
+        .expect("the calls commit rows");
+    assert_eq!(
+        last.envelope
+            .provenance
+            .event
+            .runtime
+            .as_ref()
+            .expect("a committed row carries the accounting of its stage")
+            .accounting
+            .control_by_unit,
+        accounting.control_by_unit
+    );
+}

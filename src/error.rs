@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! Errors shared by application handlers.
+//! The `error` module holds the errors that application handlers use.
 
 pub use obzenflow_core::event::status::processing_status::ErrorKind;
 pub use obzenflow_core::event::{StageFatalCode, StageFatalReason};

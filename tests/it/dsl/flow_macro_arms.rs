@@ -54,14 +54,14 @@ fn test_flow_surviving_arm_matrix_compiles() {
             topology: {}
         },
         test_flow! {
-            build_context: obzenflow_runtime::run_context::FlowBuildContext::for_tests(),
+            build_context: obzenflow_dsl::FlowBuildContext::for_tests(),
             name: "test_flow_named_with_build_context",
             journals: memory_journals(),
             stages: {},
             topology: {}
         },
         test_flow! {
-            build_context: obzenflow_runtime::run_context::FlowBuildContext::for_tests(),
+            build_context: obzenflow_dsl::FlowBuildContext::for_tests(),
             journals: memory_journals(),
             stages: {},
             topology: {}

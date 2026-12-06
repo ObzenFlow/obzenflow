@@ -352,7 +352,6 @@ where
                     }
                 }
                 Ok(ReadStep::Head { head }) => {
-                    // Advance for fairness, then run the shared delivery-side accounting.
                     self.state.next_reader_index();
                     return self.deliver_from_reader(index, head, fsm_state, reader_progress);
                 }
@@ -375,12 +374,6 @@ where
         self.state.current_reader_index == starting_index
     }
 
-    // ------------------------------------------------------------------
-    // Delivery side (FLOWIP-095d D8 split), shared by both policies
-    // ------------------------------------------------------------------
-
-    /// Delivery-side accounting shared by both reader-selection policies.
-    ///
     /// Everything that must observe exactly the delivered sequence in
     /// delivered order lives in this sequence of steps: selected-data
     /// counters, reader_seq and receipt tracking, advertised EOF evidence,
@@ -1078,8 +1071,9 @@ where
         })
     }
 
-    /// Deliver the selected merge candidate through the shared delivery-side
-    /// accounting. Returns `NoEvents` if no candidate is selected.
+    /// `UpstreamSubscription::take_merge_candidate` delivers the selected merge candidate through
+    /// the delivery accounting of both reader-selection policies. It returns `NoEvents` when no
+    /// candidate is selected.
     pub fn take_merge_candidate(
         &mut self,
         fsm_state: &str,

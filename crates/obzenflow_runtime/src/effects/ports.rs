@@ -163,8 +163,6 @@ struct PendingPort {
     recipe: PortRecipe,
 }
 
-/// The one port recipe a system shares across every effect it answers, so
-/// each run resolves it at most once.
 pub(crate) struct SystemPort {
     coordinate: BindingCoordinate,
     recipe: PortRecipe,
@@ -264,7 +262,6 @@ enum PendingRegistrationState {
     Collected,
 }
 
-/// Shared, process-local package carried only by authored declarations.
 pub(super) struct PendingRegistrationPackage {
     logical_name: LogicalEffectBindingName,
     effect_type: &'static str,
@@ -291,7 +288,7 @@ impl PendingRegistrationPackage {
         }
     }
 
-    fn shares_system_with(&self, other: &Self) -> bool {
+    fn same_system_as(&self, other: &Self) -> bool {
         matches!(
             (&self.system, &other.system),
             (Some(left), Some(right)) if Arc::ptr_eq(left, right)
@@ -311,7 +308,8 @@ impl std::fmt::Debug for PendingRegistrationPackage {
     }
 }
 
-/// Public type-safe builder shared by integration facades, applications, and fixtures.
+/// `EffectRegistrationBuilder` builds the typed registration of one effect binding for an
+/// integration facade, an application or a test fixture.
 pub struct EffectRegistrationBuilder<E: BoundEffect> {
     logical_name: LogicalEffectBindingName,
     evidence: E::BindingEvidence,
@@ -614,7 +612,7 @@ impl EffectPortRegistry {
                 if *first_coordinate == registration {
                     continue;
                 }
-                if !first_package.shares_system_with(package) {
+                if !first_package.same_system_as(package) {
                     return Err(EffectRegistrationCollectionError::DistinctBindings {
                         binding: logical_name.clone(),
                         effect_type: declaration.effect_type(),
@@ -1301,15 +1299,15 @@ mod tests {
     #[test]
     fn overlapping_concurrent_collections_have_one_winner_and_no_partial_loser() {
         let left_only = bound_binding("left_only");
-        let shared = bound_binding("shared");
+        let overlapping = bound_binding("overlapping");
         let right_only = bound_binding("right_only");
 
         let left_declarations = [
             EffectDeclaration::named(&left_only),
-            EffectDeclaration::named(&shared),
+            EffectDeclaration::named(&overlapping),
         ];
         let right_declarations = [
-            EffectDeclaration::named(&shared),
+            EffectDeclaration::named(&overlapping),
             EffectDeclaration::named(&right_only),
         ];
         let left = std::thread::spawn(move || {
@@ -1749,7 +1747,7 @@ mod tests {
     }
 
     #[test]
-    fn callable_port_and_metadata_share_one_cached_resolver_verdict() {
+    fn port_metadata_resolver_runs_once() {
         let calls = Arc::new(AtomicUsize::new(0));
         let resolver: EffectPortResolverWithMetadata<dyn Port, CanaryMetadata> = Arc::new({
             let calls = Arc::clone(&calls);

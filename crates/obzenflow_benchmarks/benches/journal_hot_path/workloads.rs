@@ -382,8 +382,6 @@ fn cross_journal_reads(c: &mut Criterion, rt: &Runtime, censuses: &mut Vec<Censu
         rt.block_on(async {
             let mut journals = Vec::new();
             for index in 0..8 {
-                // One archive directory shares ordinary committed definitions.
-                // Each physical journal has its own writer and absolute sequence.
                 let journal = fixture.journal(&format!("stage_{index}.log"));
                 let rows = fixture.append(&journal).await;
                 fixture.check(&rows);

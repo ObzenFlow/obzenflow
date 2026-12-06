@@ -1555,8 +1555,6 @@ async fn transport_filtered_data_completes_one_physical_credit_without_handler_d
         )
         .await;
 
-    // Two logical feed selections share the one s -> t physical reader.
-    // Neither selects the row below.
     let mut selected = HashMap::new();
     selected.insert(
         s,

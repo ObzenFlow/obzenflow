@@ -144,7 +144,7 @@ async fn pending_flow() -> (Arc<FlowHandle>, PendingSource, CountingSink) {
             stages: { src = source!(Payload => source_handler); snk = sink!(Payload => sink_handler); },
             topology: { src |> snk; }
         })
-    }).build(obzenflow_runtime::run_context::FlowBuildContext::for_tests()).await.unwrap();
+    }).build(obzenflow_dsl::FlowBuildContext::for_tests()).await.unwrap();
     (Arc::new(flow), source, sink)
 }
 

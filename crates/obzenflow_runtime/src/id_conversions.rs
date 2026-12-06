@@ -16,8 +16,8 @@
 //! - Frontend (obzen-flow-ui) uses sequential IDs due to WASM limitations  
 //! - Topology acts as a type-safe bridge between both worlds
 //!
-//! The conversion works because both ID types share the same underlying ULID
-//! representation, they just use different crates to handle them.
+//! The conversion is possible because the two ID types use the same ULID representation. Each
+//! type comes from a different crate.
 
 use obzenflow_core::StageId;
 
@@ -42,8 +42,8 @@ impl StageIdExt for StageId {
 
 /// Extension trait for converting between core SccId and topology SccId.
 ///
-/// Both types share the same underlying ULID representation, they just
-/// use different crates to handle them (same pattern as `StageIdExt`).
+/// The two types use the same ULID representation, and each comes from a different crate, as
+/// with `StageIdExt`.
 pub trait SccIdExt {
     fn to_core_scc_id(self) -> obzenflow_core::SccId;
     fn from_core_scc_id(core_id: obzenflow_core::SccId) -> Self;

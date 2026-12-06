@@ -31,6 +31,7 @@ impl AffineStart {
     fn member(&self, attempt: u32) -> Result<Member, EffectError> {
         Ok((
             AtomicCommitEntry {
+                call_surface: None,
                 event: self.event(attempt)?,
                 options: CommitOptions::default(),
                 intent: StageAppendIntent::NonDataStageFact,
@@ -364,7 +365,7 @@ impl<C: SinkRole<In>, In: TypedPayload + Send + Sync + 'static> SinkGroup<C, In>
                         .map(|(pending, call)| (pending, call.request))
                         .unzip();
                     *input = calls[0].index;
-                    let mut physical = shared_call(
+                    let mut physical = group_call(
                         &cores,
                         &mut calls,
                         requests.into(),
@@ -519,7 +520,7 @@ impl<C: SinkRole<In>, In: TypedPayload + Send + Sync + 'static> SinkGroup<C, In>
     }
 }
 
-struct SharedResult<T> {
+struct GroupCall<T> {
     outcome: EffectBoundaryOutcome,
     replies: std::vec::IntoIter<T>,
     controls: Vec<ChainEvent>,
@@ -599,13 +600,13 @@ impl<R: SinkRequest> PhysicalWrite<R> {
     }
 }
 
-async fn shared_call<R: SinkRequest>(
+async fn group_call<R: SinkRequest>(
     cores: &[EffectsCore],
     pending: &mut [Pending],
     requests: Arc<[R]>,
     system: Option<Arc<dyn SinkGroupSystem<R>>>,
     prestarted: bool,
-) -> Result<SharedResult<R::Outcome>, EffectError> {
+) -> Result<GroupCall<R::Outcome>, EffectError> {
     let reservations = Mutex::new(
         pending
             .iter_mut()
@@ -732,7 +733,7 @@ async fn shared_call<R: SinkRequest>(
             ))
         }
     };
-    Ok(SharedResult {
+    Ok(GroupCall {
         outcome,
         replies: replies.into_iter(),
         controls,

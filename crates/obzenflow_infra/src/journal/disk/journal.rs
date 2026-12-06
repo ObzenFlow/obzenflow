@@ -51,10 +51,10 @@ use ulid::Ulid;
 
 /// Global registry of per-path read/write locks so all DiskJournal instances
 /// that point at the same file coordinate access and prevent torn reads.
-type SharedJournalState = (Arc<RwLock<()>>, JournalObservability);
-static JOURNAL_LOCKS: OnceLock<Mutex<HashMap<PathBuf, SharedJournalState>>> = OnceLock::new();
+type JournalFileState = (Arc<RwLock<()>>, JournalObservability);
+static JOURNAL_LOCKS: OnceLock<Mutex<HashMap<PathBuf, JournalFileState>>> = OnceLock::new();
 
-pub(super) fn shared_state_for_path(path: &Path) -> (Arc<RwLock<()>>, JournalObservability) {
+pub(super) fn journal_file_state(path: &Path) -> (Arc<RwLock<()>>, JournalObservability) {
     // FLOWIP-120q: key by a normalized absolute path so the same file maps to one
     // lock regardless of how the path is expressed (relative vs absolute), so a
     // reader and a writer that reach the same file by different spellings still
@@ -81,16 +81,12 @@ pub struct DiskJournal<T: JournalEvent> {
     run_id: FlowId,
     /// Path to the log file
     path: PathBuf,
-    /// Shared synchronous file handle for appends (opened once)
     write_file: Arc<Mutex<StdFile>>,
     sync: JournalSync,
     /// Event id to frame offset, built by the first `read_event`
     index: Arc<RwLock<Option<HashMap<Ulid, u64>>>>,
     /// Disposable known frame boundary for bounded reverse-tail discovery.
     last_frame: Arc<AtomicU64>,
-    /// Shared lock to coordinate readers/writers
-    ///
-    /// Writers take a write lock; readers take a read lock to avoid torn lines.
     read_write_lock: Arc<RwLock<()>>,
     /// Last committed record of this physical journal, independent of authorship
     last_commit: Arc<RwLock<Option<JournalClock>>>,
@@ -164,8 +160,6 @@ impl<T: JournalEvent> DiskJournal<T> {
                         );
                     }
                 }
-                // Recovery may truncate a torn suffix. Keep the locked original
-                // descriptor as the one append FD shared by every journal clone.
                 drop(open_append_file(&log_path, interrupted)?);
                 Ok((
                     (writer_lease, last_frame, last_commit, committed_end),
@@ -186,8 +180,8 @@ impl<T: JournalEvent> DiskJournal<T> {
             sync,
             last_frame: Arc::new(AtomicU64::new(last_frame)),
             index: Arc::new(RwLock::new(None)),
-            read_write_lock: shared_state_for_path(&log_path).0,
-            observability: shared_state_for_path(&log_path).1,
+            read_write_lock: journal_file_state(&log_path).0,
+            observability: journal_file_state(&log_path).1,
             last_commit: Arc::new(RwLock::new(last_commit)),
             poisoned: Arc::new(AtomicBool::new(false)),
             health: AppendHealth::open(committed_records, Some(committed_end)),
@@ -327,10 +321,6 @@ impl<T: JournalEvent + 'static> obzenflow_core::journal::JournalStorage<T> for D
             return Ok(events);
         }
 
-        // FLOWIP-120q full-read lock: hold the shared read lock so an in-process
-        // append cannot be observed mid-frame, and scan with sealed/full-scan
-        // policy so corruption fails loud instead of silently shortening the
-        // causally-ordered snapshot derived from this enumeration.
         let _read_guard = self.read_write_lock.read().await;
 
         let file = File::open(&self.path)

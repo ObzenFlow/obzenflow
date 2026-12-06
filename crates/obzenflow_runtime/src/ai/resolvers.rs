@@ -10,8 +10,7 @@ use std::sync::Arc;
 
 /// The model resolvers a build can bind AI stages with, one per AI family.
 ///
-/// A host installs its resolvers with
-/// [`FlowBuildContext::with_ai_models`](crate::run_context::FlowBuildContext::with_ai_models).
+/// A host installs its resolvers with `obzenflow_dsl::FlowBuildContext::with_ai_models`.
 #[derive(Clone, Default)]
 pub struct AiModelResolvers {
     resolvers: HashMap<TypeId, Arc<dyn Any + Send + Sync>>,

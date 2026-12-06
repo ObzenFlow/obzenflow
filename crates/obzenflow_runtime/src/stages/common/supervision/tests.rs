@@ -24,7 +24,7 @@ use crate::supervised_base::publication;
 use async_trait::async_trait;
 use obzenflow_core::event::identity::JournalWriterId;
 use obzenflow_core::event::payloads::execution_payload::{
-    BackpressureFact, CircuitBreakerFact, ExecutionPayload,
+    BackpressureFact, CircuitBreakerFact, ControlSurface, ExecutionPayload,
 };
 use obzenflow_core::event::{ChainEvent, ChainEventFactory, ChainPayload, JournalEvent};
 use obzenflow_core::id::JournalId;
@@ -1148,10 +1148,12 @@ async fn atomic_group_accounts_every_member_in_its_owned_history() {
                     observer_scope: MiddlewareExecutionScope::LiveHandler,
                 };
                 let mut entries = vec![AtomicCommitEntry {
+                    call_surface: None,
                     event: ChainEventFactory::execution_event(
                         stage.into(),
                         ExecutionPayload::CircuitBreaker(CircuitBreakerFact::Closed {
                             unit: "stage".into(),
+                            surface: ControlSurface::SourcePoll,
                             success_count: 1,
                             recovery_duration_ms: 1,
                         }),
@@ -1161,6 +1163,7 @@ async fn atomic_group_accounts_every_member_in_its_owned_history() {
                 }];
                 for n in 0..2 {
                     entries.push(AtomicCommitEntry {
+                        call_surface: None,
                         event: ChainEventFactory::data_event(
                             stage.into(),
                             "x",
@@ -1175,6 +1178,7 @@ async fn atomic_group_accounts_every_member_in_its_owned_history() {
                     });
                 }
                 entries.push(AtomicCommitEntry {
+                    call_surface: None,
                     event: ChainEventFactory::eof_event(stage.into(), true),
                     options: CommitOptions::default(),
                     intent: StageAppendIntent::NonDataStageFact,
@@ -1239,6 +1243,12 @@ async fn atomic_group_accounts_every_member_in_its_owned_history() {
     );
 }
 
+fn payment_effect() -> ControlSurface {
+    ControlSurface::Effect {
+        effect_type: "payment.authorize".into(),
+    }
+}
+
 fn retry_group(stage: StageId) -> Vec<super::output_committer::AtomicCommitEntry> {
     use super::output_committer::{AtomicCommitEntry, CommitOptions, StageAppendIntent};
     use obzenflow_core::event::payloads::effect_payload::EffectCursor;
@@ -1270,6 +1280,7 @@ fn retry_group(stage: StageId) -> Vec<super::output_committer::AtomicCommitEntry
     ]
     .into_iter()
     .map(|fact| AtomicCommitEntry {
+        call_surface: Some(payment_effect()),
         event: ChainEventFactory::execution_event(stage.into(), ExecutionPayload::Recovery(fact)),
         options: CommitOptions::default(),
         intent: StageAppendIntent::FrameworkObservability,
@@ -1310,7 +1321,12 @@ async fn recovery_group_commit_carries_cumulative_counts() {
             .unwrap();
 
         let rows = journal.appended();
-        let retry = |row: &ChainEvent| row.runtime.as_ref().unwrap().accounting.retry.clone();
+        let retry = |row: &ChainEvent| {
+            let accounting = &row.runtime.as_ref().unwrap().accounting;
+            assert_eq!(accounting.control_by_unit.len(), 1);
+            assert_eq!(accounting.control_by_unit[0].surface, payment_effect());
+            accounting.control_by_unit[0].retry.clone()
+        };
         assert_eq!(
             rows.iter()
                 .map(|row| retry(row).scheduled_total)
@@ -1324,7 +1340,10 @@ async fn recovery_group_commit_carries_cumulative_counts() {
             1
         );
         assert_eq!(whole.backoff_ms_total, 500);
-        assert_eq!(instrumentation.snapshot().accounting.retry, whole);
+        assert_eq!(
+            instrumentation.snapshot().accounting.control_by_unit[0].retry,
+            whole
+        );
     }
 }
 
@@ -1349,7 +1368,168 @@ async fn failed_recovery_append_counts_nothing() {
         .commit_atomic_group("retry-progress", retry_group(stage), None)
         .await
         .expect_err("this journal refuses a multi-row group");
-    assert!(instrumentation.snapshot().accounting.retry.is_empty());
+    assert!(instrumentation
+        .snapshot()
+        .accounting
+        .control_by_unit
+        .is_empty());
+}
+
+fn control_rows(
+    stage: StageId,
+    reproduced: bool,
+) -> Vec<super::output_committer::AtomicCommitEntry> {
+    use super::output_committer::{AtomicCommitEntry, CommitOptions, StageAppendIntent};
+    use obzenflow_core::event::chain_event::{
+        CircuitBreakerAttemptSettledEventParams, CircuitBreakerOpenedEventParams,
+    };
+    use obzenflow_core::event::payloads::effect_payload::EffectCursor;
+    use obzenflow_core::event::payloads::execution_payload::{
+        CircuitBreakerHealthClassification, CircuitBreakerOpenTrigger, RateLimiterFact,
+    };
+    use obzenflow_core::event::provenance::causality_context::CausalInput;
+    use obzenflow_core::event::provenance::ReplayContext;
+
+    let writer = WriterId::from(StageId::new());
+    let parent = ChainEventFactory::data_event(writer, "order", NonZeroU32::MIN, json!({}));
+    let settled = |health, slow| {
+        ChainEventFactory::circuit_breaker_attempt_settled(
+            writer,
+            CircuitBreakerAttemptSettledEventParams {
+                member_cursors: Vec::new(),
+                unit: "authorize_payment".into(),
+                surface: payment_effect(),
+                cursor: EffectCursor::new("flow", "authorize_payment", 1, 0),
+                attempt: 1,
+                health_classification: health,
+                slow,
+                dependency_elapsed_ms: 1,
+                admission_wait_ms: 0,
+            },
+            CausalInput::of(&parent),
+        )
+    };
+    let delayed = |delay_ms| {
+        ChainEventFactory::execution_event(
+            writer,
+            ExecutionPayload::RateLimiter(RateLimiterFact::Delayed {
+                unit: "authorize_payment".into(),
+                surface: payment_effect(),
+                delay_ms,
+                current_rate: 2.0,
+                limit_rate: 1.0,
+            }),
+        )
+    };
+    [
+        ChainEventFactory::circuit_breaker_opened(
+            writer,
+            CircuitBreakerOpenedEventParams {
+                unit: "authorize_payment".into(),
+                surface: payment_effect(),
+                cooldown_ms: 5_000,
+                trigger: CircuitBreakerOpenTrigger::ConsecutiveFailures,
+                observed_calls: 3,
+                error_rate: 1.0,
+                failure_count: 3,
+                slow_call_rate: None,
+                slow_call_count: None,
+                last_error: None,
+            },
+        ),
+        settled(CircuitBreakerHealthClassification::TransientFailure, true),
+        settled(CircuitBreakerHealthClassification::Success, false),
+        delayed(125),
+        delayed(250),
+    ]
+    .into_iter()
+    .map(|mut event| {
+        if reproduced {
+            event.replay_context = Some(ReplayContext {
+                original_event_id: event.id,
+                original_flow_id: "00000000000000000000000002".into(),
+                original_stage_id: StageId::new(),
+            });
+        }
+        event.flow_context.stage_id = stage;
+        AtomicCommitEntry {
+            call_surface: None,
+            event,
+            options: CommitOptions::default(),
+            intent: StageAppendIntent::FrameworkObservability,
+        }
+    })
+    .collect()
+}
+
+async fn commit_control_rows(reproduced: bool) -> (Vec<ChainEvent>, Arc<StageInstrumentation>) {
+    use super::output_committer::OutputCommitter;
+    let stage = StageId::new();
+    let journal = Arc::new(CreditCheckingJournal::new(
+        JournalOwner::stage(stage),
+        make_writer_with_window(NonZeroU64::new(2).unwrap()).1,
+        2,
+    ));
+    let data_journal: Arc<dyn Journal<ChainEvent>> = journal.clone();
+    let instrumentation = Arc::new(StageInstrumentation::new());
+    let committer = OutputCommitter {
+        data_journal: &data_journal,
+        flow_context: None,
+        instrumentation: Some(&instrumentation),
+        heartbeat_state: None,
+        output_contract: None,
+        backpressure_writer: None,
+        observer_scope: MiddlewareExecutionScope::StrictReplayHandler,
+    };
+    committer
+        .commit_atomic_group("control-rows", control_rows(stage, reproduced), None)
+        .await
+        .unwrap();
+    (journal.appended(), instrumentation)
+}
+
+#[tokio::test]
+async fn replay_series_journal_facts_returns_counts() {
+    use obzenflow_core::event::payloads::execution_payload::CircuitBreakerHealthClassification;
+    let (rows, instrumentation) = commit_control_rows(true).await;
+    let accounting = &rows.last().unwrap().runtime.as_ref().unwrap().accounting;
+    assert_eq!(accounting.control_by_unit.len(), 1);
+    let unit = &accounting.control_by_unit[0];
+    assert_eq!(unit.surface, payment_effect());
+    assert_eq!(unit.circuit_breaker.opened_total, 1);
+    assert_eq!(unit.circuit_breaker.requests_total(), 2);
+    assert_eq!(unit.circuit_breaker.failures_total(), 1);
+    assert_eq!(
+        unit.circuit_breaker
+            .calls(CircuitBreakerHealthClassification::Success),
+        1
+    );
+    assert_eq!(unit.circuit_breaker.slow_total, 1);
+    assert_eq!(unit.rate_limiter.delayed_total, 2);
+    assert_eq!(unit.rate_limiter.delay_ms_total, 375);
+    assert!(unit.retry.is_empty());
+    assert_eq!(
+        instrumentation.snapshot().accounting.control_by_unit,
+        accounting.control_by_unit
+    );
+}
+
+#[tokio::test]
+async fn control_fact_live_skips_unit_count() {
+    let (rows, instrumentation) = commit_control_rows(false).await;
+    assert_eq!(rows.len(), 5);
+    assert!(rows.iter().all(|row| row
+        .runtime
+        .as_ref()
+        .unwrap()
+        .accounting
+        .control_by_unit
+        .is_empty()));
+    assert!(instrumentation
+        .snapshot()
+        .accounting
+        .control_by_unit
+        .is_empty());
 }
 
 #[tokio::test]

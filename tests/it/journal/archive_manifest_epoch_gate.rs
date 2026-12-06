@@ -319,10 +319,10 @@ async fn claimed_hosted_slot_fails_preflight() {
             })
             .unwrap();
         }
-        let shared_slot = slot.clone();
+        let hosted_slot = slot.clone();
         let definition = FlowDefinition::materialize(move |_| {
-            let first = subscribe(InputIngress).through(Port::to(HostedInput(shared_slot.clone())));
-            let second = subscribe(InputIngress).through(Port::to(HostedInput(shared_slot)));
+            let first = subscribe(InputIngress).through(Port::to(HostedInput(hosted_slot.clone())));
+            let second = subscribe(InputIngress).through(Port::to(HostedInput(hosted_slot)));
             Ok(flow! {
                 name: "hosted_slot_ownership_preflight",
                 journals: disk_journals(journal_root),

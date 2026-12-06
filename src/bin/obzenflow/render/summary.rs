@@ -2,9 +2,6 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! Manifest metadata and observed journal counts. Completion comes only from
-//! the shared reader's journal evidence, never the manifest or a live lookup.
-
 use super::*;
 
 #[path = "summary/clocks.rs"]

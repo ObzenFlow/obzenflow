@@ -63,14 +63,50 @@
             "errors_by_kind": {},
             "data_outputs_by_event_type": [],
             "data_inputs_by_upstream_event_type": [],
-            "retry": {
-              "scheduled_total": 18446744073709551615,
-              "calls_by_outcome": {
-                "succeeded": 9007199254740993,
-                "attempt_limit": 1
+            "control_by_unit": [
+              {
+                "surface": "source_poll",
+                "effect_type": "",
+                "retry": {
+                  "scheduled_total": 1,
+                  "calls_by_outcome": {},
+                  "backoff_ms_total": 0
+                },
+                "circuit_breaker": {
+                  "opened_total": 0,
+                  "calls_by_health": {},
+                  "slow_total": 0
+                },
+                "rate_limiter": {
+                  "delayed_total": 0,
+                  "delay_ms_total": 0
+                }
               },
-              "backoff_ms_total": 15479
-            }
+              {
+                "surface": "effect",
+                "effect_type": "payments.authorise",
+                "retry": {
+                  "scheduled_total": 18446744073709551615,
+                  "calls_by_outcome": {
+                    "succeeded": 9007199254740993,
+                    "attempt_limit": 1
+                  },
+                  "backoff_ms_total": 15479
+                },
+                "circuit_breaker": {
+                  "opened_total": 18446744073709551615,
+                  "calls_by_health": {
+                    "success": 1,
+                    "transient_failure": 9007199254740993
+                  },
+                  "slow_total": 2
+                },
+                "rate_limiter": {
+                  "delayed_total": 1001,
+                  "delay_ms_total": 18446744073709551615
+                }
+              }
+            ]
           }
         },
         "composite_activations": []

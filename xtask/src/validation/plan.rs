@@ -163,7 +163,7 @@ impl Lane {
         match (configured, self) {
             (Some(directory), _) => BuildDirectory::Configured(root.join(directory)),
             (None, Self::Default | Self::JournalFixtures | Self::Performance) => {
-                BuildDirectory::Shared(root.join("target"))
+                BuildDirectory::Workspace(root.join("target"))
             }
             (None, lane) => BuildDirectory::Lane(root.join("target/lanes").join(lane.name())),
         }
@@ -181,7 +181,7 @@ impl Lane {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum BuildDirectory {
-    Shared(PathBuf),
+    Workspace(PathBuf),
     Lane(PathBuf),
     Configured(PathBuf),
 }
@@ -189,7 +189,7 @@ pub(super) enum BuildDirectory {
 impl BuildDirectory {
     pub(super) fn path(&self) -> &Path {
         match self {
-            Self::Shared(path) | Self::Lane(path) | Self::Configured(path) => path,
+            Self::Workspace(path) | Self::Lane(path) | Self::Configured(path) => path,
         }
     }
 }
@@ -625,7 +625,7 @@ mod tests {
     fn default_lane_builds_in_target() {
         assert_eq!(
             Lane::Default.build_directory(Path::new("/repo"), None),
-            BuildDirectory::Shared(PathBuf::from("/repo/target"))
+            BuildDirectory::Workspace(PathBuf::from("/repo/target"))
         );
     }
 

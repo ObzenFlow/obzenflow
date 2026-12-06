@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! The small vocabulary shared by ordinary flow applications.
+//! The `prelude` module holds the small vocabulary that an ordinary flow application uses.
 //!
 //! Import specialised capabilities explicitly from their owning facade module.
 

@@ -2,8 +2,6 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! Shared supervisor helpers
-//!
 //! This module contains free functions and small types extracted from the
 //! per-stage supervisor event loops. Each helper is designed to be called
 //! from any supervisor (transform, stateful, sink, join, source) without

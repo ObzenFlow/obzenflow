@@ -43,29 +43,28 @@ fn unique_journal_dir(prefix: &str) -> std::path::PathBuf {
     std::path::PathBuf::from("target").join(format!("{prefix}_{suffix}"))
 }
 
-async fn rate_limiter_delayed_total_from_runtime_context(
-    stage_journal: &Arc<dyn Journal<ChainEvent>>,
-) -> Result<u64> {
+async fn rate_limiter_delayed_facts(stage_journal: &Arc<dyn Journal<ChainEvent>>) -> Result<u64> {
+    use obzenflow_core::event::payloads::execution_payload::{ExecutionPayload, RateLimiterFact};
+    use obzenflow_core::event::ChainPayload;
     let mut reader = stage_journal
         .reader()
         .await
         .map_err(|e| anyhow!("failed to create stage journal reader: {e}"))?;
 
-    let mut delayed_total: u64 = 0;
+    let mut delayed: u64 = 0;
     loop {
         match reader.next().await {
-            Ok(Some(envelope)) => {
-                if let Some(limiter) = envelope
-                    .envelope
-                    .observability
-                    .as_ref()
-                    .and_then(|packet| packet.runtime.as_ref())
-                    .and_then(|runtime| runtime.rate_limiter.as_ref())
-                {
-                    delayed_total = delayed_total.max(limiter.delayed_total);
+            Ok(Some(record)) => {
+                if matches!(
+                    record.payload,
+                    ChainPayload::Execution(ExecutionPayload::RateLimiter(
+                        RateLimiterFact::Delayed { .. }
+                    ))
+                ) {
+                    delayed += 1;
                 }
             }
-            Ok(None) => return Ok(delayed_total),
+            Ok(None) => return Ok(delayed),
             Err(e) => return Err(anyhow!("failed to read stage journal: {e}")),
         }
     }
@@ -147,10 +146,10 @@ async fn rate_limiter_low_rate_half_eps_processes_all_events() -> Result<()> {
         .map_err(|e| anyhow!("low-rate flow run failed: {e}"))?;
 
     assert_eq!(count.load(Ordering::Relaxed), 2);
-    let delayed = rate_limiter_delayed_total_from_runtime_context(&throttled_journal).await?;
+    let delayed = rate_limiter_delayed_facts(&throttled_journal).await?;
     assert!(
         delayed >= 1,
-        "expected at least one source rate limiter delayed admission in runtime context"
+        "expected at least one delayed admission fact of the source rate limiter"
     );
 
     Ok(())
@@ -444,10 +443,10 @@ async fn rate_limiter_source_stage_limits_per_poll_and_documents_batching() -> R
         .map_err(|e| anyhow!("source poll-gating flow run failed: {e}"))?;
 
     assert_eq!(count.load(Ordering::Relaxed), 4);
-    let delayed = rate_limiter_delayed_total_from_runtime_context(&src_journal).await?;
+    let delayed = rate_limiter_delayed_facts(&src_journal).await?;
     assert!(
         delayed >= 1,
-        "expected at least one source rate limiter delayed admission in runtime context"
+        "expected at least one delayed admission fact of the source rate limiter"
     );
 
     Ok(())
@@ -502,7 +501,7 @@ async fn rate_limiter_async_finite_does_not_charge_eof_poll() -> Result<()> {
         .map_err(|e| anyhow!("async EOF no-charge flow run failed: {e}"))?;
 
     assert_eq!(count.load(Ordering::Relaxed), 2);
-    let delayed = rate_limiter_delayed_total_from_runtime_context(&src_journal).await?;
+    let delayed = rate_limiter_delayed_facts(&src_journal).await?;
     assert_eq!(
         delayed, 0,
         "FLOWIP-114m: async finite EOF poll must not consume a rate-limiter token"
@@ -545,7 +544,7 @@ async fn rate_limiter_sync_finite_does_not_charge_eof_poll() -> Result<()> {
         .map_err(|e| anyhow!("sync EOF no-charge flow run failed: {e}"))?;
 
     assert_eq!(count.load(Ordering::Relaxed), 2);
-    let delayed = rate_limiter_delayed_total_from_runtime_context(&src_journal).await?;
+    let delayed = rate_limiter_delayed_facts(&src_journal).await?;
     assert_eq!(
         delayed, 0,
         "FLOWIP-114m: sync finite EOF poll must not consume a rate-limiter token"
@@ -592,7 +591,7 @@ async fn rate_limiter_async_finite_does_not_charge_empty_batch() -> Result<()> {
         .map_err(|e| anyhow!("async empty-batch no-charge flow run failed: {e}"))?;
 
     assert_eq!(count.load(Ordering::Relaxed), 2);
-    let delayed = rate_limiter_delayed_total_from_runtime_context(&src_journal).await?;
+    let delayed = rate_limiter_delayed_facts(&src_journal).await?;
     assert_eq!(
         delayed, 0,
         "FLOWIP-114m: empty async batch must not consume a rate-limiter token"
@@ -639,7 +638,7 @@ async fn rate_limiter_sync_finite_does_not_charge_empty_batch() -> Result<()> {
         .map_err(|e| anyhow!("sync empty-batch no-charge flow run failed: {e}"))?;
 
     assert_eq!(count.load(Ordering::Relaxed), 2);
-    let delayed = rate_limiter_delayed_total_from_runtime_context(&src_journal).await?;
+    let delayed = rate_limiter_delayed_facts(&src_journal).await?;
     assert_eq!(
         delayed, 0,
         "FLOWIP-114m: empty sync batch must not consume a rate-limiter token"
@@ -686,7 +685,7 @@ async fn rate_limiter_async_finite_does_not_charge_source_error() -> Result<()> 
         .map_err(|e| anyhow!("async error no-charge flow run failed: {e}"))?;
 
     assert_eq!(count.load(Ordering::Relaxed), 2);
-    let delayed = rate_limiter_delayed_total_from_runtime_context(&src_journal).await?;
+    let delayed = rate_limiter_delayed_facts(&src_journal).await?;
     assert_eq!(
         delayed, 0,
         "FLOWIP-114m: async source error must not consume a rate-limiter token"
@@ -733,7 +732,7 @@ async fn rate_limiter_sync_finite_does_not_charge_source_error() -> Result<()> {
         .map_err(|e| anyhow!("sync error no-charge flow run failed: {e}"))?;
 
     assert_eq!(count.load(Ordering::Relaxed), 2);
-    let delayed = rate_limiter_delayed_total_from_runtime_context(&src_journal).await?;
+    let delayed = rate_limiter_delayed_facts(&src_journal).await?;
     assert_eq!(
         delayed, 0,
         "FLOWIP-114m: sync source error must not consume a rate-limiter token"
@@ -839,9 +838,6 @@ async fn rate_limiter_join_stage_rejects_rate_limit_middleware() -> Result<()> {
     Ok(())
 }
 
-/// FLOWIP-115d (AC51/AC52): a built-in rate limiter on a pure-sync transform
-/// fails the build. The transform shell has no live I/O to pace, so the shared
-/// FLOWIP-120c H1 guard rejects it and names the legitimate destinations.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rate_limiter_transform_stage_rejects_rate_limit_middleware() -> Result<()> {
     let (sink, _count) = counting_sink::<RateLimiterTestEvent>();

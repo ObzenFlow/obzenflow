@@ -133,7 +133,7 @@ async fn legacy_slots_and_override_families_do_not_merge_observer_attachments() 
             }
         })
     })
-    .build(obzenflow_runtime::run_context::FlowBuildContext::for_tests())
+    .build(obzenflow_dsl::FlowBuildContext::for_tests())
     .await
     .expect("distinct observer labels define independent attachments");
 
@@ -206,7 +206,7 @@ async fn duplicate_builtin_controls_are_rejected_before_materialisation() {
             }
         })
     })
-    .build(obzenflow_runtime::run_context::FlowBuildContext::for_tests())
+    .build(obzenflow_dsl::FlowBuildContext::for_tests())
     .await;
 
     let error = built.err().expect("duplicate source controls must fail");
@@ -259,7 +259,7 @@ async fn repeated_observer_labels_are_rejected_before_materialisation() {
             }
         })
     })
-    .build(obzenflow_runtime::run_context::FlowBuildContext::for_tests())
+    .build(obzenflow_dsl::FlowBuildContext::for_tests())
     .await;
 
     let error = built

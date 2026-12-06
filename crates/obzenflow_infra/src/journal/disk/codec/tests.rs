@@ -55,7 +55,7 @@ fn decode(path: &Path, offset: u64, bytes: &[u8]) -> Result<JournalRecord<ChainP
 }
 
 #[test]
-fn ordinary_and_measured_decode_share_validation_and_record_values() {
+fn measured_decode_returns_ordinary_records() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("decode-modes.log");
     let store = DefinitionStore::default();
@@ -77,7 +77,7 @@ fn ordinary_and_measured_decode_share_validation_and_record_values() {
         assert_eq!(sizes.records, 1);
         assert_eq!(sizes.packets, 1);
         assert_eq!(
-            sizes.provenance + sizes.observability + sizes.payload + sizes.shared,
+            sizes.provenance + sizes.observability + sizes.payload + sizes.framing,
             bytes.len()
         );
         for malformed in [&body[..body.len() - 1], &[body, &[0]].concat()] {
@@ -295,7 +295,7 @@ fn representative_records_preserve_all_fields_and_attribute_complete_origin_cost
             )
             .or_default();
         family.0 += 1;
-        family.1 += sizes.provenance as f64 + sizes.shared as f64 / 2.0;
+        family.1 += sizes.provenance as f64 + sizes.framing as f64 / 2.0;
         family.2 += sizes.inline_definition_counts[2];
     }
     assert_eq!(origin_count, test_data::RECORDS_PER_STAGE + 1);
@@ -500,13 +500,7 @@ fn complete_observation_record() -> JournalRecord<ChainPayload> {
             "event_loops_total":u64::MAX,"event_loops_with_work_total":0,
             "timing":{"processing_time_count":u64::MAX,"processing_time_sum_nanos":u64::MAX,
                 "recent_p50_ms":0,"recent_p90_ms":null,"recent_p95_ms":1,"recent_p99_ms":u64::MAX,"recent_p999_ms":u64::MAX,
-                "window":{"started_at_ms":0,"ended_at_ms":u64::MAX}},
-            "circuit_breaker":{"observed_state":"half_open","requests_total":u64::MAX,"successes_total":0,"failures_total":1,"slow_total":2,"rejections_total":3,"opened_total":4,
-                "time_closed_seconds":-0.0,"time_open_seconds":f64::MAX,"time_half_open_seconds":f64::MIN_POSITIVE},
-            "rate_limiter":{"events_total":u64::MAX,"delayed_total":1,"tokens_consumed_total":-0.0,"delay_seconds_total":0.125,"bucket_tokens":f64::MIN_POSITIVE,"bucket_capacity":f64::MAX},
-            "effect_circuit_breakers":[{"effect_type":"payments.authorise","cb_requests_total":u64::MAX,"cb_successes_total":1,"cb_failures_total":2,"cb_slow_total":3,"cb_rejections_total":4,"cb_opened_total":5,
-                "cb_time_closed_seconds":-0.0,"cb_time_open_seconds":0.25,"cb_time_half_open_seconds":0.5,"cb_state":0.5}],
-            "effect_rate_limiters":[{"effect_type":"payments.authorise","rl_events_total":u64::MAX,"rl_delayed_total":1001,"rl_tokens_consumed_total":-0.0,"rl_delay_seconds_total":f64::MIN_POSITIVE,"rl_bucket_tokens":12.5,"rl_bucket_capacity":100.0}]},
+                "window":{"started_at_ms":0,"ended_at_ms":u64::MAX}}},
         "runtime_snapshot":{"capture":snapshot_capture,"fsm_state":"Running","progress":{"reader_seq":u64::MAX,"writer_seq":1000,
             "last_consumed_event_id":parent,"last_consumed_writer":JournalWriterId::new(),"last_consumed_vector_clock":clock,
             "last_emitted_event_id":value["envelope"]["provenance"]["event"]["id"],"last_emitted_writer":author}},
@@ -514,9 +508,9 @@ fn complete_observation_record() -> JournalRecord<ChainPayload> {
         "sli":{"availability":1.0,"error_budget_remaining":-0.0,"latency_budget_used":0.125},
         "records":[
             {"observation_type":"llm","metadata":{"schema_version":1,"provider":"fixture","model":"complete-model","hashes":{"version":"sha256-v1","prompt_hash":"a","params_hash":"b","schema_hash":"c"},"usage":{"source":"provider","input_tokens":1001,"output_tokens":1000,"total_tokens":2001},"cache":{"mode":"replay","hit":true}}},
-            {"observation_type":"circuit_breaker_summary","unit":"stage","effect_type":"effect","window_duration_s":1,"requests_processed":2,"requests_rejected":3,"observed_state":"open","consecutive_failures":4,"rejection_rate":-0.0,"successes_total":5,"failures_total":6,"opened_total":7,"time_in_closed_seconds":0.0,"time_in_open_seconds":0.5,"time_in_half_open_seconds":0.25},
-            {"observation_type":"rate_limiter_activity","unit":"stage","effect_type":"effect","window_ms":1,"delayed_events":2,"delay_ms_total":3,"delay_ms_max":4,"limit_rate":-0.0},
-            {"observation_type":"rate_limiter_utilisation","unit":"stage","utilization_percent":0.25,"events_in_window":u64::MAX,"window_size_ms":0},
+            {"observation_type":"circuit_breaker_summary","unit":"stage","surface":"effect","effect_type":"effect","window_duration_s":1,"requests_processed":2,"requests_rejected":3,"observed_state":"open","consecutive_failures":4,"rejection_rate":-0.0},
+            {"observation_type":"rate_limiter_activity","unit":"stage","surface":"effect","effect_type":"effect","window_ms":1,"delayed_events":2,"delay_ms_total":3,"delay_ms_max":4,"limit_rate":-0.0},
+            {"observation_type":"rate_limiter_utilisation","unit":"stage","surface":"source_poll","effect_type":"","utilization_percent":0.25,"events_in_window":u64::MAX,"window_size_ms":0},
             {"observation_type":"backpressure_activity","window_ms":0,"delayed_events":1,"delay_ms_total":2,"delay_ms_max":3,"min_credit":0,"limiting_downstream_stage_id":StageId::new()},
             {"observation_type":"resource_usage","cpu_percent":-0.0,"memory_bytes":u64::MAX,"thread_count":null},
             {"observation_type":"http_pull","requests_total":u64::MAX,"responses_2xx":1,"responses_4xx":2,"responses_5xx":3,"rate_limited_total":4},
@@ -826,12 +820,12 @@ fn codec_current_schema_reproduces_fixtures() {
         if let Some(packet) = record.into_parts().0.observability {
             let families =
                 obzenflow_core::event::observability::observation_families(packet).unwrap();
-            assert_eq!(families.len(), 25);
+            assert_eq!(families.len(), 21);
             let keys: std::collections::HashSet<_> = families.iter().map(|(key, _)| key).collect();
             assert_eq!(
                 keys.len(),
                 families.len(),
-                "independent measurements must not share a retention key"
+                "each independent measurement must have its own retention key"
             );
         }
     }

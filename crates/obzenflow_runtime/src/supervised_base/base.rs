@@ -3,9 +3,6 @@
 // https://obzenflow.dev
 
 //! Common base functionality for supervised state machines
-//!
-//! This module provides shared types and traits used by both self-supervised
-//! and handler-supervised state machine implementations.
 
 use obzenflow_core::event::payloads::supervisor_descriptor::{
     SupervisionMode, SupervisorDescriptor, SupervisorKind,
@@ -54,7 +51,6 @@ pub trait Supervisor {
     /// The actual supervisor family, independent of its task name or event types.
     fn supervisor_kind(&self) -> SupervisorKind;
 
-    /// Shared canonical namespace for this author's existing publications.
     fn event_prefix(&self) -> String {
         let mode = if self.supervisor_kind().is_runtime() {
             SupervisionMode::SelfSupervised

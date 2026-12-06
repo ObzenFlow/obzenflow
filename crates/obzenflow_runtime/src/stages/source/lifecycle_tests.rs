@@ -898,7 +898,7 @@ async fn placeholder_read_ends_input() {
 }
 
 #[tokio::test]
-async fn shared_cold_port_resolves_once() {
+async fn cold_port_two_declarations_resolves_once() {
     let builds = Arc::new(AtomicUsize::new(0));
     let script = Script(Arc::new(vec![vec![Marker::Row], vec![Marker::Row]]));
     let counted = builds.clone();
@@ -914,7 +914,7 @@ async fn shared_cold_port_resolves_once() {
     let ports = EffectPortRegistry::collect_from_declarations(
         left_declarations.iter().chain(right_declarations.iter()),
     )
-    .expect("one shared port registers once");
+    .expect("one port of two stages registers once");
     let runtime = |declarations: Vec<EffectDeclaration>| {
         declarations
             .iter()
@@ -1102,6 +1102,28 @@ async fn rate_limited_read_keeps_one_cursor() {
         .collect();
     assert_eq!(scheduled, [(1, 2)], "the failed attempt schedules the next");
     assert_eq!(facts(&data), 1);
+}
+
+#[tokio::test]
+async fn retry_series_source_query_returns_source_poll() {
+    use obzenflow_core::event::payloads::execution_payload::ControlSurface;
+    let limited = Limited::default();
+    let (source, ports, declarations) =
+        admitted::<dyn UnifiedAsyncFiniteSourceHandler, _>(LimitedRows(Port::to(limited.clone())));
+    let journals = run_finite(source, ports, declarations).await;
+    let data = journals.data.read_all_unordered().await.unwrap();
+
+    let units: Vec<(ControlSurface, u64)> = data
+        .iter()
+        .rev()
+        .find_map(|row| row.envelope.provenance.event.runtime.as_ref())
+        .expect("a committed row carries the accounting of its stage")
+        .accounting
+        .control_by_unit
+        .iter()
+        .map(|unit| (unit.surface.clone(), unit.retry.scheduled_total))
+        .collect();
+    assert_eq!(units, [(ControlSurface::SourcePoll, 1)]);
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

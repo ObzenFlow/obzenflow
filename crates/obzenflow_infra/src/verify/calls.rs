@@ -111,7 +111,7 @@ impl CallLogCheck {
 /// Judges each call log against the lineage that `run_dirs` record, given in
 /// any order.
 ///
-/// The lineage's first run is the manifests' shared `recorded_flow_id`, and
+/// The first run of the lineage is the `recorded_flow_id` that each manifest records, and
 /// its resumes are counted by their `resume` blocks. A manifest with a `rebuild`
 /// block names a rebuild run, whose calls do not count against the resumes. A
 /// call log that does not exist holds no calls.

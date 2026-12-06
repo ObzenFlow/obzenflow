@@ -2,14 +2,10 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! Shared stage-authored output commit helper (FLOWIP-120b).
-//!
 //! `OutputCommitter` centralizes the commit core for the stage-authored output
 //! paths that have been migrated to it: the supervisor pending-output drain,
 //! the immediate `fx.emit` path for typed derived facts, domain effect outcome
 //! facts, and the effects-layer reserved framework effect/capture record append.
-//! The shared core includes wide-event enrichment, per-type instrumentation,
-//! journal append and heartbeat tracking.
 //!
 //! This is not yet a type-system-enforced journal write boundary. Stage
 //! contexts still expose raw journal handles for control, error, delivery, and
@@ -38,7 +34,7 @@
 //! its compatibility append until typed outcome facts replace it.
 
 use crate::messaging::DeliveredRecord;
-use obzenflow_core::event::payloads::execution_payload::ExecutionPayload;
+use obzenflow_core::event::payloads::execution_payload::{ControlSurface, ExecutionPayload};
 use obzenflow_core::journal::AppendOptions;
 use std::sync::Arc;
 
@@ -248,21 +244,21 @@ pub(crate) enum StageAppendIntent {
 }
 
 enum GroupParents<'a> {
-    Shared(Option<&'a DeliveredRecord<ChainPayload>>),
+    Frame(Option<&'a DeliveredRecord<ChainPayload>>),
     Members(&'a [DeliveredRecord<ChainPayload>]),
 }
 
 impl GroupParents<'_> {
     fn member(&self, index: usize) -> Option<&DeliveredRecord<ChainPayload>> {
         match self {
-            Self::Shared(parent) => *parent,
+            Self::Frame(parent) => *parent,
             Self::Members(parents) => Some(&parents[index]),
         }
     }
 
     fn append_options(&self) -> Result<AppendOptions<ChainEvent>, CommitError> {
         match self {
-            Self::Shared(parent) => Ok(AppendOptions::from_record(
+            Self::Frame(parent) => Ok(AppendOptions::from_record(
                 parent.map(DeliveredRecord::record),
             )?),
             Self::Members(parents) => {
@@ -286,6 +282,7 @@ pub(crate) struct AtomicCommitEntry {
     pub event: ChainEvent,
     pub options: CommitOptions,
     pub intent: StageAppendIntent,
+    pub call_surface: Option<ControlSurface>,
 }
 
 impl StageAppendIntent {
@@ -294,8 +291,6 @@ impl StageAppendIntent {
     }
 }
 
-/// Shared commit path for migrated stage-authored outputs (FLOWIP-120b).
-///
 /// Holds borrowed handles for the duration of one commit. An absent handle
 /// (`None`) skips the corresponding step, which is how the effects layer
 /// reproduces its current bare append with only a journal handle.
@@ -378,10 +373,7 @@ impl OutputCommitter<'_> {
     /// Commit a fully-constructed event to the data journal.
     ///
     /// The event must already carry its content, identity, and any
-    /// effect-provenance or error status its author set. This applies the shared
-    /// commit core in the same order the drain used before Step 1: flow-context
-    /// enrichment, optional per-type counting, runtime-context enrichment,
-    /// journal append and heartbeat tracking. Each step
+    /// effect-provenance or error status its author set. Each step
     /// is gated on the relevant handle, so an effects-layer committer holding
     /// only a journal handle performs a bare append, exactly as
     /// `append_effect_record` did before Step 1.
@@ -431,7 +423,7 @@ impl OutputCommitter<'_> {
         intent: StageAppendIntent,
     ) -> Result<JournalRecord<ChainPayload>, CommitError> {
         let event = self
-            .prepare_prebuilt_with_intent(event, parent, options, intent)
+            .prepare_prebuilt_with_intent(event, parent, options, intent, None)
             .await?;
 
         // Direct facts are already past input admission, so this path must not
@@ -473,7 +465,7 @@ impl OutputCommitter<'_> {
             reservation.commit(1)?;
         }
 
-        self.account_committed(&written, options);
+        self.account_committed(&written, options, None);
         Ok(written)
     }
 
@@ -494,6 +486,7 @@ impl OutputCommitter<'_> {
                     parent.as_ref(),
                     options,
                     StageAppendIntent::NormalStageData,
+                    None,
                 )
                 .await?;
             let capture = committer.observation_capture(vec![(
@@ -517,7 +510,7 @@ impl OutputCommitter<'_> {
                 }
             };
             reservation.commit(1);
-            committer.account_committed(&written, options);
+            committer.account_committed(&written, options, None);
             Ok(written)
         })
         .await
@@ -641,7 +634,7 @@ impl OutputCommitter<'_> {
                 .commit_atomic_group_inline(
                     &group_id,
                     entries,
-                    GroupParents::Shared(parent.as_ref()),
+                    GroupParents::Frame(parent.as_ref()),
                 )
                 .await
         })
@@ -688,10 +681,16 @@ impl OutputCommitter<'_> {
                     parents.member(index),
                     entry.options,
                     entry.intent,
+                    entry.call_surface.as_ref(),
                 )
                 .await?;
             if let Some(snapshot) = &mut snapshot {
-                self.project_committed_output(snapshot, &event, entry.options);
+                self.project_committed_output(
+                    snapshot,
+                    &event,
+                    entry.options,
+                    entry.call_surface.as_ref(),
+                )?;
                 event = snapshot.clone().attach_to(event);
             }
             if entry.options.count_output && event.consumes_data_credit() {
@@ -704,7 +703,7 @@ impl OutputCommitter<'_> {
                 last_emission,
             });
             prepared.push(event);
-            metadata.push((entry.options, entry.intent));
+            metadata.push((entry.options, entry.intent, entry.call_surface));
         }
 
         let data_count = prepared
@@ -767,8 +766,8 @@ impl OutputCommitter<'_> {
                 .into(),
             ));
         }
-        for (envelope, (options, _)) in written.iter().zip(&metadata) {
-            self.account_committed(envelope, *options);
+        for (envelope, (options, _, call_surface)) in written.iter().zip(&metadata) {
+            self.account_committed(envelope, *options, call_surface.as_ref());
         }
         Ok(written)
     }
@@ -779,6 +778,7 @@ impl OutputCommitter<'_> {
         parent: Option<&DeliveredRecord<ChainPayload>>,
         options: CommitOptions,
         intent: StageAppendIntent,
+        call_surface: Option<&ControlSurface>,
     ) -> Result<ChainEvent, CommitError> {
         self.validate_prebuilt(&event, options)?;
 
@@ -822,7 +822,7 @@ impl OutputCommitter<'_> {
 
         if let Some(instrumentation) = self.instrumentation {
             let mut snapshot = instrumentation.capture_accounting();
-            self.project_committed_output(&mut snapshot, &event, options);
+            self.project_committed_output(&mut snapshot, &event, options, call_surface)?;
             event = snapshot.attach_to(event);
         }
 
@@ -866,12 +866,34 @@ impl OutputCommitter<'_> {
         snapshot: &mut RuntimeCapture,
         event: &ChainEvent,
         options: CommitOptions,
-    ) {
-        if let ChainPayload::Execution(ExecutionPayload::Recovery(fact)) = &event.payload {
-            snapshot.accounting.retry.record(fact);
+        call_surface: Option<&ControlSurface>,
+    ) -> Result<(), CommitError> {
+        if let ChainPayload::Execution(payload) = &event.payload {
+            match payload {
+                ExecutionPayload::Recovery(fact) => {
+                    let surface = call_surface
+                        .ok_or("a retry fact commits only with the unit of its call")?;
+                    snapshot.accounting.control_mut(surface).retry.record(fact);
+                }
+                ExecutionPayload::CircuitBreaker(fact) if event.replay_context.is_some() => {
+                    snapshot
+                        .accounting
+                        .control_mut(fact.surface())
+                        .circuit_breaker
+                        .record(fact);
+                }
+                ExecutionPayload::RateLimiter(fact) if event.replay_context.is_some() => {
+                    snapshot
+                        .accounting
+                        .control_mut(fact.surface())
+                        .rate_limiter
+                        .record(fact);
+                }
+                _ => {}
+            }
         }
         if !options.count_output || !event.consumes_data_credit() {
-            return;
+            return Ok(());
         }
         snapshot.accounting.events_emitted_total =
             snapshot.accounting.events_emitted_total.saturating_add(1);
@@ -913,12 +935,30 @@ impl OutputCommitter<'_> {
                     });
             }
         }
+        Ok(())
     }
 
-    fn account_committed(&self, written: &JournalRecord<ChainPayload>, options: CommitOptions) {
+    fn account_committed(
+        &self,
+        written: &JournalRecord<ChainPayload>,
+        options: CommitOptions,
+        call_surface: Option<&ControlSurface>,
+    ) {
         if let Some(instrumentation) = self.instrumentation {
-            if let ChainPayload::Execution(ExecutionPayload::Recovery(fact)) = &written.payload {
-                instrumentation.record_recovery_fact(fact);
+            if let ChainPayload::Execution(payload) = &written.payload {
+                match payload {
+                    ExecutionPayload::Recovery(fact) => {
+                        if let Some(surface) = call_surface {
+                            instrumentation.record_recovery_fact(surface, fact);
+                        }
+                    }
+                    ExecutionPayload::CircuitBreaker(_) | ExecutionPayload::RateLimiter(_)
+                        if written.envelope.provenance.event.replay_context.is_some() =>
+                    {
+                        instrumentation.record_reproduced_control_fact(payload);
+                    }
+                    _ => {}
+                }
             }
             if options.count_output && written.consumes_data_credit() {
                 let authored_here = self

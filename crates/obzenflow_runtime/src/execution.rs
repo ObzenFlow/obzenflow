@@ -427,9 +427,8 @@ impl ExecutionStrategy for Rebuild {
     }
 }
 
-/// Shared state of a resume run (FLOWIP-120n). Owned jointly by the `Resume`
-/// strategy (reads) and the [`ResumeControl`] handle (writes), so the
-/// read-only [`ExecutionStrategy`] trait stays read-only.
+/// `ResumeState` holds the state of a resume run. The `Resume` strategy reads it and the
+/// [`ResumeControl`] handle writes it, so the [`ExecutionStrategy`] trait stays read-only.
 ///
 /// The per-stage frontier generation starts at 0 (recorded) and advances to
 /// the announced value when the stage's catch-up watermark is delivered; a

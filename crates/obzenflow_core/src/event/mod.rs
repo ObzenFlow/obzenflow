@@ -32,8 +32,8 @@ pub mod utils;
 pub use causal::{CausalCoordinate, CausalError, CausalFrontier, JournalClock, JournalCommitRef};
 pub use chain_event::{
     ChainEvent, ChainEventFactory, ChainPayload, CircuitBreakerAttemptSettledEventParams,
-    CircuitBreakerOpenedEventParams, CircuitBreakerSummaryEventParams, ConsumptionFinalEventParams,
-    ConsumptionProgressEventParams, CorrelationContext, RecoveryCompletedEventParams,
+    CircuitBreakerOpenedEventParams, ConsumptionFinalEventParams, ConsumptionProgressEventParams,
+    CorrelationContext, RecoveryCompletedEventParams,
 };
 pub use envelope::EventEnvelope;
 pub use journal_event::JournalEvent;

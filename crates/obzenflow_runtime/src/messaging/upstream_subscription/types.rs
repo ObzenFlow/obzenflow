@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-use crate::control_plane::ControlPlaneProvider;
 use obzenflow_core::contracts::SubscriptionFeed;
 use obzenflow_core::event::payloads::flow_control_payload::SelectedInput;
 use obzenflow_core::event::payloads::flow_control_payload::{EofCause, EofKind};
@@ -645,7 +644,6 @@ pub struct ContractsWiring {
     pub contract_journal: Arc<dyn Journal<ChainEvent>>,
     pub config: ContractConfig,
     pub reader_stage: Option<StageId>,
-    pub control_plane: Arc<dyn ControlPlaneProvider>,
     pub cycle_guard_config: Option<CycleGuardConfig>,
 }
 

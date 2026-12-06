@@ -79,7 +79,7 @@ fn role(journal: &dyn Journal<ChainEvent>, kind: RunJournalKind) -> RunJournal {
     }
 }
 
-fn synced_context(sync: &str) -> obzenflow_runtime::run_context::FlowBuildContext {
+fn synced_context(sync: &str) -> obzenflow_dsl::FlowBuildContext {
     use obzenflow_core::config::{ConfigScope, ConfigSource};
     use obzenflow_runtime::runtime_config::{
         CandidateSet, ConfigValue, ResolvedRuntimeConfig, ScopedCandidate, JOURNAL_SYNC_KEY,
@@ -93,9 +93,7 @@ fn synced_context(sync: &str) -> obzenflow_runtime::run_context::FlowBuildContex
             ConfigValue::Text(sync.to_owned()),
         ))
         .unwrap();
-    obzenflow_runtime::run_context::FlowBuildContext::new(Arc::new(ResolvedRuntimeConfig::new(
-        candidates,
-    )))
+    obzenflow_dsl::FlowBuildContext::new(Arc::new(ResolvedRuntimeConfig::new(candidates)))
 }
 
 #[test]

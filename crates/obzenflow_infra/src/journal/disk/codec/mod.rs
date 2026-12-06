@@ -180,14 +180,12 @@ pub(crate) struct Decoder {
     store: DefinitionStore,
 }
 
-/// Exact disjoint byte attribution. Shared framing/definitions stay visible;
-/// callers may amortise them but cannot omit them from an envelope budget.
 #[derive(Default, Debug, Clone, serde::Serialize)]
 pub(crate) struct FrameSizes {
     pub(crate) provenance: usize,
     pub(crate) observability: usize,
     pub(crate) payload: usize,
-    pub(crate) shared: usize,
+    pub(crate) framing: usize,
     pub(crate) records: usize,
     pub(crate) packets: usize,
     pub(crate) inline_definition_counts: [usize; 7],
@@ -333,7 +331,7 @@ impl Decoder {
             ) = definitions.definition_costs();
             sizes.provenance += provenance;
             sizes.observability += observations;
-            sizes.shared = body.len() + frame::HEADER_LEN + frame::TRAILER_LEN
+            sizes.framing = body.len() + frame::HEADER_LEN + frame::TRAILER_LEN
                 - sizes.provenance
                 - sizes.observability
                 - sizes.payload;

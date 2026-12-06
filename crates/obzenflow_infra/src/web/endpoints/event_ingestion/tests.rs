@@ -1126,7 +1126,7 @@ async fn ingress_flow(
             },
         })
     })
-    .build(obzenflow_runtime::run_context::FlowBuildContext::for_tests())
+    .build(obzenflow_dsl::FlowBuildContext::for_tests())
     .await
     .expect("build flow")
 }
@@ -1510,7 +1510,7 @@ async fn duplicate_limiters_resolving_to_hosted_ingress_are_rejected() {
             }
         })
     })
-    .build(obzenflow_runtime::run_context::FlowBuildContext::for_tests())
+    .build(obzenflow_dsl::FlowBuildContext::for_tests())
     .await;
 
     let failure = built
@@ -1561,7 +1561,7 @@ async fn a_hosted_rate_limiter_refuses_through_a_running_flow() {
             }
         })
     })
-    .build(obzenflow_runtime::run_context::FlowBuildContext::for_tests())
+    .build(obzenflow_dsl::FlowBuildContext::for_tests())
     .await
     .expect("build flow");
     let wired = wiring.expect("ingress surface wiring")(WebSurfaceWiringContext {

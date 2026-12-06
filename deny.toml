@@ -19,9 +19,8 @@
 # This means, if a particular package is only ever used as a target specific
 # dependency, such as, for example, the `nix` crate only being used via the
 # `target_family = "unix"` configuration, that only having windows targets in
-# this list would mean the nix crate, as well as any of its exclusive
-# dependencies not shared by any other crates, would be ignored, as the target
-# list here is effectively saying which targets you are building for.
+# this list would mean the nix crate, and each dependency that only the nix crate
+# uses, would be ignored, as the target list here says which targets you build for.
 targets = [
     # The triple can be any string, but only the target triples built in to
     # rustc (as of 1.40) can be checked against actual config expressions

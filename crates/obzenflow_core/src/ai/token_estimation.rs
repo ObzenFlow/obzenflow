@@ -129,7 +129,8 @@ impl TokenEstimatorResolutionInfo {
     }
 }
 
-/// A shared estimator plus one-time resolution metadata.
+/// `ResolvedTokenEstimator` holds a token estimator in an `Arc`, with the metadata of its
+/// resolution.
 #[derive(Clone)]
 pub struct ResolvedTokenEstimator {
     estimator: Arc<dyn TokenEstimator>,

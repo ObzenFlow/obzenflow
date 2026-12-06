@@ -4,12 +4,11 @@
 
 //! Configuration vocabulary (FLOWIP-010).
 //!
-//! Pure data shared across the workspace: provenance axes (source and
-//! winning scope), run-manifest evidence shapes, secret references, and the
-//! per-run value structs consumed on the data path. The knob registry,
-//! resolver, and resolved model live in `obzenflow_runtime::runtime_config`;
-//! this module holds only what core itself must see (the manifest schema and
-//! the event factories).
+//! The `config` module holds pure data that each crate of the workspace uses. This data is the
+//! provenance axes (source and winning scope), the evidence shapes of the run manifest, the secret
+//! references and the per-run value structs that the data path reads. The knob registry, the
+//! resolver and the resolved model are in `obzenflow_runtime::runtime_config`. This module holds
+//! only what Core must see, which is the manifest schema and the event factories.
 
 pub mod evidence;
 pub mod provenance;

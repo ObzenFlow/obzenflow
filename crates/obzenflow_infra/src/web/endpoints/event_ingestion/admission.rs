@@ -365,7 +365,8 @@ impl EdgeRefusal {
     }
 }
 
-/// Shared state between ingestion endpoints and the in-process handle.
+/// `IngestionState` holds the state of one hosted ingress. Its ingestion endpoints and its
+/// in-process handle each hold a clone of it.
 pub struct IngestionState {
     tx: SourceSender<Arrival>,
     ready: Arc<AtomicBool>,
@@ -418,8 +419,8 @@ impl IngestionState {
         (state, rx)
     }
 
-    /// `ingress_slot` returns the slot that this ingress shares with the source stage
-    /// that reads it.
+    /// `ingress_slot` returns the binding slot of this ingress. The source stage that reads the
+    /// ingress holds the same slot.
     pub fn ingress_slot(&self) -> HostedIngressBindingSlot {
         self.ingress_slot.clone()
     }

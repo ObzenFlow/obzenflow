@@ -34,7 +34,7 @@ pub enum CorsModeArg {
 /// Control-plane auth mode for FlowApplication's HTTP server.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 pub enum ControlPlaneAuthModeArg {
-    /// Static shared secret compared against a request header.
+    /// A request header must hold a fixed API key.
     ApiKey,
     /// HMAC-SHA256 signature over the request body.
     HmacSha256,
@@ -154,7 +154,7 @@ pub struct FlowConfig {
     #[arg(long)]
     pub control_plane_auth_value_env: Option<String>,
 
-    /// Environment variable containing the shared secret when
+    /// Environment variable that holds the HMAC secret key when
     /// `--control-plane-auth-mode=hmac-sha256`.
     #[arg(long)]
     pub control_plane_hmac_secret_env: Option<String>,
@@ -804,7 +804,6 @@ pub(crate) struct RawFileJournalConfig {
     pub(crate) sync: Option<String>,
 }
 
-/// `[middleware]`: shared family settings at global, flow, stage and effect scope.
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct RawFileMiddlewareConfig {
@@ -3133,8 +3132,7 @@ port = "abc"
         let resolved = resolve_file(&path).unwrap();
         let app = resolved.runtime_config.app();
         assert_eq!(app.origin(), Some(path.as_path()));
-        let context =
-            obzenflow_runtime::run_context::FlowBuildContext::new(resolved.runtime_config.clone());
+        let context = obzenflow_dsl::FlowBuildContext::new(resolved.runtime_config.clone());
         let table: serde_json::Value = context.extract_app_settings().unwrap();
         assert_eq!(
             table,

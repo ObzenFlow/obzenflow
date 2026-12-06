@@ -97,14 +97,12 @@ fn observe_reverse(
 
 pub(in crate::middleware::control) async fn execute_chain_once(
     recorder: Arc<dyn ObservationRecorder>,
-    effect_type: &str,
     chain: &[EffectPolicyAttachment],
     event: &ChainEvent,
     operation: &mut RepeatableEffectOperation,
 ) -> EffectBoundaryReport {
     let mut ctx = MiddlewareContext::with_scope(MiddlewareExecutionScope::LiveEffectBoundary)
         .with_observation_recorder(recorder)
-        .with_effect_subject(effect_type)
         .with_input_holds(operation.input_holds());
     let mut admitted: Vec<&EffectPolicyAttachment> = Vec::new();
 
@@ -134,14 +132,12 @@ pub(in crate::middleware::control) async fn execute_chain_once(
 
 async fn execute_single_use_chain_once(
     recorder: Arc<dyn ObservationRecorder>,
-    effect_type: &str,
     chain: &[EffectPolicyAttachment],
     event: &ChainEvent,
     operation: SingleUseEffectOperation,
 ) -> SingleUseEffectBoundaryReport {
     let mut ctx = MiddlewareContext::with_scope(MiddlewareExecutionScope::LiveEffectBoundary)
         .with_observation_recorder(recorder)
-        .with_effect_subject(effect_type)
         .with_input_holds(operation.input_holds());
     let mut admitted: Vec<&EffectPolicyAttachment> = Vec::new();
 
@@ -165,14 +161,12 @@ async fn execute_single_use_chain_once(
 
 async fn execute_affine_chain_once(
     recorder: Arc<dyn ObservationRecorder>,
-    effect_type: &str,
     chain: &[EffectPolicyAttachment],
     event: &ChainEvent,
     operation: AffineEffectOperation,
 ) -> AffineEffectBoundaryReport {
     let mut ctx = MiddlewareContext::with_scope(MiddlewareExecutionScope::LiveEffectBoundary)
         .with_observation_recorder(recorder)
-        .with_effect_subject(effect_type)
         .with_input_holds(operation.input_holds());
     let mut admitted: Vec<&EffectPolicyAttachment> = Vec::new();
 
@@ -231,7 +225,6 @@ impl EffectBoundary for PerEffectPolicyBoundary {
         };
         let mut ctx = MiddlewareContext::with_scope(MiddlewareExecutionScope::LiveEffectBoundary)
             .with_observation_recorder(self.observation_recorder())
-            .with_effect_subject(identity.effect_type)
             .with_input_holds(holds);
         let mut admitted = Vec::new();
         let mut refusal = None;
@@ -316,7 +309,6 @@ impl EffectBoundary for PerEffectPolicyBoundary {
             Some(CompiledEffectChain::Plain(chain)) => {
                 return execute_chain_once(
                     self.observation_recorder(),
-                    identity.effect_type,
                     chain,
                     event,
                     &mut operation,
@@ -328,7 +320,6 @@ impl EffectBoundary for PerEffectPolicyBoundary {
 
         let mut ctx = MiddlewareContext::with_scope(MiddlewareExecutionScope::LiveEffectBoundary)
             .with_observation_recorder(self.observation_recorder())
-            .with_effect_subject(identity.effect_type)
             .with_input_holds(operation.input_holds());
         let mut admitted_outer: Vec<&EffectPolicyAttachment> = Vec::new();
         for policy in if identity.additional.is_some() {
@@ -386,7 +377,6 @@ impl EffectBoundary for PerEffectPolicyBoundary {
             Some(CompiledEffectChain::Plain(chain)) => {
                 return execute_single_use_chain_once(
                     self.observation_recorder(),
-                    identity.effect_type,
                     chain,
                     event,
                     operation,
@@ -398,7 +388,6 @@ impl EffectBoundary for PerEffectPolicyBoundary {
 
         let mut ctx = MiddlewareContext::with_scope(MiddlewareExecutionScope::LiveEffectBoundary)
             .with_observation_recorder(self.observation_recorder())
-            .with_effect_subject(identity.effect_type)
             .with_input_holds(operation.input_holds());
         let mut admitted_outer: Vec<&EffectPolicyAttachment> = Vec::new();
         for policy in outer {
@@ -449,7 +438,6 @@ impl EffectBoundary for PerEffectPolicyBoundary {
             Some(CompiledEffectChain::Plain(chain)) => {
                 return execute_affine_chain_once(
                     self.observation_recorder(),
-                    identity.effect_type,
                     chain,
                     event,
                     operation,
@@ -461,7 +449,6 @@ impl EffectBoundary for PerEffectPolicyBoundary {
 
         let mut ctx = MiddlewareContext::with_scope(MiddlewareExecutionScope::LiveEffectBoundary)
             .with_observation_recorder(self.observation_recorder())
-            .with_effect_subject(identity.effect_type)
             .with_input_holds(operation.input_holds());
         let mut admitted_outer: Vec<&EffectPolicyAttachment> = Vec::new();
         for policy in if identity.additional.is_some() {

@@ -11,7 +11,6 @@ use super::{
     SelectedFeedMetadata, StageKey, SubscriptionState, UpstreamSubscription,
 };
 use crate::contracts::ContractChain;
-use crate::control_plane::NoControlPlane;
 use crate::messaging::upstream_subscription_policy::default_policy_stack;
 use async_trait::async_trait;
 use obzenflow_core::event::provenance::FlowContext;
@@ -208,7 +207,6 @@ where
             contract_feed_chains: Vec::new(),
             contract_policies: Vec::new(),
             advisory_contract_upstreams: Default::default(),
-            control_plane: Arc::new(NoControlPlane),
             last_eof_outcome: None,
             last_delivered_upstream_stage: None,
             next_stage_input_position: 1,
@@ -337,13 +335,6 @@ where
     }
 
     /// Recompute per-reader tiebreak keys (FLOWIP-095d).
-    ///
-    /// The key is (stage key, feed identity), both stable across runs;
-    /// per-run `StageId` ULIDs never participate. Two readers consuming
-    /// different selected feeds of the same upstream stage share a stage key,
-    /// so the feed identity keeps the key total, and its role qualifier keeps
-    /// it total even when two readers share a stage key and event type but
-    /// differ by feed role.
     fn recompute_tiebreak_keys(&mut self) {
         self.reader_tiebreak_keys = self
             .readers
@@ -427,11 +418,8 @@ where
             contract_journal,
             config,
             reader_stage,
-            control_plane,
             cycle_guard_config,
         } = wiring;
-
-        self.control_plane = control_plane.clone();
 
         self.contract_tracker = Some(ContractTracker {
             config,

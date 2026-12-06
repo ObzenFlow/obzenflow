@@ -90,7 +90,7 @@ pub struct AuthoredProvenance<E> {
     pub event: E,
 }
 
-/// Shared identity access for the two protected event provenance families.
+/// `RecordProvenance` gives access to the identity of the two protected event provenance families.
 pub trait RecordProvenance {
     fn id(&self) -> &EventId;
     fn writer_id(&self) -> &WriterId;
@@ -142,6 +142,7 @@ pub use composite_activation_context::CompositeActivationContext;
 pub use flow_context::FlowContext;
 pub use replay_context::ReplayContext;
 pub use runtime_provenance::{
-    EventTypeCountContext, ExecutionAccounting, RetryAccounting, RetryCallOutcome,
-    RuntimeProvenance, UpstreamEventTypeCountContext,
+    CircuitBreakerAccounting, ControlAccounting, EventTypeCountContext, ExecutionAccounting,
+    RateLimiterAccounting, RetryAccounting, RetryCallOutcome, RuntimeProvenance,
+    UpstreamEventTypeCountContext,
 };

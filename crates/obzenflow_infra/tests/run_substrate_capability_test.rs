@@ -101,7 +101,7 @@ async fn pre_substrate_failure_carries_no_run_state() {
             }
         })
     })
-    .build(obzenflow_runtime::run_context::FlowBuildContext::for_tests())
+    .build(obzenflow_dsl::FlowBuildContext::for_tests())
     .await;
 
     let failure = built
@@ -220,7 +220,7 @@ async fn post_substrate_failure_carries_the_durable_locator() {
         base.path().to_path_buf(),
         materialisations.clone(),
     )
-    .build(obzenflow_runtime::run_context::FlowBuildContext::for_tests())
+    .build(obzenflow_dsl::FlowBuildContext::for_tests())
     .await
     .err()
     .expect("runtime observer resource must fail the build");
@@ -257,13 +257,13 @@ async fn concurrent_failing_builds_carry_independent_run_state() {
             base_a.path().to_path_buf(),
             materialisations_a.clone()
         )
-        .build(obzenflow_runtime::run_context::FlowBuildContext::for_tests()),
+        .build(obzenflow_dsl::FlowBuildContext::for_tests()),
         failing_materialization_flow(
             "resource.b",
             base_b.path().to_path_buf(),
             materialisations_b.clone()
         )
-        .build(obzenflow_runtime::run_context::FlowBuildContext::for_tests()),
+        .build(obzenflow_dsl::FlowBuildContext::for_tests()),
     );
 
     let failure_a = a.err().expect("build a must fail materialisation");
@@ -310,7 +310,7 @@ async fn successful_disk_flow_reports_durable_and_persists_the_manifest() {
             }
         })
     })
-    .build(obzenflow_runtime::run_context::FlowBuildContext::for_tests())
+    .build(obzenflow_dsl::FlowBuildContext::for_tests())
     .await
     .expect("flow must build");
 
@@ -329,9 +329,7 @@ async fn successful_disk_flow_reports_durable_and_persists_the_manifest() {
         .expect("run should succeed");
 }
 
-fn context_with_journal_root(
-    root: &std::path::Path,
-) -> obzenflow_runtime::run_context::FlowBuildContext {
+fn context_with_journal_root(root: &std::path::Path) -> obzenflow_dsl::FlowBuildContext {
     use obzenflow_core::config::{ConfigScope, ConfigSource};
     use obzenflow_runtime::runtime_config::{
         CandidateSet, ConfigValue, ResolvedRuntimeConfig, ScopedCandidate, JOURNAL_ROOT_KEY,
@@ -345,12 +343,10 @@ fn context_with_journal_root(
             ConfigValue::Text(root.display().to_string()),
         ))
         .expect("journal.root admits a path");
-    obzenflow_runtime::run_context::FlowBuildContext::new(Arc::new(ResolvedRuntimeConfig::new(
-        candidates,
-    )))
+    obzenflow_dsl::FlowBuildContext::new(Arc::new(ResolvedRuntimeConfig::new(candidates)))
 }
 
-fn context_with_journal_sync(sync: &str) -> obzenflow_runtime::run_context::FlowBuildContext {
+fn context_with_journal_sync(sync: &str) -> obzenflow_dsl::FlowBuildContext {
     use obzenflow_core::config::{ConfigScope, ConfigSource};
     use obzenflow_runtime::runtime_config::{
         CandidateSet, ConfigValue, ResolvedRuntimeConfig, ScopedCandidate, JOURNAL_SYNC_KEY,
@@ -364,9 +360,7 @@ fn context_with_journal_sync(sync: &str) -> obzenflow_runtime::run_context::Flow
             ConfigValue::Text(sync.to_string()),
         ))
         .expect("journal.sync admits a known value");
-    obzenflow_runtime::run_context::FlowBuildContext::new(Arc::new(ResolvedRuntimeConfig::new(
-        candidates,
-    )))
+    obzenflow_dsl::FlowBuildContext::new(Arc::new(ResolvedRuntimeConfig::new(candidates)))
 }
 
 #[tokio::test]
@@ -599,7 +593,7 @@ async fn successful_memory_flow_reports_ephemeral() {
             }
         })
     })
-    .build(obzenflow_runtime::run_context::FlowBuildContext::for_tests())
+    .build(obzenflow_dsl::FlowBuildContext::for_tests())
     .await
     .expect("flow must build");
 

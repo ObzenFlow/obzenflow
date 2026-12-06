@@ -76,8 +76,6 @@ impl EdgeProgress {
     }
 }
 
-/// Shared state between a stage supervisor and its heartbeat task.
-///
 /// The supervisor writes. The heartbeat task reads.
 pub struct HeartbeatState {
     created_at: Instant,

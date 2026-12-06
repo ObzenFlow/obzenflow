@@ -21,7 +21,9 @@ fn subject_event(template: &ChainEvent, subject: String, seq: u64) -> ChainEvent
     packet.runtime = None;
     packet.records = vec![ObservationRecord::RateLimiterActivity {
         unit: "stage".into(),
-        effect_type: Some(subject),
+        surface: obzenflow_core::event::payloads::execution_payload::ControlSurface::Effect {
+            effect_type: subject.into(),
+        },
         window_ms: 1000,
         delayed_events: seq,
         delay_ms_total: seq,
@@ -189,7 +191,7 @@ async fn disk_and_memory_retain_quiet_subjects_and_bound_history_past_the_key_li
                 if count == committed_len));
     }
     let reader = DiskObservationReader::<ChainEvent>::new(path, false);
-    let state = reader.shared.state.lock().unwrap();
+    let state = reader.file_index.state.lock().unwrap();
     assert_eq!(state.index.entries.len(), FORMER_KEY_LIMIT + 1);
     assert_eq!(state.index.entries[&key(&quiet)].len(), 1);
     for index in [1, FORMER_KEY_LIMIT] {
@@ -275,7 +277,7 @@ async fn atomic_group_crosses_the_key_limit_with_forwarded_captures_and_terminal
     assert_ready(&reader, &quiet, committed_len, 0).await;
     assert_ready(&reader, &first, committed_len, prefix as u64).await;
     assert_eq!(
-        reader.shared.state.lock().unwrap().rebuilt_frames,
+        reader.file_index.state.lock().unwrap().rebuilt_frames,
         prefix + 1
     );
 }
@@ -310,7 +312,7 @@ async fn checkpoints_above_the_key_limit_load_completely_or_rebuild_when_missing
     let reader = DiskObservationReader::<ChainEvent>::open(path.clone()).unwrap();
     assert_ready(&reader, &quiet, count, 0).await;
     assert_ready(&reader, &last, count, count - 1).await;
-    assert_eq!(reader.shared.state.lock().unwrap().rebuilt_frames, 0);
+    assert_eq!(reader.file_index.state.lock().unwrap().rebuilt_frames, 0);
     drop(reader);
 
     // Corrupt a checksummed body while keeping the outer JSON well formed.
@@ -327,7 +329,7 @@ async fn checkpoints_above_the_key_limit_load_completely_or_rebuild_when_missing
         let reader = DiskObservationReader::<ChainEvent>::open(path.clone()).unwrap();
         rebuild_to_ready(&reader, &last, count, count - 1).await;
         assert_ready(&reader, &quiet, count, 0).await;
-        let state = reader.shared.state.lock().unwrap();
+        let state = reader.file_index.state.lock().unwrap();
         assert_eq!(state.rebuilt_frames as u64, count);
         assert_eq!(state.index.entries.len() as u64, count);
     }
@@ -367,7 +369,7 @@ async fn oversized_checkpoint_preserves_live_coverage_and_the_last_complete_chec
     assert_ready(&reader, &last, count, count - 1).await;
     assert_ready(&reader, &quiet, count, 0).await;
     {
-        let state = reader.shared.state.lock().unwrap();
+        let state = reader.file_index.state.lock().unwrap();
         assert_eq!(state.index.entries.len() as u64, count);
         assert_eq!(state.index.examined_through, count);
         assert!(state.checkpointed < state.offset);
@@ -391,7 +393,7 @@ async fn oversized_checkpoint_preserves_live_coverage_and_the_last_complete_chec
         let reader = DiskObservationReader::<ChainEvent>::open(path.clone()).unwrap();
         rebuild_to_ready(&reader, &last, count, count - 1).await;
         assert_ready(&reader, &quiet, count, 0).await;
-        let state = reader.shared.state.lock().unwrap();
+        let state = reader.file_index.state.lock().unwrap();
         assert_eq!(state.index.entries.len() as u64, count);
         assert_eq!(
             state.rebuilt_frames as u64,

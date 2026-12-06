@@ -221,9 +221,6 @@ async fn read_causally_ordered_fails_loud_on_mid_file_corruption() {
 
 #[tokio::test]
 async fn live_tail_reader_handles_concurrent_appends_without_misalignment() {
-    // FLOWIP-120q: a live-tail reader sharing the per-path lock with the
-    // writer must read every committed record under concurrent append, never
-    // misaligning into a mid-record "malformed" read and never erroring.
     let test_id = Uuid::new_v4();
     let test_dir = std::path::PathBuf::from(format!("target/test-logs/live_tail_{test_id}"));
     std::fs::create_dir_all(&test_dir).unwrap();

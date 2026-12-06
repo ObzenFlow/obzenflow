@@ -13,12 +13,12 @@ use obzenflow_benchmarks::numbers::{NextNumber, NumberFeed, Numbers};
 use obzenflow_core::config::{ConfigScope, ConfigSource};
 use obzenflow_core::journal::{factory::FlowJournalFactory, JournalError};
 use obzenflow_core::{FlowId, TypedPayload};
+use obzenflow_dsl::FlowBuildContext;
 use obzenflow_dsl::{effectful_transform, flow, sink, source, transform, FlowDefinition};
 use obzenflow_infra::journal::{disk_journals, memory_journals};
 use obzenflow_runtime::commands::perform;
 use obzenflow_runtime::effects::{EffectError, Effects, StageCompletion};
 use obzenflow_runtime::pipeline::FlowHandle;
-use obzenflow_runtime::run_context::FlowBuildContext;
 use obzenflow_runtime::runtime_config::{
     CandidateSet, ConfigValue, ResolvedRuntimeConfig, ScopedCandidate,
 };

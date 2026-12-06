@@ -679,7 +679,7 @@ mod tests {
     }
 
     #[test]
-    fn exact_multi_key_selection_is_shared_by_every_fanout_fact() {
+    fn fanout_fact_returns_exact_key_selection() {
         let reference_writer = WriterId::from(StageId::new());
         let stream_writer = WriterId::from(StageId::new());
         let join_writer = WriterId::from(StageId::new());
@@ -920,19 +920,19 @@ mod tests {
     }
 
     #[test]
-    fn structural_branch_dispatch_works_when_both_sides_share_source_and_type() {
+    fn branch_dispatch_same_source_type_selects_value() {
         let writer = WriterId::from(StageId::new());
-        let shared_source = StageId::new();
+        let source = StageId::new();
         let adapter = configured_adapter(SamePayloadJoin);
         let mut state = adapter.initial_state();
         adapter
             .process_reference(
                 &mut state,
                 SamePayload {
-                    key: "shared".to_string(),
+                    key: "join_key".to_string(),
                 }
                 .to_event(writer),
-                shared_source,
+                source,
                 writer,
                 live_scope(),
             )
@@ -942,10 +942,10 @@ mod tests {
                 .process_stream(
                     &mut state,
                     SamePayload {
-                        key: "shared".to_string(),
+                        key: "join_key".to_string(),
                     }
                     .to_event(writer),
-                    shared_source,
+                    source,
                     writer,
                     live_scope(),
                 )
@@ -955,7 +955,7 @@ mod tests {
             TestOutput::try_from_event(&output[0])
                 .expect("typed output")
                 .selected_values,
-            vec!["shared".to_string()]
+            vec!["join_key".to_string()]
         );
     }
 

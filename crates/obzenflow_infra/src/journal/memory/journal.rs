@@ -98,7 +98,8 @@ impl<T: JournalEvent> MemoryJournal<T> {
         }
     }
 
-    /// Construct a new journal incarnation within a run before sharing it.
+    /// `MemoryJournal::with_owner_in_run` builds a new incarnation of a journal in a run, before any
+    /// reader or writer holds it.
     pub fn with_owner_in_run(owner: JournalOwner, run_id: FlowId) -> Self {
         Self {
             run_id,

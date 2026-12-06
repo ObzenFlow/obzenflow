@@ -175,7 +175,6 @@ fn fact(stage: StageId, writer: WriterId, total: u64, gauge: u32) -> ChainEvent 
         },
     });
     use obzenflow_core::event::observability::*;
-    use obzenflow_core::event::payloads::execution_payload::CircuitState;
     use obzenflow_core::event::provenance::{ExecutionAccounting, RuntimeProvenance};
     let mut packet = ObservabilityContext::new(CaptureStamp {
         capture_scope: CaptureScope {
@@ -201,26 +200,6 @@ fn fact(stage: StageId, writer: WriterId, total: u64, gauge: u32) -> ChainEvent 
                 started_at_ms: 0,
                 ended_at_ms: total,
             },
-        }),
-        circuit_breaker: Some(CircuitBreakerMeasurements {
-            observed_state: CircuitState::Open,
-            requests_total: total,
-            successes_total: 0,
-            failures_total: 0,
-            slow_total: 0,
-            rejections_total: 0,
-            opened_total: 0,
-            time_closed_seconds: 0.0,
-            time_open_seconds: 0.0,
-            time_half_open_seconds: 0.0,
-        }),
-        rate_limiter: Some(RateLimiterMeasurements {
-            events_total: total,
-            delayed_total: 0,
-            tokens_consumed_total: 0.0,
-            delay_seconds_total: 0.0,
-            bucket_tokens: f64::from(gauge),
-            bucket_capacity: f64::from(gauge + 1),
         }),
         ..Default::default()
     });
@@ -377,10 +356,7 @@ pub async fn metrics_tail_overwrites_and_preserves_sparse_families(
     assert_eq!(stage_metrics.latest_events_processed_total, Some(100));
     assert_eq!(stage_metrics.last_in_flight, Some(3));
     assert_eq!(stage_metrics.event_loops_total, Some(42));
-    assert!(ctx
-        .metrics_store
-        .circuit_breaker_state_transitions_total
-        .is_empty());
+    assert!(ctx.metrics_store.circuit_breaker_state.is_empty());
     for _ in 0..3 {
         Action::ExportMetrics.execute(&mut ctx).await.unwrap();
     }
@@ -405,72 +381,22 @@ fn breaker_transition(
     event
 }
 
-fn control_summary(
-    stage: StageId,
-    unit: &str,
-    capture_seq: u64,
-    observed_at_ms: u64,
-    successes: u32,
-) -> ChainEvent {
-    use obzenflow_core::event::observability::*;
-    use obzenflow_core::event::payloads::execution_payload::CircuitState;
-    let mut event = ChainEventFactory::data_event(
-        stage.into(),
-        "metrics.summary",
-        std::num::NonZeroU32::MIN,
-        serde_json::json!({}),
-    );
-    event.flow_context.stage_id = stage;
-    let mut packet = ObservabilityContext::new(CaptureStamp {
-        capture_scope: CaptureScope {
-            flow_id: "00000000000000000000000001".parse().unwrap(),
-            resume_generation: Default::default(),
-        },
-        observer: stage.into(),
-        capture_seq: CaptureSeq(capture_seq),
-        capture_reason: CaptureReason::Record,
-        observed_at_ms,
-    });
-    packet
-        .records
-        .push(ObservationRecord::CircuitBreakerSummary {
-            unit: unit.into(),
-            effect_type: None,
-            window_duration_s: 10,
-            requests_processed: u64::from(successes),
-            requests_rejected: 0,
-            observed_state: CircuitState::Closed,
-            consecutive_failures: 0,
-            rejection_rate: 0.0,
-            successes_total: u64::from(successes),
-            failures_total: 0,
-            opened_total: 0,
-            time_in_closed_seconds: 10.0,
-            time_in_open_seconds: 0.0,
-            time_in_half_open_seconds: 0.0,
-        });
-    packet
-        .records
-        .push(ObservationRecord::RateLimiterUtilisation {
-            unit: unit.into(),
-            effect_type: None,
-            utilization_percent: f64::from(successes),
-            events_in_window: u64::from(successes),
-            window_size_ms: 1_000,
-        });
-    event.envelope.observability = Some(packet);
-    event
+fn payment_effect() -> obzenflow_core::event::payloads::execution_payload::ControlSurface {
+    obzenflow_core::event::payloads::execution_payload::ControlSurface::Effect {
+        effect_type: "payment.authorize".into(),
+    }
 }
 
-pub async fn metrics_breaker_state_is_one_series_per_protected_unit(
-    mut factory: Box<dyn FlowJournalFactory>,
-) {
+fn opened_fact(
+    unit: &str,
+    surface: obzenflow_core::event::payloads::execution_payload::ControlSurface,
+) -> obzenflow_core::event::payloads::execution_payload::CircuitBreakerFact {
     use obzenflow_core::event::payloads::execution_payload::{
         CircuitBreakerFact, CircuitBreakerOpenTrigger,
     };
-    use obzenflow_core::metrics::ControlUnit;
-    let opened = |unit: &str| CircuitBreakerFact::Opened {
+    CircuitBreakerFact::Opened {
         unit: unit.into(),
+        surface,
         cooldown_ms: 1,
         error_rate: 1.0,
         failure_count: 1,
@@ -479,47 +405,82 @@ pub async fn metrics_breaker_state_is_one_series_per_protected_unit(
         slow_call_rate: None,
         slow_call_count: None,
         last_error: None,
-    };
-    let closed = |unit: &str| CircuitBreakerFact::Closed {
+    }
+}
+
+fn closed_fact(
+    unit: &str,
+    surface: obzenflow_core::event::payloads::execution_payload::ControlSurface,
+) -> obzenflow_core::event::payloads::execution_payload::CircuitBreakerFact {
+    obzenflow_core::event::payloads::execution_payload::CircuitBreakerFact::Closed {
         unit: unit.into(),
+        surface,
         success_count: 1,
         recovery_duration_ms: 1,
-    };
+    }
+}
+
+fn unit(
+    owner: obzenflow_core::metrics::ControlUnitOwner,
+    surface: obzenflow_core::event::payloads::execution_payload::ControlSurface,
+) -> obzenflow_core::metrics::ControlUnit {
+    obzenflow_core::metrics::ControlUnit { owner, surface }
+}
+
+fn breaker_states(
+    ctx: &Context,
+) -> Vec<(
+    obzenflow_core::metrics::ControlUnit,
+    obzenflow_core::event::payloads::execution_payload::CircuitState,
+)> {
+    let mut series = ctx
+        .metrics_store
+        .circuit_breaker_state
+        .iter()
+        .map(|(unit, observed)| (unit.clone(), observed.state))
+        .collect::<Vec<_>>();
+    series.sort_by(|left, right| left.0.cmp(&right.0));
+    series
+}
+
+pub async fn control_unit_member_fact_returns_composite(mut factory: Box<dyn FlowJournalFactory>) {
+    use obzenflow_core::event::payloads::execution_payload::CircuitState;
+    use obzenflow_core::metrics::ControlUnitOwner;
     let (map, reduce, other) = (StageId::new(), StageId::new(), StageId::new());
     let map_journal = stage_journal(&mut *factory, map, "digest__map");
     let reduce_journal = stage_journal(&mut *factory, reduce, "digest__reduce");
     let other_journal = stage_journal(&mut *factory, other, "other");
     map_journal
         .append(
-            breaker_transition(map, "digest__map", opened("digest"), 10),
+            breaker_transition(
+                map,
+                "digest__map",
+                opened_fact("digest", payment_effect()),
+                10,
+            ),
             Default::default(),
         )
         .await
         .unwrap();
     reduce_journal
         .append(
-            breaker_transition(reduce, "digest__reduce", closed("digest"), 20),
+            breaker_transition(
+                reduce,
+                "digest__reduce",
+                closed_fact("digest", payment_effect()),
+                20,
+            ),
             Default::default(),
         )
         .await
         .unwrap();
     other_journal
         .append(
-            breaker_transition(other, "other", opened("other"), 5),
+            breaker_transition(other, "other", opened_fact("other", payment_effect()), 5),
             Default::default(),
         )
         .await
         .unwrap();
-    for (journal, summary) in [
-        (&map_journal, control_summary(map, "digest", 1, 50, 9)),
-        (
-            &reduce_journal,
-            control_summary(reduce, "digest", 99, 40, 7),
-        ),
-        (&other_journal, control_summary(other, "other", 1, 5, 3)),
-    ] {
-        journal.append(summary, Default::default()).await.unwrap();
-    }
     let (mut ctx, _, _) = context(
         &mut *factory,
         vec![
@@ -530,115 +491,124 @@ pub async fn metrics_breaker_state_is_one_series_per_protected_unit(
         vec![],
     )
     .await;
-    for (stage, name) in [
-        (map, "digest__map"),
-        (reduce, "digest__reduce"),
-        (other, "other"),
-    ] {
-        ctx.stage_metadata.insert(
-            stage,
-            obzenflow_core::metrics::StageMetadata {
-                name: name.into(),
-                stage_type: StageType::Transform,
-                reference_mode: None,
-                flow_name: "hn_ai_digest".into(),
-                flow_id: None,
-            },
-        );
-    }
-    let series = |ctx: &Context| {
-        let mut series = ctx
-            .metrics_store
-            .circuit_breaker_state
-            .iter()
-            .map(|(unit, observed)| (unit.clone(), observed.value))
-            .collect::<Vec<_>>();
-        series.sort_by(|left, right| left.0.cmp(&right.0));
-        series
-    };
-    let summaries = |ctx: &Context| {
-        let mut successes = ctx
-            .metrics_store
-            .circuit_breaker_successes_total
-            .iter()
-            .map(|(unit, total)| (unit.clone(), *total))
-            .collect::<Vec<_>>();
-        successes.sort_by(|left, right| left.0.cmp(&right.0));
-        let mut utilization = ctx
-            .metrics_store
-            .rate_limiter_utilization
-            .iter()
-            .map(|(unit, ratio)| (unit.clone(), *ratio))
-            .collect::<Vec<_>>();
-        utilization.sort_by(|left, right| left.0.cmp(&right.0));
-        (successes, utilization)
-    };
-
     refresh(&mut ctx).await;
-    assert_eq!(
-        series(&ctx),
-        [
-            (ControlUnit::Stage(other), 1.0),
-            (ControlUnit::Composite("digest".into()), 0.0),
-        ],
-        "both members report one unit, and the newer reduce transition wins"
+    let digest = unit(
+        ControlUnitOwner::Composite("digest".into()),
+        payment_effect(),
     );
+    let other_unit = unit(ControlUnitOwner::Stage(other), payment_effect());
     assert_eq!(
-        summaries(&ctx),
-        (
-            vec![
-                (ControlUnit::Stage(other), 3),
-                (ControlUnit::Composite("digest".into()), 9),
-            ],
-            vec![
-                (ControlUnit::Stage(other), 0.03),
-                (ControlUnit::Composite("digest".into()), 0.09),
-            ],
-        ),
-        "both members summarize one unit, and the summary observed last wins whatever \
-         the capture order"
-    );
-
-    reduce_journal
-        .append(
-            control_summary(reduce, "digest", 100, 60, 11),
-            Default::default(),
-        )
-        .await
-        .unwrap();
-    refresh(&mut ctx).await;
-    assert_eq!(
-        summaries(&ctx).0,
+        breaker_states(&ctx),
         [
-            (ControlUnit::Stage(other), 3),
-            (ControlUnit::Composite("digest".into()), 11),
+            (other_unit.clone(), CircuitState::Open),
+            (digest.clone(), CircuitState::Closed),
         ]
     );
 
     map_journal
         .append(
-            breaker_transition(map, "digest__map", opened("digest"), 30),
+            breaker_transition(
+                map,
+                "digest__map",
+                opened_fact("digest", payment_effect()),
+                30,
+            ),
             Default::default(),
         )
         .await
         .unwrap();
     refresh(&mut ctx).await;
     assert_eq!(
-        series(&ctx),
+        breaker_states(&ctx),
         [
-            (ControlUnit::Stage(other), 1.0),
-            (ControlUnit::Composite("digest".into()), 1.0),
+            (other_unit, CircuitState::Open),
+            (digest, CircuitState::Open)
         ]
     );
 }
 
+pub async fn stage_two_breakers_separates_states(mut factory: Box<dyn FlowJournalFactory>) {
+    use obzenflow_core::event::payloads::execution_payload::{CircuitState, ControlSurface};
+    use obzenflow_core::metrics::ControlUnitOwner;
+    let stage = StageId::new();
+    let journal = stage_journal(&mut *factory, stage, "notify_customer");
+    let email = ControlSurface::Effect {
+        effect_type: "notify.email".into(),
+    };
+    let sms = ControlSurface::Effect {
+        effect_type: "notify.sms".into(),
+    };
+    for (fact, time) in [
+        (opened_fact("notify_customer", email.clone()), 10),
+        (opened_fact("notify_customer", sms.clone()), 20),
+        (closed_fact("notify_customer", email.clone()), 30),
+    ] {
+        journal
+            .append(
+                breaker_transition(stage, "notify_customer", fact, time),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+    }
+    let (mut ctx, _, _) = context(&mut *factory, vec![(stage, journal)], vec![]).await;
+    refresh(&mut ctx).await;
+    assert_eq!(
+        breaker_states(&ctx),
+        [
+            (
+                unit(ControlUnitOwner::Stage(stage), email),
+                CircuitState::Closed
+            ),
+            (
+                unit(ControlUnitOwner::Stage(stage), sms),
+                CircuitState::Open
+            ),
+        ]
+    );
+}
+
+pub async fn metrics_tail_reproduced_opening_returns_open(
+    mut factory: Box<dyn FlowJournalFactory>,
+) {
+    use obzenflow_core::event::payloads::execution_payload::CircuitState;
+    use obzenflow_core::event::provenance::ReplayContext;
+    use obzenflow_core::metrics::ControlUnitOwner;
+    let stage = StageId::new();
+    let recorded_stage = StageId::new();
+    let journal = stage_journal(&mut *factory, stage, "authorize_payment");
+    let mut opening = breaker_transition(
+        stage,
+        "authorize_payment",
+        opened_fact("authorize_payment", payment_effect()),
+        10,
+    );
+    opening.writer_id = recorded_stage.into();
+    opening.replay_context = Some(ReplayContext {
+        original_event_id: opening.id,
+        original_flow_id: "00000000000000000000000002".into(),
+        original_stage_id: recorded_stage,
+    });
+    journal.append(opening, Default::default()).await.unwrap();
+    let (mut ctx, _, _) = context(&mut *factory, vec![(stage, journal)], vec![]).await;
+    refresh(&mut ctx).await;
+    assert_eq!(
+        breaker_states(&ctx),
+        [(
+            unit(ControlUnitOwner::Stage(stage), payment_effect()),
+            CircuitState::Open
+        )]
+    );
+}
+
 pub async fn breaker_state_tie_follows_journal_order(mut factory: Box<dyn FlowJournalFactory>) {
-    use obzenflow_core::event::payloads::execution_payload::CircuitBreakerFact;
-    use obzenflow_core::metrics::ControlUnit;
+    use obzenflow_core::event::payloads::execution_payload::{CircuitBreakerFact, CircuitState};
+    use obzenflow_core::metrics::ControlUnitOwner;
     let stage = StageId::new();
     let journal = stage_journal(&mut *factory, stage, "probe");
     let half_open = CircuitBreakerFact::HalfOpen {
         unit: "probe".into(),
+        surface: payment_effect(),
         test_request_count: 1,
     };
     journal
@@ -650,14 +620,9 @@ pub async fn breaker_state_tie_follows_journal_order(mut factory: Box<dyn FlowJo
         .unwrap();
     let (mut ctx, _, _) = context(&mut *factory, vec![(stage, journal.clone())], vec![]).await;
     refresh(&mut ctx).await;
-    let closed = CircuitBreakerFact::Closed {
-        unit: "probe".into(),
-        success_count: 1,
-        recovery_duration_ms: 1,
-    };
     journal
         .append(
-            breaker_transition(stage, "probe", closed, 10),
+            breaker_transition(stage, "probe", closed_fact("probe", payment_effect()), 10),
             Default::default(),
         )
         .await
@@ -666,9 +631,9 @@ pub async fn breaker_state_tie_follows_journal_order(mut factory: Box<dyn FlowJo
     let state = ctx
         .metrics_store
         .circuit_breaker_state
-        .get(&ControlUnit::Stage(stage))
-        .map(|observed| observed.value);
-    assert_eq!(state, Some(0.0));
+        .get(&unit(ControlUnitOwner::Stage(stage), payment_effect()))
+        .map(|observed| observed.state);
+    assert_eq!(state, Some(CircuitState::Closed));
 }
 
 pub async fn metrics_refresh_failures_retain_values_and_exports_do_no_reads(
@@ -849,7 +814,7 @@ pub async fn metrics_tail_identity_and_accounting_are_idempotent(
     second.id = *first.id();
     let mut third = fact(stage, stage.into(), 3, 2);
     third.id = *first.id();
-    data.append_group("shared-id", vec![second, third], Default::default())
+    data.append_group("duplicate-id", vec![second, third], Default::default())
         .await
         .unwrap();
     // Error accounting can be newer while its optional capture is older.

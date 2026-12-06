@@ -7,19 +7,16 @@
 mod runtime_capture;
 pub(crate) use runtime_capture::{CaptureProjection, RuntimeCapture};
 
-use crate::control_plane::{
-    CircuitBreakerSnapshotter, CircuitBreakerState, CircuitBreakerStateView, ControlPlaneProvider,
-    NoControlPlane, RateLimiterSnapshotter,
-};
 use crate::execution::RuntimeExecution;
 use crate::messaging::record_descriptor;
 use hdrhistogram::Histogram;
 use obzenflow_core::event::identity::journal_writer_id::JournalWriterId;
 use obzenflow_core::event::journal_record::JournalRecord;
-use obzenflow_core::event::observability::{EffectCircuitBreakerContext, EffectRateLimiterContext};
-use obzenflow_core::event::payloads::execution_payload::{CircuitState, RecoveryFact};
+use obzenflow_core::event::payloads::execution_payload::{
+    ControlSurface, ExecutionPayload, RecoveryFact,
+};
 use obzenflow_core::event::provenance::{
-    EventTypeCountContext, RetryAccounting, UpstreamEventTypeCountContext,
+    ControlAccounting, EventTypeCountContext, UpstreamEventTypeCountContext,
 };
 use obzenflow_core::event::types::SeqNo;
 use obzenflow_core::event::vector_clock::VectorClock;
@@ -55,16 +52,6 @@ impl Default for InstrumentationConfig {
             enable_anomaly_detection: true,
         }
     }
-}
-
-/// Error when binding control middleware fails validation.
-#[derive(Debug, thiserror::Error)]
-pub enum ControlBindError {
-    #[error("Stage {stage_id} configured with circuit_breaker middleware but none registered")]
-    MissingCircuitBreaker { stage_id: StageId },
-
-    #[error("Stage {stage_id} configured with rate_limiter middleware but none registered")]
-    MissingRateLimiter { stage_id: StageId },
 }
 
 #[derive(Debug, Default)]
@@ -137,34 +124,10 @@ pub struct StageInstrumentation {
         >,
     >,
 
-    retry: RwLock<RetryAccounting>,
+    control_by_unit: RwLock<BTreeMap<ControlSurface, ControlAccounting>>,
 
     // Configuration
     config: InstrumentationConfig,
-
-    // =========================================================================
-    // Control-plane bindings (FLOWIP-059a-3)
-    // =========================================================================
-    /// Flow-scoped provider for control-plane state/metrics.
-    control_plane: Arc<dyn ControlPlaneProvider>,
-
-    /// Cached snapshotter for circuit breaker metrics (set once during stage construction).
-    cb_snapshotter: Option<Arc<CircuitBreakerSnapshotter>>,
-
-    /// Cached snapshotter for rate limiter metrics (set once during stage construction).
-    rl_snapshotter: Option<Arc<RateLimiterSnapshotter>>,
-
-    /// Cached typed circuit breaker state view (FLOWIP-115b; set once during
-    /// stage construction).
-    cb_state_view: Option<Arc<dyn CircuitBreakerStateView>>,
-
-    /// Per-effect circuit breaker snapshotters keyed by declared effect type
-    /// (FLOWIP-120c G9; set once during stage construction).
-    effect_cb_snapshotters: Vec<(String, Arc<CircuitBreakerSnapshotter>)>,
-
-    /// Per-effect rate limiter snapshotters keyed by declared effect type
-    /// (FLOWIP-120c G9; set once during stage construction).
-    effect_rl_snapshotters: Vec<(String, Arc<RateLimiterSnapshotter>)>,
 }
 
 impl Default for StageInstrumentation {
@@ -231,53 +194,10 @@ impl StageInstrumentation {
 
             errors_by_kind: RwLock::new(std::collections::HashMap::new()),
 
-            retry: RwLock::new(RetryAccounting::default()),
+            control_by_unit: RwLock::new(BTreeMap::new()),
 
             config,
-
-            control_plane: Arc::new(NoControlPlane),
-            cb_snapshotter: None,
-            rl_snapshotter: None,
-            effect_cb_snapshotters: Vec::new(),
-            effect_rl_snapshotters: Vec::new(),
-            cb_state_view: None,
         }
-    }
-
-    /// Bind control-plane publishers from the provider for this stage.
-    ///
-    /// Called once during stage construction. Caches snapshotters and state to
-    /// avoid per-event lookups. Fails if expected control publishers are missing.
-    pub fn bind_control_plane(
-        &mut self,
-        stage_id: &StageId,
-        provider: &Arc<dyn ControlPlaneProvider>,
-        expects_circuit_breaker: bool,
-        expects_rate_limiter: bool,
-    ) -> Result<(), ControlBindError> {
-        self.control_plane = provider.clone();
-
-        self.cb_snapshotter = provider.circuit_breaker_snapshotter(stage_id);
-        self.rl_snapshotter = provider.rate_limiter_snapshotter(stage_id);
-        self.cb_state_view = provider.circuit_breaker_state_view(stage_id);
-        self.effect_cb_snapshotters = provider.effect_circuit_breaker_snapshotters(stage_id);
-        self.effect_rl_snapshotters = provider.effect_rate_limiter_snapshotters(stage_id);
-
-        if expects_circuit_breaker
-            && (self.cb_snapshotter.is_none() || self.cb_state_view.is_none())
-        {
-            return Err(ControlBindError::MissingCircuitBreaker {
-                stage_id: *stage_id,
-            });
-        }
-
-        if expects_rate_limiter && self.rl_snapshotter.is_none() {
-            return Err(ControlBindError::MissingRateLimiter {
-                stage_id: *stage_id,
-            });
-        }
-
-        Ok(())
     }
 
     /// Capture protected accounting without touching diagnostic snapshot or measurement
@@ -357,7 +277,13 @@ impl StageInstrumentation {
                     });
                     counts
                 },
-                retry: self.retry.read().unwrap().clone(),
+                control_by_unit: self
+                    .control_by_unit
+                    .read()
+                    .unwrap()
+                    .values()
+                    .cloned()
+                    .collect(),
             },
         }
     }
@@ -399,7 +325,7 @@ impl StageInstrumentation {
                     },
                 }
             });
-        let mut runtime = RuntimeObservability {
+        let runtime = RuntimeObservability {
             in_flight: Some(self.in_flight_count.load(Ordering::Relaxed)),
             join_reference_since_last_stream: Some(
                 self.join_reference_since_last_stream
@@ -419,81 +345,7 @@ impl StageInstrumentation {
                 .enable_utilization
                 .then(|| self.event_loops_with_work_total.load(Ordering::Relaxed)),
             timing,
-            ..Default::default()
         };
-        if let Some(cb) = self
-            .cb_snapshotter
-            .as_ref()
-            .and_then(|snapshotter| snapshotter())
-        {
-            runtime.circuit_breaker = Some(CircuitBreakerMeasurements {
-                requests_total: cb.requests_total,
-                successes_total: cb.successes_total,
-                failures_total: cb.failures_total,
-                slow_total: cb.slow_total,
-                rejections_total: cb.rejections_total,
-                opened_total: cb.opened_total,
-                time_closed_seconds: cb.time_closed_seconds,
-                time_open_seconds: cb.time_open_seconds,
-                time_half_open_seconds: cb.time_half_open_seconds,
-                observed_state: match cb.state {
-                    CircuitBreakerState::Closed => CircuitState::Closed,
-                    CircuitBreakerState::Open => CircuitState::Open,
-                    CircuitBreakerState::HalfOpen => CircuitState::HalfOpen,
-                },
-            });
-        }
-        if let Some(rl) = self
-            .rl_snapshotter
-            .as_ref()
-            .and_then(|snapshotter| snapshotter())
-        {
-            runtime.rate_limiter = Some(RateLimiterMeasurements {
-                events_total: rl.events_total,
-                delayed_total: rl.delayed_total,
-                tokens_consumed_total: rl.tokens_consumed_total,
-                delay_seconds_total: rl.delay_seconds_total,
-                bucket_tokens: rl.bucket_tokens,
-                bucket_capacity: rl.bucket_capacity,
-            });
-        }
-        runtime.effect_circuit_breakers = self
-            .effect_cb_snapshotters
-            .iter()
-            .filter_map(|(effect_type, snapshotter)| {
-                let cb = snapshotter()?;
-                Some(EffectCircuitBreakerContext {
-                    effect_type: effect_type.clone(),
-                    cb_requests_total: cb.requests_total,
-                    cb_successes_total: cb.successes_total,
-                    cb_failures_total: cb.failures_total,
-                    cb_slow_total: cb.slow_total,
-                    cb_rejections_total: cb.rejections_total,
-                    cb_opened_total: cb.opened_total,
-                    cb_time_closed_seconds: cb.time_closed_seconds,
-                    cb_time_open_seconds: cb.time_open_seconds,
-                    cb_time_half_open_seconds: cb.time_half_open_seconds,
-                    cb_state: cb.state.stable_gauge(),
-                })
-            })
-            .collect();
-        runtime.effect_rate_limiters = self
-            .effect_rl_snapshotters
-            .iter()
-            .filter_map(|(effect_type, snapshotter)| {
-                let rl = snapshotter()?;
-                Some(EffectRateLimiterContext {
-                    effect_type: effect_type.clone(),
-                    rl_events_total: rl.events_total,
-                    rl_delayed_total: rl.delayed_total,
-                    rl_tokens_consumed_total: rl.tokens_consumed_total,
-                    rl_delay_seconds_total: rl.delay_seconds_total,
-                    rl_bucket_tokens: rl.bucket_tokens,
-                    rl_bucket_capacity: rl.bucket_capacity,
-                })
-            })
-            .collect();
-
         packet.runtime = Some(runtime);
         packet.processing_time = self.last_processing_time();
         packet.validated()
@@ -572,16 +424,6 @@ impl StageInstrumentation {
         ) {
             owner.offer(packet);
         }
-    }
-
-    /// Access the flow-scoped control-plane provider.
-    pub fn control_plane(&self) -> &Arc<dyn ControlPlaneProvider> {
-        &self.control_plane
-    }
-
-    /// Access the cached typed circuit breaker state view (if bound).
-    pub fn circuit_breaker_state_view(&self) -> Option<&Arc<dyn CircuitBreakerStateView>> {
-        self.cb_state_view.as_ref()
     }
 
     /// Note a consumed envelope so downstream events capture reader position and origin.
@@ -779,15 +621,38 @@ impl StageInstrumentation {
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(crate) fn record_recovery_fact(&self, fact: &RecoveryFact) {
-        self.retry.write().unwrap().record(fact);
+    pub(crate) fn record_recovery_fact(&self, surface: &ControlSurface, fact: &RecoveryFact) {
+        self.count_unit(surface, |counts| counts.retry.record(fact));
+    }
+
+    pub(crate) fn record_reproduced_control_fact(&self, payload: &ExecutionPayload) {
+        match payload {
+            ExecutionPayload::CircuitBreaker(fact) => {
+                self.count_unit(fact.surface(), |counts| counts.circuit_breaker.record(fact));
+            }
+            ExecutionPayload::RateLimiter(fact) => {
+                self.count_unit(fact.surface(), |counts| counts.rate_limiter.record(fact));
+            }
+            _ => {}
+        }
+    }
+
+    fn count_unit(&self, surface: &ControlSurface, count: impl FnOnce(&mut ControlAccounting)) {
+        let mut units = self.control_by_unit.write().unwrap();
+        match units.get_mut(surface) {
+            Some(counts) => count(counts),
+            None => {
+                let mut counts = ControlAccounting::new(surface.clone());
+                count(&mut counts);
+                units.insert(surface.clone(), counts);
+            }
+        }
     }
 }
 
 use obzenflow_core::event::observability::{
-    CaptureReason, CircuitBreakerMeasurements, MeasurementWindow, NoObservations,
-    ObservabilityContext, ObservationRecord, ObservationRecorder, RateLimiterMeasurements,
-    RuntimeObservability, TimingMeasurements,
+    CaptureReason, MeasurementWindow, NoObservations, ObservabilityContext, ObservationRecord,
+    ObservationRecorder, RuntimeObservability, TimingMeasurements,
 };
 use obzenflow_core::event::provenance::{ExecutionAccounting, RuntimeProvenance};
 use std::error::Error;

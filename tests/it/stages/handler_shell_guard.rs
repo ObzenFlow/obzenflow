@@ -977,7 +977,7 @@ fn default_http_source_transport_stays_cold_until_execute() {
 
     assert!(factory.contains("Arc::new(ReqwestHttpClient::new())"));
     assert!(reqwest_source.contains("state: Arc<OnceLock<ClientInitFuture>>"));
-    assert!(reqwest_source.contains("shared_platform_step(\"HTTP client initialization\""));
+    assert!(reqwest_source.contains("platform_step(\"HTTP client initialization\""));
     assert!(reqwest_source.contains(".spawn_blocking("));
     assert!(!reqwest_source.contains("block_in_place"));
     assert_eq!(

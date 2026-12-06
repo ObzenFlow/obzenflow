@@ -8,6 +8,8 @@
 //! authoring surface (FLOWIP-115r).
 
 use crate::dsl::topology::LoweredFlow;
+use crate::FlowBuildContext;
+use obzenflow_adapters::middleware::control::ControlPolicyTelemetryRegistry;
 use obzenflow_core::journal::factory::FlowJournalFactory;
 #[cfg(feature = "test-support")]
 use obzenflow_core::journal::Journal;
@@ -18,12 +20,20 @@ use obzenflow_core::FlowId;
 use obzenflow_core::{ChainEvent, StageId};
 use obzenflow_runtime::effects::{EffectPortRegistry, EffectRegistrationCollectionError};
 use obzenflow_runtime::pipeline::FlowHandle;
-use obzenflow_runtime::run_context::FlowBuildContext;
 #[cfg(feature = "test-support")]
 use std::sync::Arc;
 
-/// Validate shared hosted ownership before any factory, connector, or journal
-/// can materialize. The final write-once fill remains the race-safety guard.
+fn stage_telemetry(
+    registry: Option<&std::sync::Arc<ControlPolicyTelemetryRegistry>>,
+    rebuilt_sinks: Option<&[String]>,
+    stage: &str,
+) -> Option<std::sync::Arc<ControlPolicyTelemetryRegistry>> {
+    match rebuilt_sinks {
+        Some(sinks) if !sinks.iter().any(|sink| sink == stage) => None,
+        _ => registry.cloned(),
+    }
+}
+
 fn validate_hosted_ingress_bindings<'a>(
     bindings: impl IntoIterator<
         Item = (
@@ -153,6 +163,7 @@ where
     // FLOWIP-010 §7: the resolved snapshot arrives as build input.
     let __runtime_config = build_ctx.runtime_config().clone();
     let metrics_exporter = build_ctx.metrics_exporter().cloned();
+    let control_policy_telemetry = build_ctx.control_policy_telemetry().cloned();
     let __app_settings = build_ctx.app_settings_evidence().cloned();
 
     // FLOWIP-120u F2: pair the build result with the substrate state known
@@ -1541,10 +1552,11 @@ where
                 ))
             })?;
 
-        // Flow-scoped control middleware aggregator (FLOWIP-059a-3).
-        let control_middleware = std::sync::Arc::new(
-            obzenflow_adapters::middleware::control::ControlMiddlewareAggregator::new(),
-        );
+        let control_policies =
+            std::sync::Arc::new(obzenflow_adapters::middleware::control::ControlPolicies::new());
+        let rebuilt_sinks: Option<Vec<String>> = obzenflow_runtime::bootstrap::replay_bootstrap()
+            .filter(|replay| replay.verb == obzenflow_runtime::bootstrap::ReplayVerb::Rebuild)
+            .map(|replay| replay.stages.clone());
 
 
         // Create stage supervisors using resources from StageResourcesBuilder
@@ -1673,8 +1685,13 @@ where
                 middleware_stacks.insert(*id, attachment_plan::topology(descriptor.as_ref(), &config).map_err(FlowBuildError::from)?);
 
                 // Cycle protection is configured via StageConfig for transforms.
+                let telemetry = stage_telemetry(
+                    control_policy_telemetry.as_ref(),
+                    rebuilt_sinks.as_deref(),
+                    name,
+                );
                 let handle = descriptor
-                    .create_handle(config, resources, control_middleware.clone())
+                    .create_handle(config, resources, control_policies.clone(), telemetry)
                     .await
                     .map_err(|source| FlowBuildError::StageCreationFailed {
                         stage_name: name.to_string(),
@@ -1799,6 +1816,25 @@ where
 }
 
 #[cfg(test)]
+mod stage_telemetry_tests {
+    use super::stage_telemetry;
+    use obzenflow_adapters::middleware::control::ControlPolicyTelemetryRegistry;
+    use std::sync::Arc;
+
+    #[test]
+    fn registry_rebuild_returns_named_sinks() {
+        let registry = Arc::new(ControlPolicyTelemetryRegistry::new());
+        let sinks = ["per_order_printer".to_string()];
+        let rebuilt = |stage| stage_telemetry(Some(&registry), Some(&sinks), stage);
+
+        assert!(rebuilt("per_order_printer").is_some_and(|given| Arc::ptr_eq(&given, &registry)));
+        assert!(rebuilt("enrich_orders").is_none());
+        assert!(stage_telemetry(Some(&registry), None, "enrich_orders")
+            .is_some_and(|given| Arc::ptr_eq(&given, &registry)));
+    }
+}
+
+#[cfg(test)]
 mod hosted_ownership_tests {
     use super::validate_hosted_ingress_bindings;
     use crate::dsl::FlowBuildError;
@@ -1830,7 +1866,7 @@ mod hosted_ownership_tests {
         let first = HostedIngressBindingSlot::new("orders");
         let second = HostedIngressBindingSlot::new("orders");
         validate_hosted_ingress_bindings([("first", &first), ("second", &second)])
-            .expect("ownership follows shared cells, not matching key strings");
+            .expect("ownership follows the binding cell, not the key string");
         assert!(!first.is_filled());
         assert!(!second.is_filled());
     }

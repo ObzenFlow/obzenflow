@@ -741,7 +741,7 @@ mod completion_tests {
     }
 
     #[tokio::test]
-    async fn parked_dropped_and_late_observers_share_every_completion_path() {
+    async fn completion_every_observer_returns_exit() {
         for exit in [Exit::Success, Exit::Failure, Exit::Panic, Exit::Abort] {
             let (sender, _receiver, watcher) = ChannelBuilder::<(), bool>::new().build(false);
             let (release, gate) = tokio::sync::oneshot::channel();

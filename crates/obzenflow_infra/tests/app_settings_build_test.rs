@@ -7,12 +7,12 @@ use crate::replay_testkit;
 use anyhow::{anyhow, Result};
 use obzenflow_core::TypedPayload;
 use obzenflow_dsl::dsl::FlowBuildError;
+use obzenflow_dsl::FlowBuildContext;
 use obzenflow_dsl::{flow, sink, source, FlowBuildFailure, FlowDefinition};
 use obzenflow_infra::journal::disk_journals;
 use obzenflow_infra::journal::read::{read_run_lineage, Standing};
 use obzenflow_runtime::bootstrap::{install_bootstrap_config, ReplayBootstrap, ReplayVerb};
 use obzenflow_runtime::pipeline::{FlowHandle, PipelineState};
-use obzenflow_runtime::run_context::FlowBuildContext;
 use obzenflow_runtime::runtime_config::{
     AppTable, ApplicationSettingsError, CandidateSet, ResolvedRuntimeConfig,
 };

@@ -32,8 +32,7 @@ pub use factory::ChainEventFactory;
 pub use model::{ChainEvent, ChainPayload, CorrelationContext, ReplayDisposition};
 pub use params::{
     CircuitBreakerAttemptSettledEventParams, CircuitBreakerOpenedEventParams,
-    CircuitBreakerSummaryEventParams, ConsumptionFinalEventParams, ConsumptionProgressEventParams,
-    RecoveryCompletedEventParams,
+    ConsumptionFinalEventParams, ConsumptionProgressEventParams, RecoveryCompletedEventParams,
 };
 
 #[cfg(test)]

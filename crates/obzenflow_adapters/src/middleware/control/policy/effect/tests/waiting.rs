@@ -824,7 +824,7 @@ fn invalid_outage_settings_fail_build() {
         let Err(error) = materialize_effect_attachment(
             factory.as_ref(),
             &config,
-            &Arc::new(ControlMiddlewareAggregator::new()),
+            &Arc::new(TestControl::new()),
             EffectGuarantee::ExactlyOnceIdempotent,
         ) else {
             panic!("an outage setting needs a breaker");

@@ -4,12 +4,6 @@
 
 //! Type-level membership proofs for declared outcomes and effect sets (FLOWIP-120z).
 //!
-//! A stage's outcome facts and permitted effect set are static,
-//! compiler-visible sets. This module holds the shared proof vocabulary: the
-//! hidden type-level member list, the indexed membership witness, and the
-//! recursive subset witness. `Effects::{emit, perform}` and the DSL equality
-//! assertions consume these bounds; user code never names them.
-//!
 //! The names are domain-flavoured rather than the textbook `Cons`/`Here`/
 //! `There`, because rustc's secondary notes can render hidden types even
 //! under `#[diagnostic::on_unimplemented]`.
@@ -211,9 +205,6 @@ pub enum NoOtherFact {}
 /// runtime defence in depth.
 #[doc(hidden)]
 pub trait FactList: MemberList {
-    /// Const-evaluates to `()`, or panics at const-eval when two members
-    /// share an `EVENT_TYPE`. Forced by `Effects` construction and by the
-    /// DSL's per-stage assertion hook.
     const DISTINCT_EVENT_TYPES: ();
 
     fn append_fact_types(out: &mut Vec<TypedFactType>);
@@ -262,8 +253,8 @@ where
     const OK: () = {
         assert!(
             !const_str_eq(X::EVENT_TYPE, Head::EVENT_TYPE),
-            "duplicate fact in an outcome: two facts share an event \
-             type; each fact type appears exactly once (FLOWIP-120z)"
+            "duplicate fact in an outcome: two facts have the same event \
+             type; each fact type appears exactly once"
         );
         Rest::OK
     };

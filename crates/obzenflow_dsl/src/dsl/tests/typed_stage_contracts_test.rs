@@ -3405,20 +3405,8 @@ mod tests {
             .expect("identical TypeId from two spellings must validate clean");
     }
 
-    /// FLOWIP-114c PR E: documenting the shared-envelope-as-the-new-`mixed`
-    /// failure mode.
-    ///
-    /// If two semantically different event shapes are both spelled as one
-    /// envelope in DSL slots, the validator cannot tell them apart because
-    /// the type and event descriptor are one constant across the whole
-    /// compilation. The flow build succeeds even though the upstream is,
-    /// semantically, emitting two different things into the downstream slot.
-    ///
-    /// The correct pattern is per-branch alignment with concrete
-    /// `TypedPayload` structs that normalise to one common envelope
-    /// type, as shown in the `obzenflow::flow` input-alignment recipe.
     #[test]
-    fn validate_edge_typing_accepts_shared_envelope_silently_documenting_anti_pattern() {
+    fn edge_typing_one_envelope_two_events_accepted() {
         // Two distinct semantic events the test author "should" model as
         // separate types (e.g. an order and a charge), but they both get
         // spelled as one envelope in DSL slots. The validator sees a single
@@ -3473,8 +3461,8 @@ mod tests {
         // exists to document: the type system is satisfied because every
         // slot's TypeId is the same, but the topology is meaningless.
         validate_edge_typing(&topology, &descriptors, &name_to_id, &[]).expect(
-            "one shared envelope collapses every payload into one TypeId and event descriptor, \
-             so the validator accepts this flow even though the two sources semantically emit \
+            "one envelope for every payload gives each slot one TypeId and event descriptor, \
+             so the validator accepts this flow even though the two sources emit \
              different events. See the obzenflow::flow API documentation \
              for the correct per-branch alignment pattern.",
         );

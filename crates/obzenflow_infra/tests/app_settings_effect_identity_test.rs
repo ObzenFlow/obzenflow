@@ -22,6 +22,7 @@ use obzenflow_core::journal::archive_actions::FailureEvidence;
 use obzenflow_core::journal::read::RunRecordData;
 use obzenflow_core::{EventType, TypedPayload};
 use obzenflow_dsl::dsl::FlowBuildError;
+use obzenflow_dsl::FlowBuildContext;
 use obzenflow_dsl::{effectful_transform, flow, sink, source, FlowDefinition};
 use obzenflow_infra::journal::disk::replay_archive::DiskReplayArchive;
 use obzenflow_infra::journal::disk_journals;
@@ -35,7 +36,6 @@ use obzenflow_runtime::bootstrap::{install_bootstrap_config, ReplayBootstrap, Re
 use obzenflow_runtime::commands::Command;
 use obzenflow_runtime::effects::{EffectError, Effects};
 use obzenflow_runtime::pipeline::{FlowHandle, PipelineState};
-use obzenflow_runtime::run_context::FlowBuildContext;
 use obzenflow_runtime::runtime_config::{AppTable, CandidateSet, ResolvedRuntimeConfig};
 use obzenflow_runtime::stages::common::handler_error::HandlerError;
 use obzenflow_runtime::stages::common::handlers::EffectfulTransformHandler;

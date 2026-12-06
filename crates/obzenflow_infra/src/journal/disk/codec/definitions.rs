@@ -447,9 +447,6 @@ impl<'a, const MEASURE: bool> ReadTable<'a, MEASURE> {
             }
             None => return Err(invalid("missing definition slot")),
         };
-        // Several requested definitions usually share one carrier. Validate
-        // and cache its complete local bodies together, without following any
-        // of that carrier's references or materialising its event history.
         for (slot, entry) in entries.into_iter().enumerate() {
             if let Entry::Local(definition) = entry {
                 self.store.publish(
@@ -658,7 +655,7 @@ mod tests {
     #[test]
     fn definitions_preserve_distinct_frame_sequences() {
         let store = DefinitionStore::default();
-        let path = Path::new("shared.log");
+        let path = Path::new("definitions.log");
         let mut writer = WriteTable::new(store.clone(), path).unwrap();
         let keys = serde_json::json!([{
             "journal_writer_id": obzenflow_core::JournalWriterId::new()

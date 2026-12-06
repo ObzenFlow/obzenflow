@@ -2,8 +2,6 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! Shared supervision helpers for source supervisors (finite/infinite, sync/async).
-//!
 //! Reduces duplication across source supervisors while preserving
 //! responsiveness and backpressure semantics.
 
@@ -1167,10 +1165,6 @@ mod tests {
         }
     }
 
-    // Regression guard: the async-source blocked wait must flush its activity
-    // pulse to the journal, not just accumulate it in the coalescer. The
-    // credit wait races the external-events channel; when the wait wins (no
-    // event delivered), the pulse feeds through the shared append/mirror path.
     #[tokio::test(start_paused = true)]
     async fn async_source_blocked_wait_offers_activity_pulse_without_journal_rows() {
         if BackpressureWriter::is_bypass_enabled() {

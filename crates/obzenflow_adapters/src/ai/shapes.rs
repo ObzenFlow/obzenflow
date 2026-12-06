@@ -33,8 +33,8 @@ where
     }
 }
 
-/// A stage whose items share one key, so its groups and windows span the
-/// whole input.
+/// `Unkeyed` puts each item of a stage under one key, so the groups and windows of the stage span
+/// the whole input.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Unkeyed;
 

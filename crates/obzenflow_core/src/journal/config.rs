@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! Configuration shared by handles of the same journal.
+//! The `config` module holds the configuration of one journal, which each handle of that journal
+//! uses.
 
 use std::time::Duration;
 

@@ -12,6 +12,7 @@ use crate::stages::common::supervision::catch_up::{CatchUpDisposition, CatchUpEv
 use obzenflow_core::event::payloads::effect_payload::{
     CallKind, CAPTURE_EFFECT_TYPE, SETTLEMENT_EFFECT_TYPE,
 };
+use obzenflow_core::event::payloads::execution_payload::ControlSurface;
 use obzenflow_core::MiddlewareExecutionScope;
 pub(super) use sink_group::SinkGroup;
 
@@ -492,6 +493,7 @@ pub(crate) struct EffectsCore {
     /// The idempotency key each live keyed call of this invocation sends,
     /// stamped onto the rows recorded at its cursor.
     call_keys: HashMap<EffectCursor, IdempotencyKey>,
+    call_surfaces: HashMap<EffectCursor, ControlSurface>,
     query_request: Option<Value>,
     committed_query_waits: u32,
     answer: Option<crate::messaging::DeliveredRecord<ChainPayload>>,
@@ -511,6 +513,7 @@ impl EffectsCore {
             drained_facts: 0,
             halt: None,
             call_keys: HashMap::new(),
+            call_surfaces: HashMap::new(),
             query_request: None,
             committed_query_waits: 0,
             answer: None,
@@ -546,6 +549,34 @@ impl EffectsCore {
             Some(_) => CallKind::Query,
             None => CallKind::Command,
         }
+    }
+
+    fn control_surface(&self, effect_type: EffectType) -> ControlSurface {
+        use obzenflow_core::event::context::StageType;
+        let sink = self
+            .ctx
+            .stage
+            .flow_context
+            .as_ref()
+            .is_some_and(|flow| flow.stage_type == StageType::Sink);
+        match self.call_kind() {
+            CallKind::Query => ControlSurface::SourcePoll,
+            CallKind::Command if sink => ControlSurface::SinkDelivery { effect_type },
+            CallKind::Command => ControlSurface::Effect { effect_type },
+        }
+    }
+
+    fn with_call_surface(
+        &self,
+        cursor: &EffectCursor,
+        mut entries: Vec<AtomicCommitEntry>,
+    ) -> Vec<AtomicCommitEntry> {
+        if let Some(surface) = self.call_surfaces.get(cursor) {
+            for entry in &mut entries {
+                entry.call_surface = Some(surface.clone());
+            }
+        }
+        entries
     }
 
     fn stamp_idempotency_key(&self, event: &mut ChainEvent) {
@@ -1557,6 +1588,10 @@ impl EffectsCore {
             self.ctx.input_seq.0,
             effect_ordinal,
         );
+        self.call_surfaces.insert(
+            cursor.clone(),
+            self.control_surface(EffectType::from(E::EFFECT_TYPE)),
+        );
         let plan = self.take_action(super::RecordedAction::effect(
             cursor.clone(),
             EffectType::from(E::EFFECT_TYPE),
@@ -2542,6 +2577,7 @@ impl EffectsCore {
                     .commit_terminal_group(
                         &cursor,
                         vec![AtomicCommitEntry {
+                            call_surface: None,
                             event,
                             options: CommitOptions::default(),
                             intent: StageAppendIntent::NonDataStageFact,
@@ -2580,6 +2616,7 @@ impl EffectsCore {
             .iter()
             .cloned()
             .map(|event| AtomicCommitEntry {
+                call_surface: None,
                 event,
                 options: CommitOptions {
                     count_output: true,
@@ -2656,6 +2693,7 @@ impl EffectsCore {
         self.commit_terminal_group(
             &cursor,
             vec![AtomicCommitEntry {
+                call_surface: None,
                 event,
                 options: CommitOptions::default(),
                 intent: StageAppendIntent::NonDataStageFact,
@@ -2740,11 +2778,13 @@ impl EffectsCore {
             &cursor,
             vec![
                 AtomicCommitEntry {
+                    call_surface: None,
                     event: record_event,
                     options: CommitOptions::default(),
                     intent: StageAppendIntent::NonDataStageFact,
                 },
                 AtomicCommitEntry {
+                    call_surface: None,
                     event: abandoned_event,
                     options: CommitOptions::default(),
                     intent: StageAppendIntent::NonDataStageFact,
@@ -2855,11 +2895,13 @@ impl EffectsCore {
         self.mark_lineage(&mut scheduled, RowLineage::Live);
         let entries = vec![
             AtomicCommitEntry {
+                call_surface: None,
                 event,
                 options: CommitOptions::default(),
                 intent: StageAppendIntent::NonDataStageFact,
             },
             AtomicCommitEntry {
+                call_surface: None,
                 event: scheduled,
                 options: CommitOptions::default(),
                 intent: StageAppendIntent::FrameworkObservability,
@@ -2877,7 +2919,11 @@ impl EffectsCore {
         };
         if let Err(error) = crate::supervised_base::publication::with_snapshot(
             self.causal.clone(),
-            committer.commit_atomic_group(group_id.as_str(), entries, Some(&self.ctx.parent)),
+            committer.commit_atomic_group(
+                group_id.as_str(),
+                self.with_call_surface(&cursor, entries),
+                Some(&self.ctx.parent),
+            ),
         )
         .await
         {
@@ -2927,6 +2973,7 @@ impl EffectsCore {
         self.commit_terminal_group(
             &cursor,
             vec![AtomicCommitEntry {
+                call_surface: None,
                 event,
                 options: CommitOptions::default(),
                 intent: StageAppendIntent::NonDataStageFact,
@@ -2978,6 +3025,7 @@ impl EffectsCore {
         self.commit_terminal_group(
             &cursor,
             vec![AtomicCommitEntry {
+                call_surface: None,
                 event,
                 options: CommitOptions::default(),
                 intent: StageAppendIntent::NonDataStageFact,
@@ -3401,6 +3449,7 @@ impl EffectsCore {
                     .iter()
                     .cloned()
                     .map(|event| AtomicCommitEntry {
+                        call_surface: None,
                         event,
                         options: match kind {
                             EffectOutcomeKind::DomainFacts => CommitOptions {
@@ -3429,6 +3478,7 @@ impl EffectsCore {
                     ));
                 }
                 vec![AtomicCommitEntry {
+                    call_surface: None,
                     event: event.as_ref().clone(),
                     options: CommitOptions::default(),
                     intent: StageAppendIntent::NonDataStageFact,
@@ -3636,6 +3686,7 @@ impl EffectsCore {
         let holds = self.input_holds();
         let progress = EffectProgress::journal(ProgressJournal {
             cursor: cursor.clone(),
+            call_surface: self.call_surfaces.get(cursor).cloned(),
             committed_waits: std::sync::atomic::AtomicU32::new(committed_waits),
             data_journal: self.ctx.stage.data_journal.clone(),
             flow_context: self.ctx.stage.flow_context.clone(),
@@ -3686,6 +3737,7 @@ impl EffectsCore {
                 .lock()
                 .expect("sink outcome buffer")
                 .push(AtomicCommitEntry {
+                    call_surface: None,
                     event,
                     options: CommitOptions::default(),
                     intent: StageAppendIntent::NonDataStageFact,
@@ -3790,6 +3842,7 @@ impl EffectsCore {
                 self.commit_terminal_group(
                     &cursor,
                     vec![AtomicCommitEntry {
+                        call_surface: None,
                         event,
                         options: CommitOptions::default(),
                         intent: StageAppendIntent::NonDataStageFact,
@@ -3898,6 +3951,7 @@ impl EffectsCore {
             .iter()
             .cloned()
             .map(|event| AtomicCommitEntry {
+                call_surface: None,
                 event,
                 options: CommitOptions {
                     count_output: true,
@@ -3926,6 +3980,7 @@ impl EffectsCore {
         let mut entries: Vec<AtomicCommitEntry> = control_events
             .into_iter()
             .map(|event| AtomicCommitEntry {
+                call_surface: None,
                 event,
                 options: CommitOptions::default(),
                 intent: StageAppendIntent::FrameworkObservability,
@@ -3935,6 +3990,7 @@ impl EffectsCore {
         for entry in &mut entries {
             self.mark_lineage(&mut entry.event, lineage);
         }
+        let entries = self.with_call_surface(cursor, entries);
         if let Some(buffer) = &self.sink_outcomes {
             buffer.lock().expect("sink outcome buffer").extend(entries);
             return Ok(());
@@ -4001,6 +4057,7 @@ impl EffectsCore {
             .map(|mut event| {
                 self.mark_lineage(&mut event, lineage);
                 AtomicCommitEntry {
+                    call_surface: None,
                     event,
                     options: CommitOptions::default(),
                     intent: StageAppendIntent::FrameworkObservability,
@@ -4020,7 +4077,11 @@ impl EffectsCore {
         };
         if let Err(error) = crate::supervised_base::publication::with_snapshot(
             self.causal.clone(),
-            committer.commit_atomic_group(group_id.as_str(), entries, Some(&self.ctx.parent)),
+            committer.commit_atomic_group(
+                group_id.as_str(),
+                self.with_call_surface(cursor, entries),
+                Some(&self.ctx.parent),
+            ),
         )
         .await
         {
@@ -4074,6 +4135,7 @@ impl EffectsCore {
                     StageAppendIntent::FrameworkObservability
                 };
                 AtomicCommitEntry {
+                    call_surface: None,
                     event,
                     options: CommitOptions::default(),
                     intent,
@@ -4091,7 +4153,11 @@ impl EffectsCore {
         };
         if let Err(error) = crate::supervised_base::publication::with_snapshot(
             self.causal.clone(),
-            committer.commit_atomic_group(group_id.as_str(), entries, Some(&self.ctx.parent)),
+            committer.commit_atomic_group(
+                group_id.as_str(),
+                self.with_call_surface(cursor, entries),
+                Some(&self.ctx.parent),
+            ),
         )
         .await
         {
@@ -4223,6 +4289,7 @@ impl EffectsCore {
                     self.history_shape(restore_archived_terminal_identity(event, history))?;
                 }
                 entries.extend(events.iter().cloned().map(|event| AtomicCommitEntry {
+                    call_surface: None,
                     event,
                     options: CommitOptions {
                         count_output: true,
@@ -4252,6 +4319,7 @@ impl EffectsCore {
                         .attempt = terminal_attempt;
                     self.history_shape(restore_archived_terminal_identity(&mut event, history))?;
                     entries.push(AtomicCommitEntry {
+                        call_surface: None,
                         event,
                         options: CommitOptions::default(),
                         intent: StageAppendIntent::NonDataStageFact,
@@ -4270,6 +4338,7 @@ impl EffectsCore {
             )?;
             self.history_shape(restore_archived_terminal_identity(&mut event, history))?;
             entries.push(AtomicCommitEntry {
+                call_surface: None,
                 event,
                 options: CommitOptions::default(),
                 intent: StageAppendIntent::NonDataStageFact,

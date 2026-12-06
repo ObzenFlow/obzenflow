@@ -8,11 +8,12 @@ use super::messages::*;
 use obzenflow_core::event::journal_record::ChainJournalRecord;
 use obzenflow_core::event::observability::{ObservabilityContext, ObservationRecord};
 use obzenflow_core::event::payloads::execution_payload::{
-    CircuitBreakerFact, CircuitState, ExecutionPayload, RateLimiterFact, RateLimiterMode,
+    CircuitBreakerFact, CircuitState, ControlSurface, ExecutionPayload, RateLimiterFact,
+    RateLimiterMode,
 };
 use obzenflow_core::event::vector_clock::VectorClock;
 use obzenflow_core::event::ChainPayload;
-use obzenflow_core::metrics::ControlUnit;
+use obzenflow_core::metrics::{ControlUnit, ControlUnitOwner};
 use obzenflow_core::{web::SseFrame, StageId, StageKey};
 use std::collections::{BTreeSet, HashMap};
 
@@ -27,26 +28,35 @@ pub(super) struct MiddlewareView {
     last_vector_clock: Option<VectorClock>,
 }
 
-pub(super) fn policy_unit(payload: &ExecutionPayload) -> Option<&StageKey> {
+pub(super) fn policy_unit(payload: &ExecutionPayload) -> Option<(&StageKey, &ControlSurface)> {
     match payload {
-        ExecutionPayload::CircuitBreaker(fact) => Some(fact.unit()),
-        ExecutionPayload::RateLimiter(fact) => Some(fact.unit()),
+        ExecutionPayload::CircuitBreaker(fact) => Some((fact.unit(), fact.surface())),
+        ExecutionPayload::RateLimiter(fact) => Some((fact.unit(), fact.surface())),
         _ => None,
     }
 }
 
-pub(super) fn fact_unit(stage_id: StageId, stage_name: &str, unit: &str) -> ControlUnit {
-    if unit == stage_name {
-        ControlUnit::Stage(stage_id)
+pub(super) fn fact_unit(
+    stage_id: StageId,
+    stage_name: &str,
+    unit: &str,
+    surface: &ControlSurface,
+) -> ControlUnit {
+    let owner = if unit == stage_name {
+        ControlUnitOwner::Stage(stage_id)
     } else {
-        ControlUnit::Composite(unit.into())
+        ControlUnitOwner::Composite(unit.into())
+    };
+    ControlUnit {
+        owner,
+        surface: surface.clone(),
     }
 }
 
 fn unit_label(unit: &ControlUnit, stage_names: &HashMap<StageId, String>) -> Option<String> {
-    match unit {
-        ControlUnit::Stage(stage_id) => stage_names.get(stage_id).cloned(),
-        ControlUnit::Composite(composite) => Some(composite.as_str().to_owned()),
+    match &unit.owner {
+        ControlUnitOwner::Stage(stage_id) => stage_names.get(stage_id).cloned(),
+        ControlUnitOwner::Composite(composite) => Some(composite.as_str().to_owned()),
     }
 }
 
@@ -84,10 +94,10 @@ impl MiddlewareView {
         self.flow_id.get_or_insert_with(|| context.flow_id.clone());
         self.flow_name
             .get_or_insert_with(|| context.flow_name.clone());
-        let Some(unit) = policy_unit(middleware) else {
+        let Some((unit, surface)) = policy_unit(middleware) else {
             return;
         };
-        let unit = fact_unit(stage_id, &context.stage_name, unit.as_str());
+        let unit = fact_unit(stage_id, &context.stage_name, unit.as_str(), surface);
         let observed = (
             record.envelope.provenance.event.processing.event_time,
             record.local_sequence(),
@@ -216,12 +226,17 @@ impl MiddlewareView {
         })
     }
 
-    fn measured_unit(&self, stage_id: StageId, unit: &StageKey) -> ControlUnit {
-        self.stage_names
+    fn measured_unit(
+        &self,
+        stage_id: StageId,
+        unit: &StageKey,
+        surface: &ControlSurface,
+    ) -> ControlUnit {
+        let stage_name = self
+            .stage_names
             .get(&stage_id)
-            .map_or(ControlUnit::Stage(stage_id), |name| {
-                fact_unit(stage_id, name, unit.as_str())
-            })
+            .map_or(unit.as_str(), String::as_str);
+        fact_unit(stage_id, stage_name, unit.as_str(), surface)
     }
 
     /// The caller has already selected these families by capture scope, owner,
@@ -231,58 +246,17 @@ impl MiddlewareView {
             return Vec::new();
         };
         let timestamp_ms = packet.capture.observed_at_ms;
-        let stage_unit = ControlUnit::Stage(stage_id);
         let mut updates = Vec::new();
-        if let Some(runtime) = &packet.runtime {
-            if let Some(cb) = &runtime.circuit_breaker {
-                let entry = self.circuit_breakers.entry(stage_unit.clone()).or_default();
-                let totals = entry.totals.get_or_insert_with(Default::default);
-                totals.successes_total = Some(cb.successes_total);
-                totals.failures_total = Some(cb.failures_total);
-                totals.opened_total = Some(cb.opened_total);
-                totals.time_in_closed_s = Some(cb.time_closed_seconds);
-                totals.time_in_open_s = Some(cb.time_open_seconds);
-                totals.time_in_half_open_s = Some(cb.time_half_open_seconds);
-                entry.totals_observed_at_ms = Some(timestamp_ms);
-                updates.push(MiddlewareUpdate::CircuitBreaker(
-                    CircuitBreakerUpdate::Measurements {
-                        measurements: cb.clone(),
-                    },
-                ));
-            }
-            if let Some(rl) = &runtime.rate_limiter {
-                let entry = self.rate_limiters.entry(stage_unit.clone()).or_default();
-                if rl.bucket_capacity > 0.0 {
-                    entry
-                        .window
-                        .get_or_insert_with(Default::default)
-                        .utilization_pct =
-                        Some((1.0 - rl.bucket_tokens / rl.bucket_capacity).clamp(0.0, 1.0) * 100.0);
-                    entry.window_observed_at_ms = Some(timestamp_ms);
-                }
-                updates.push(MiddlewareUpdate::RateLimiter(
-                    RateLimiterUpdate::Measurements {
-                        measurements: rl.clone(),
-                    },
-                ));
-            }
-        }
         for record in &packet.records {
             match record {
                 ObservationRecord::CircuitBreakerSummary {
                     unit,
-                    effect_type: None,
+                    surface,
                     window_duration_s,
                     requests_processed,
                     requests_rejected,
                     consecutive_failures,
                     rejection_rate,
-                    successes_total,
-                    failures_total,
-                    opened_total,
-                    time_in_closed_seconds,
-                    time_in_open_seconds,
-                    time_in_half_open_seconds,
                     ..
                 } => {
                     let totals = CircuitTotals {
@@ -290,75 +264,76 @@ impl MiddlewareView {
                         requests_rejected: Some(*requests_rejected),
                         consecutive_failures: Some(*consecutive_failures),
                         rejection_rate: Some(*rejection_rate),
-                        successes_total: Some(*successes_total),
-                        failures_total: Some(*failures_total),
-                        opened_total: Some(*opened_total),
-                        time_in_closed_s: Some(*time_in_closed_seconds),
-                        time_in_open_s: Some(*time_in_open_seconds),
-                        time_in_half_open_s: Some(*time_in_half_open_seconds),
                     };
-                    let unit = self.measured_unit(stage_id, unit);
-                    let entry = self.circuit_breakers.entry(unit.clone()).or_default();
+                    let control_unit = self.measured_unit(stage_id, unit, surface);
+                    let entry = self
+                        .circuit_breakers
+                        .entry(control_unit.clone())
+                        .or_default();
                     if entry
                         .totals_observed_at_ms
                         .is_none_or(|latest| timestamp_ms >= latest)
                     {
                         entry.totals = Some(totals.clone());
                         entry.totals_observed_at_ms = Some(timestamp_ms);
-                        self.writers.entry(unit).or_insert(stage_id);
+                        self.writers.entry(control_unit).or_insert(stage_id);
                     }
-                    updates.push(MiddlewareUpdate::CircuitBreaker(
-                        CircuitBreakerUpdate::Summary {
+                    updates.push((
+                        Some((unit.to_string(), surface.clone())),
+                        MiddlewareUpdate::CircuitBreaker(CircuitBreakerUpdate::Summary {
                             summary: CircuitSummary {
                                 window_duration_s: *window_duration_s,
                                 totals,
                             },
-                        },
+                        }),
                     ));
                 }
                 ObservationRecord::RateLimiterUtilisation {
                     unit,
-                    effect_type: None,
+                    surface,
                     utilization_percent,
                     events_in_window,
                     window_size_ms,
-                    ..
                 } => {
                     let window = RateLimiterWindow {
                         utilization_pct: Some(*utilization_percent),
                         events_in_window: Some(*events_in_window),
                         window_size_ms: Some(*window_size_ms),
                     };
-                    let unit = self.measured_unit(stage_id, unit);
-                    let entry = self.rate_limiters.entry(unit.clone()).or_default();
+                    let control_unit = self.measured_unit(stage_id, unit, surface);
+                    let entry = self.rate_limiters.entry(control_unit.clone()).or_default();
                     if entry
                         .window_observed_at_ms
                         .is_none_or(|latest| timestamp_ms >= latest)
                     {
                         entry.window = Some(window.clone());
                         entry.window_observed_at_ms = Some(timestamp_ms);
-                        self.writers.entry(unit).or_insert(stage_id);
+                        self.writers.entry(control_unit).or_insert(stage_id);
                     }
-                    updates.push(MiddlewareUpdate::RateLimiter(
-                        RateLimiterUpdate::WindowUtilization { window },
+                    updates.push((
+                        Some((unit.to_string(), surface.clone())),
+                        MiddlewareUpdate::RateLimiter(RateLimiterUpdate::WindowUtilization {
+                            window,
+                        }),
                     ));
                 }
                 ObservationRecord::RateLimiterActivity {
-                    effect_type: None,
+                    unit,
+                    surface,
                     window_ms,
                     delayed_events,
                     delay_ms_total,
                     delay_ms_max,
                     limit_rate,
-                    ..
-                } => updates.push(MiddlewareUpdate::RateLimiter(
-                    RateLimiterUpdate::ActivityPulse {
+                } => updates.push((
+                    Some((unit.to_string(), surface.clone())),
+                    MiddlewareUpdate::RateLimiter(RateLimiterUpdate::ActivityPulse {
                         window_ms: *window_ms,
                         delayed_events: *delayed_events,
                         delay_ms_total: *delay_ms_total,
                         delay_ms_max: *delay_ms_max,
                         limit_rate: *limit_rate,
-                    },
+                    }),
                 )),
                 ObservationRecord::BackpressureActivity {
                     window_ms,
@@ -367,8 +342,9 @@ impl MiddlewareView {
                     delay_ms_max,
                     min_credit,
                     limiting_downstream_stage_id,
-                } => updates.push(MiddlewareUpdate::Backpressure(
-                    BackpressureUpdate::ActivityPulse {
+                } => updates.push((
+                    None,
+                    MiddlewareUpdate::Backpressure(BackpressureUpdate::ActivityPulse {
                         window_ms: *window_ms,
                         delayed_events: *delayed_events,
                         delay_ms_total: *delay_ms_total,
@@ -378,16 +354,19 @@ impl MiddlewareView {
                             limiting_downstream_stage_id: limiting_downstream_stage_id
                                 .map(|stage| stage.to_string()),
                         },
-                    },
+                    }),
                 )),
                 _ => {}
             }
         }
         updates
             .into_iter()
-            .map(|update| {
+            .map(|(unit, update)| {
+                let (unit, surface) = unit.unzip();
                 StudioMessage::MiddlewareMeasurements {
                     stage_id,
+                    unit,
+                    surface,
                     update,
                     timestamp_ms,
                     capture: packet.capture,
@@ -408,18 +387,19 @@ impl MiddlewareView {
             .cloned()
             .collect();
         let middleware = units
-            .into_iter()
+            .iter()
             .filter_map(|unit| {
-                let stage_id = match &unit {
-                    ControlUnit::Stage(stage_id) => *stage_id,
-                    ControlUnit::Composite(_) => *self.writers.get(&unit)?,
+                let stage_id = match &unit.owner {
+                    ControlUnitOwner::Stage(stage_id) => *stage_id,
+                    ControlUnitOwner::Composite(_) => *self.writers.get(unit)?,
                 };
                 Some(StageMiddlewareSnapshot {
                     stage_id,
                     stage_name: self.stage_names.get(&stage_id).map(String::as_str),
-                    unit: unit_label(&unit, &self.stage_names),
-                    circuit_breaker: self.circuit_breakers.get(&unit),
-                    rate_limiter: self.rate_limiters.get(&unit),
+                    unit: unit_label(unit, &self.stage_names),
+                    surface: &unit.surface,
+                    circuit_breaker: self.circuit_breakers.get(unit),
+                    rate_limiter: self.rate_limiters.get(unit),
                 })
             })
             .collect();

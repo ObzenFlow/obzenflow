@@ -2,9 +2,10 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! Optional observation packets shared by live handoff and committed attachments.
+//! The `observability` module holds the optional observation packets of a live handoff and of a
+//! committed attachment.
 
-use super::payloads::execution_payload::CircuitState;
+use super::payloads::execution_payload::{CircuitState, ControlSurface};
 use super::types::DurationMs;
 use crate::ai::LlmObservability;
 use crate::id::FlowId;
@@ -117,25 +118,19 @@ pub enum ObservationRecord {
     },
     CircuitBreakerSummary {
         unit: StageKey,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        effect_type: Option<String>,
+        #[serde(flatten)]
+        surface: ControlSurface,
         window_duration_s: u64,
         requests_processed: u64,
         requests_rejected: u64,
         observed_state: CircuitState,
         consecutive_failures: usize,
         rejection_rate: f64,
-        successes_total: u64,
-        failures_total: u64,
-        opened_total: u64,
-        time_in_closed_seconds: f64,
-        time_in_open_seconds: f64,
-        time_in_half_open_seconds: f64,
     },
     RateLimiterActivity {
         unit: StageKey,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        effect_type: Option<String>,
+        #[serde(flatten)]
+        surface: ControlSurface,
         window_ms: u64,
         delayed_events: u64,
         delay_ms_total: u64,
@@ -144,8 +139,8 @@ pub enum ObservationRecord {
     },
     RateLimiterUtilisation {
         unit: StageKey,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        effect_type: Option<String>,
+        #[serde(flatten)]
+        surface: ControlSurface,
         utilization_percent: f64,
         events_in_window: u64,
         window_size_ms: u64,
@@ -378,8 +373,5 @@ impl From<SourceRemaining> for ObservationRecord {
     }
 }
 pub use measurement_snapshots::{MetricsSnapshot, SliSnapshot};
-pub use runtime_observability::{
-    CircuitBreakerMeasurements, EffectCircuitBreakerContext, EffectRateLimiterContext,
-    MeasurementWindow, RateLimiterMeasurements, RuntimeObservability, TimingMeasurements,
-};
+pub use runtime_observability::{MeasurementWindow, RuntimeObservability, TimingMeasurements};
 pub use runtime_snapshot::{ExecutionProgress, RuntimeSnapshot};

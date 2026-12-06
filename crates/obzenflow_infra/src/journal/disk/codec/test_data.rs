@@ -8,8 +8,7 @@ use obzenflow_core::event::context::StageType;
 use obzenflow_core::event::journal_record::JournalRecord;
 use obzenflow_core::event::observability::{
     CaptureReason, CaptureScope, CaptureSeq, CaptureStamp, ExecutionProgress, MeasurementWindow,
-    ObservabilityContext, RateLimiterMeasurements, RuntimeObservability, RuntimeSnapshot,
-    TimingMeasurements,
+    ObservabilityContext, RuntimeObservability, RuntimeSnapshot, TimingMeasurements,
 };
 use obzenflow_core::event::payloads::correlation_payload::CorrelationPayload;
 use obzenflow_core::event::provenance::causality_context::{CausalInput, CausalityContext};
@@ -228,15 +227,6 @@ pub(super) fn record(stage: Stage, index: u64) -> JournalRecord<ChainPayload> {
                 ended_at_ms: event_time,
             },
         }),
-        rate_limiter: (stage == Stage::Source).then_some(RateLimiterMeasurements {
-            events_total: emitted,
-            delayed_total: 0,
-            tokens_consumed_total: emitted as f64,
-            delay_seconds_total: 0.0,
-            bucket_tokens: 999.162083 - index as f64 * 0.875,
-            bucket_capacity: 1000.0,
-        }),
-        ..RuntimeObservability::default()
     });
     observations.runtime_snapshot = Some(RuntimeSnapshot {
         capture: CaptureStamp {

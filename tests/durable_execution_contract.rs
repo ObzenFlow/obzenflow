@@ -960,7 +960,6 @@ impl Scenario {
     }
 }
 
-/// Copied histories share their inputs, so an input may already be gone.
 fn remove_input(input: &Path) {
     if input.exists() {
         std::fs::remove_file(input).expect("remove an input");
@@ -1029,7 +1028,7 @@ impl Child {
                     PLAN,
                     serde_json::to_string(&plan).expect("the plan serializes"),
                 )
-                .stdout(log.try_clone().expect("share the child log"))
+                .stdout(log.try_clone().expect("clone the child log handle"))
                 .stderr(log)
                 .kill_on_drop(true)
                 .spawn()
@@ -6164,6 +6163,91 @@ mod lagging {
                 .filter(|position| !recorded_limiter_rows.contains(rows[**position].id()))
                 .all(|position| *position > last_redelivery),
             "{name}: re-committed calls add no limiter evidence of their own"
+        );
+    }
+
+    #[cfg(feature = "prometheus")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn limited_sink_resume_counts_recorded_delays() {
+        use obzenflow_core::event::payloads::execution_payload::RateLimiterFact;
+        use obzenflow_core::event::payloads::system_payload::MetricsCoordinationEvent;
+        let name = "rate_limited_sink_delays";
+        let scenario = fresh(name, Graph::RateLimitedSink);
+        let child = Child::spawn(&scenario, Vec::new(), None);
+        let killed = child.run().await;
+        until(&killed, name, |archive| {
+            archive.eof("items") == Some(EofKind::Natural)
+                && (2..ITEMS as usize).contains(&deliveries(archive, "deliver"))
+        })
+        .await;
+        child.signal(Signal::Kill);
+        assert!(!child.exit().await.success(), "{name}: the kill lands");
+
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("an ephemeral port")
+            .port();
+        let reporting = scenario.root.join("metrics.toml");
+        std::fs::write(&reporting, "[metrics]\nenabled = true\n").expect("write the configuration");
+        let mut args = resume(&killed);
+        args.extend([
+            "--config".to_string(),
+            reporting.display().to_string(),
+            "--server".to_string(),
+            "--server-port".to_string(),
+            port.to_string(),
+            "--server-on-terminal".to_string(),
+            "park".to_string(),
+        ]);
+        let resuming = Child::spawn(&scenario, args, None);
+        let resumed = resuming.run().await;
+        until(&resumed, name, |archive| {
+            archive.system().any(|payload| {
+                matches!(
+                    payload,
+                    SystemPayload::MetricsCoordination(MetricsCoordinationEvent::Drained)
+                )
+            })
+        })
+        .await;
+        let metrics = reqwest::get(format!("http://127.0.0.1:{port}/metrics"))
+            .await
+            .expect("the parked run serves its metrics")
+            .text()
+            .await
+            .expect("the metrics read as text");
+        resuming.signal(Signal::Term);
+        resuming.exit().await;
+
+        let waits: Vec<u64> = Archive::read(&resumed)
+            .await
+            .rows("deliver", RunJournalKind::Data)
+            .filter_map(|row| match &row.payload {
+                ChainPayload::Execution(ExecutionPayload::RateLimiter(
+                    RateLimiterFact::Delayed { delay_ms, .. },
+                )) => Some(*delay_ms),
+                _ => None,
+            })
+            .collect();
+        assert!(!waits.is_empty(), "{name}: the resumed run records waits");
+        let exported = |family: &str| -> f64 {
+            metrics
+                .lines()
+                .find(|line| {
+                    line.starts_with(&format!("{family}{{")) && line.contains("stage=\"deliver\"")
+                })
+                .and_then(|line| line.rsplit(' ').next()?.parse().ok())
+                .unwrap_or_else(|| panic!("{name}: {family} of deliver is exported\n{metrics}"))
+        };
+        assert_eq!(
+            exported("obzenflow_rate_limiter_delayed_total"),
+            waits.len() as f64,
+            "{name}: the limiter counts each recorded wait"
+        );
+        assert_eq!(
+            exported("obzenflow_rate_limiter_delay_seconds_total"),
+            waits.iter().sum::<u64>() as f64 / 1000.0,
+            "{name}: the limiter delay is the sum of the recorded first waits"
         );
     }
 

@@ -12,9 +12,9 @@
 use crate::replay_testkit;
 
 use obzenflow_core::TypedPayload;
+use obzenflow_dsl::FlowBuildContext;
 use obzenflow_dsl::{flow, sink, source, transform, FlowDefinition};
 use obzenflow_infra::journal::disk_journals;
-use obzenflow_runtime::run_context::FlowBuildContext;
 use obzenflow_runtime::runtime_config::{
     CandidateSet, ConfigValue, ResolvedRuntimeConfig, ScopedCandidate,
 };

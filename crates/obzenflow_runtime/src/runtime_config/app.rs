@@ -40,7 +40,9 @@ impl AppTable {
         self.table.is_empty()
     }
 
-    pub(crate) fn extract<T: DeserializeOwned + Serialize>(
+    /// `AppTable::extract` deserializes the table into `T` and gives the settings with their
+    /// serialized form, which the run records.
+    pub fn extract<T: DeserializeOwned + Serialize>(
         &self,
     ) -> Result<(T, Value), ApplicationSettingsError> {
         let table = Value::Object(self.table.clone());
@@ -51,7 +53,9 @@ impl AppTable {
         Ok((settings, evidence))
     }
 
-    pub(crate) fn unextracted(&self) -> ApplicationSettingsError {
+    /// `AppTable::unextracted` gives the error for a table that no build extracted. The error
+    /// names the file and the first keys of the table.
+    pub fn unextracted(&self) -> ApplicationSettingsError {
         ApplicationSettingsError::Unextracted {
             origin: self.origin.clone(),
             keys: self.table.keys().take(MAX_LISTED_NAMES).cloned().collect(),

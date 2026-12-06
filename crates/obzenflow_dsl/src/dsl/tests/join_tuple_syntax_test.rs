@@ -52,7 +52,7 @@ fn forward(from: &str, to: &str) -> Connection {
 }
 
 #[test]
-fn tuples_retain_roles_and_only_shared_catalog_edges_coalesce_in_authored_order() {
+fn tuple_catalog_edges_coalesce_in_authored_order() {
     let mut authored = Vec::new();
     crate::parse_topology!(authored,
         (catalog, stream) |> joined;

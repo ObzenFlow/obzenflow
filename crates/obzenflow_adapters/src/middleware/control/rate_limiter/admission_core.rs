@@ -6,8 +6,7 @@
 //!
 //! `RateLimiterCore` owns the token bucket, admission counters, deadline
 //! calculation, summary/pulse window state, and snapshot projection for one
-//! protected unit. It is the reusable primitive shared by the source, effect,
-//! and ingress adapters.
+//! protected unit.
 //!
 //! This file is deliberately free of `ChainEvent`, `MiddlewareContext`,
 //! `MiddlewareExecutionScope`, source/effect policy traits, ingress
@@ -135,7 +134,7 @@ pub(crate) struct RateLimiterStats {
     pub(crate) events_total: u64,
     pub(crate) delayed_total: u64,
     pub(crate) tokens_consumed_total: f64,
-    pub(crate) delay_seconds_total: f64,
+    pub(crate) delay_ms_total: u64,
 
     // ---- Window counters (reset on summary emission) ----
     pub(crate) events_window: u64,
@@ -158,7 +157,7 @@ impl RateLimiterStats {
             events_total: 0,
             delayed_total: 0,
             tokens_consumed_total: 0.0,
-            delay_seconds_total: 0.0,
+            delay_ms_total: 0,
             events_window: 0,
             delayed_window: 0,
             tokens_consumed_window: 0.0,
@@ -188,8 +187,7 @@ pub(crate) enum AdmissionDecision {
 
 /// Private affine reservation used by `EffectResilience`.
 ///
-/// Reserving removes capacity from the shared bucket but does not move
-/// admitted counters. Committing consumes the handle and accounts exactly one
+/// Committing consumes the handle and accounts exactly one
 /// physical attempt; dropping an uncommitted handle refunds its capacity.
 #[must_use = "an uncommitted rate-limit reservation is cancelled on drop"]
 pub(in crate::middleware::control) struct RateLimitReservation {
@@ -250,7 +248,7 @@ pub(crate) struct RateLimiterCoreSnapshot {
     pub(crate) events_total: u64,
     pub(crate) delayed_total: u64,
     pub(crate) tokens_consumed_total: f64,
-    pub(crate) delay_seconds_total: f64,
+    pub(crate) delay_ms_total: u64,
     pub(crate) bucket_tokens: f64,
     pub(crate) bucket_capacity: f64,
 }
@@ -341,9 +339,10 @@ impl RateLimiterCore {
     /// Record that this acquire was delayed for the first time, returning the
     /// current consumption rate used by the one-shot `Delayed` fact. Bumps the
     /// delayed counters exactly once per logical acquire.
-    pub(crate) fn note_first_delay(&self) -> f64 {
+    pub(crate) fn note_first_delay(&self, delay_ms: u64) -> f64 {
         if let Ok(mut stats) = self.stats.lock() {
             stats.delayed_total += 1;
+            stats.delay_ms_total = stats.delay_ms_total.saturating_add(delay_ms);
             stats.delayed_window += 1;
             stats.pulse_delayed_events += 1;
 
@@ -361,7 +360,6 @@ impl RateLimiterCore {
     /// Record observed wait time after a sleep on the blocked path.
     pub(crate) fn record_waited(&self, waited: Duration) {
         if let Ok(mut stats) = self.stats.lock() {
-            stats.delay_seconds_total += waited.as_secs_f64();
             let waited_ms = waited.as_millis() as u64;
             stats.pulse_delay_ms_total = stats.pulse_delay_ms_total.saturating_add(waited_ms);
             stats.pulse_delay_ms_max = stats.pulse_delay_ms_max.max(waited_ms);
@@ -382,7 +380,7 @@ impl RateLimiterCore {
             events_total: stats.events_total,
             delayed_total: stats.delayed_total,
             tokens_consumed_total: stats.tokens_consumed_total,
-            delay_seconds_total: stats.delay_seconds_total,
+            delay_ms_total: stats.delay_ms_total,
             bucket_tokens: bucket.available_at(Instant::now()),
             bucket_capacity: bucket.capacity,
         })
@@ -521,11 +519,7 @@ impl RateLimiterCore {
     }
 }
 
-/// Shared cancellable async acquisition helper (FLOWIP-114o / FLOWIP-115d).
-///
-/// Both the effect-boundary and source-boundary paths (and any future
-/// waiting-capable surface) delegate here, so the live I/O surfaces share one
-/// accounting and lifecycle implementation. It awaits its permit with
+/// It awaits its permit with
 /// `tokio::time::sleep` (a cancellable future) and returns once a token has
 /// been consumed.
 ///
@@ -549,9 +543,10 @@ where
             AdmissionDecision::WouldWait { retry_after } => {
                 if !delayed_this_acquire {
                     delayed_this_acquire = true;
-                    let current_rate = core.note_first_delay();
+                    let delay_ms = retry_after.as_millis() as u64;
+                    let current_rate = core.note_first_delay(delay_ms);
                     on_first_delay(RateLimitDelayEvent {
-                        delay_ms: retry_after.as_millis() as u64,
+                        delay_ms,
                         current_rate,
                         limit_rate: core.limit_rate,
                     });
@@ -583,9 +578,10 @@ where
             Err(retry_after) => {
                 if !delayed_this_acquire {
                     delayed_this_acquire = true;
-                    let current_rate = core.note_first_delay();
+                    let delay_ms = retry_after.as_millis() as u64;
+                    let current_rate = core.note_first_delay(delay_ms);
                     on_first_delay(RateLimitDelayEvent {
-                        delay_ms: retry_after.as_millis() as u64,
+                        delay_ms,
                         current_rate,
                         limit_rate: core.limit_rate,
                     });

@@ -53,7 +53,7 @@ fn ordinary_reader_lock_wait_leaves_blocking_worker_available_for_append() {
             // the private commit unit permits safe cleanup of the old bug
             // before any append job has been submitted.
             let preparation_gate = journal.last_commit.write().await;
-            let frontier = obzenflow_core::journal::AppendFrontiers::Shared(Default::default());
+            let frontier = obzenflow_core::journal::AppendFrontiers::Frame(Default::default());
             let mut append = Box::pin(async {
                 if grouped {
                     journal
@@ -225,7 +225,7 @@ async fn cancelled_append_retains_index_clock_and_writer_serialisation() {
                 observation,
             } = reader.latest_observations(writer).await.unwrap()
             else {
-                panic!("the confirmed boundary must be shared across handles");
+                panic!("each handle must see the confirmed boundary");
             };
             assert_eq!(committed_len, if grouped { 3 } else { 2 });
             assert_eq!(

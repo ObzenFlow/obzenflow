@@ -3,7 +3,7 @@
 // https://obzenflow.dev
 
 use super::unsynced_candidate::admit_unsynced;
-use obzenflow_runtime::run_context::FlowBuildContext;
+use obzenflow_dsl::FlowBuildContext;
 use obzenflow_runtime::runtime_config::{CandidateSet, ResolvedRuntimeConfig};
 use std::sync::Arc;
 

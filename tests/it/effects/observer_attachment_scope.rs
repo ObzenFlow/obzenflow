@@ -13,11 +13,11 @@ use obzenflow_adapters::middleware::{
     MiddlewareOverrideKey, MiddlewareSurfaceAttachment, MiddlewareSurfaceKind,
 };
 use obzenflow_core::TypedPayload;
+use obzenflow_dsl::FlowBuildContext;
 use obzenflow_dsl::{effectful_transform, flow, sink, source, FlowDefinition};
 use obzenflow_infra::journal::memory_journals;
 use obzenflow_runtime::commands::perform;
 use obzenflow_runtime::effects::{EffectError, Effects, StageCompletion};
-use obzenflow_runtime::run_context::FlowBuildContext;
 use obzenflow_runtime::stages::common::handler_error::HandlerError;
 use obzenflow_runtime::stages::common::handlers::EffectfulTransformHandler;
 use obzenflow_runtime::stages::observer::{
@@ -197,7 +197,7 @@ struct MultiSurfaceFactory(Arc<MultiSurfaceObserver>);
 
 impl MiddlewareFactory for MultiSurfaceFactory {
     fn label(&self) -> &'static str {
-        "shared-label"
+        "observer-label"
     }
 
     fn override_key(&self) -> MiddlewareOverrideKey {
@@ -240,7 +240,7 @@ impl MiddlewareFactory for MultiSurfaceFactory {
 }
 
 #[tokio::test]
-async fn one_authored_observer_shares_quarantine_across_handler_effect_and_lifecycle() {
+async fn authored_observer_quarantine_covers_every_surface() {
     for fail_at in ["handler", "effect", "lifecycle"] {
         let broad_calls = Arc::new(Mutex::new(Vec::new()));
         let named_calls = Arc::new(Mutex::new(Vec::new()));
@@ -250,7 +250,7 @@ async fn one_authored_observer_shares_quarantine_across_handler_effect_and_lifec
             fail_at,
         }));
         let named = effect_observer(
-            "shared-label",
+            "observer-label",
             RecordsEffects {
                 calls: named_calls.clone(),
             },

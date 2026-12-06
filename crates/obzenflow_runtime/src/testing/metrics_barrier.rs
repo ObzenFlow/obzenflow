@@ -46,7 +46,7 @@ pub enum MetricsBarrierError {
     UnknownStage(String),
 
     /// `try_on_stage` resolved more than one stage with the same name.
-    #[error("ambiguous stage `{0}`: multiple stages share this name")]
+    #[error("ambiguous stage `{0}`: two or more stages have this name")]
     AmbiguousStage(String),
 
     /// Reading a metrics-owned history failed.

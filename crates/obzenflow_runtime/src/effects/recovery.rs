@@ -6,6 +6,7 @@ use super::*;
 use crate::backpressure::BackpressureReader;
 use crate::stages::common::heartbeat::{PolicyWait, PolicyWaitGuard};
 use crate::stages::common::supervision::backpressure_drain::CONTROL_RESPONSIVENESS_CAP;
+use obzenflow_core::event::payloads::execution_payload::ControlSurface;
 use obzenflow_core::event::CausalFrontier;
 use obzenflow_core::MiddlewareExecutionScope;
 use std::sync::atomic::AtomicU32;
@@ -166,6 +167,7 @@ impl EffectProgress {
 
 pub(crate) struct ProgressJournal {
     pub(crate) cursor: EffectCursor,
+    pub(crate) call_surface: Option<ControlSurface>,
     pub(crate) committed_waits: AtomicU32,
     pub(crate) data_journal: Arc<dyn Journal<ChainEvent>>,
     pub(crate) flow_context: Option<FlowContext>,
@@ -195,6 +197,7 @@ impl ProgressJournal {
             .map(|mut event| {
                 event.replay_context = None;
                 AtomicCommitEntry {
+                    call_surface: self.call_surface.clone(),
                     event,
                     options: CommitOptions::default(),
                     intent: StageAppendIntent::FrameworkObservability,

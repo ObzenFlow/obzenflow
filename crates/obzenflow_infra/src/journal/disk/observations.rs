@@ -30,10 +30,10 @@ use std::sync::{Arc, Mutex, OnceLock, TryLockError, Weak};
 const REBUILD_FRAMES: usize = 256;
 const MAX_CHECKPOINT_BYTES: u64 = 8 * 1024 * 1024;
 const NO_WRITER: u64 = u64::MAX;
-type SharedIndexes = Mutex<HashMap<PathBuf, Weak<Shared>>>;
-static INDEXES: OnceLock<SharedIndexes> = OnceLock::new();
+type FileIndexes = Mutex<HashMap<PathBuf, Weak<FileIndex>>>;
+static INDEXES: OnceLock<FileIndexes> = OnceLock::new();
 
-struct Shared {
+struct FileIndex {
     state: Mutex<State>,
     metrics_tail: Mutex<MetricsTailIndex>,
     // Commitment is independent of the disposable index, including its mutex.
@@ -45,7 +45,7 @@ struct Shared {
     io_hook: Mutex<Option<IoHook>>,
 }
 
-impl Default for Shared {
+impl Default for FileIndex {
     fn default() -> Self {
         Self {
             state: Mutex::default(),
@@ -110,12 +110,13 @@ struct CheckedCheckpoint {
     body: String,
 }
 
-/// Opens attachment lookup without rebuilding the journal's EventId index or
-/// obtaining a writable journal handle. Concurrent readers share rebuild work.
+/// `DiskObservationReader` finds the attachments of a disk journal without a write handle and
+/// without the `EventId` index of the journal. Each reader of a journal file uses the index of
+/// that file, so the index is rebuilt once for all readers.
 #[derive(Clone)]
 pub struct DiskObservationReader<T: JournalEvent> {
     path: PathBuf,
-    shared: Arc<Shared>,
+    file_index: Arc<FileIndex>,
     writable: bool,
     _event: std::marker::PhantomData<T>,
 }
@@ -142,18 +143,18 @@ impl<T: JournalEvent> DiskObservationReader<T> {
             .get_or_init(Default::default)
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let shared = registry
+        let file_index = registry
             .get(&key)
             .and_then(Weak::upgrade)
             .unwrap_or_else(|| {
-                let state = Arc::new(Shared::default());
+                let state = Arc::new(FileIndex::default());
                 registry.retain(|_, state| state.strong_count() > 0);
                 registry.insert(key, Arc::downgrade(&state));
                 state
             });
         Self {
             path,
-            shared,
+            file_index,
             writable,
             _event: std::marker::PhantomData,
         }
@@ -168,11 +169,11 @@ impl<T: JournalEvent> DiskObservationReader<T> {
         // never wait for it. First-open recovery is serialized; subsequent
         // openers can use the confirmed prefix while an append is in flight.
         let guard = reader
-            .shared
+            .file_index
             .opening
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let journal_lock = super::journal::shared_state_for_path(&reader.path).0;
+        let journal_lock = super::journal::journal_file_state(&reader.path).0;
         let exclusive = journal_lock.try_write();
         let end = if exclusive.is_ok() {
             // This is protected journal recovery, not observation maintenance.
@@ -192,13 +193,13 @@ impl<T: JournalEvent> DiskObservationReader<T> {
         if end.is_none() {
             if reader.confirmed_end() != Some(committed_end) {
                 *reader
-                    .shared
+                    .file_index
                     .metrics_tail
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = MetricsTailIndex::default();
             }
             reader
-                .shared
+                .file_index
                 .committed_end
                 .store(committed_end, Ordering::Release);
         }
@@ -208,7 +209,7 @@ impl<T: JournalEvent> DiskObservationReader<T> {
     }
 
     pub(super) fn confirmed_end(&self) -> Option<u64> {
-        let end = self.shared.committed_end.load(Ordering::Acquire);
+        let end = self.file_index.committed_end.load(Ordering::Acquire);
         (end != NO_WRITER).then_some(end)
     }
 
@@ -220,7 +221,7 @@ impl<T: JournalEvent> DiskObservationReader<T> {
         crc: u32,
     ) {
         if self
-            .shared
+            .file_index
             .committed_end
             .compare_exchange(offset, next_offset, Ordering::Release, Ordering::Relaxed)
             .is_err()
@@ -231,7 +232,7 @@ impl<T: JournalEvent> DiskObservationReader<T> {
         }
         {
             let mut tail = self
-                .shared
+                .file_index
                 .metrics_tail
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
@@ -249,8 +250,6 @@ impl<T: JournalEvent> DiskObservationReader<T> {
             if offset == 0 && !state.loaded {
                 state.loaded = true;
             }
-            // An old prefix needs a shared rebuild before newer locators can be
-            // assigned portable positions. Never guess from EventIds or clocks.
             if !state.loaded || state.offset != offset {
                 return Ok(());
             }
@@ -272,7 +271,7 @@ impl<T: JournalEvent> DiskObservationReader<T> {
     }
 
     fn maintain(&self, operation: impl FnOnce(&mut State) -> Result<(), JournalError>) {
-        let mut state = match self.shared.state.try_lock() {
+        let mut state = match self.file_index.state.try_lock() {
             Ok(state) => state,
             Err(TryLockError::WouldBlock) => return,
             Err(TryLockError::Poisoned(error)) => error.into_inner(),
@@ -291,7 +290,7 @@ impl<T: JournalEvent> DiskObservationReader<T> {
         &self,
     ) -> Result<Vec<JournalRecord<T::Payload>>, JournalError> {
         let carriers = self
-            .shared
+            .file_index
             .metrics_tail
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -346,11 +345,11 @@ impl<T: JournalEvent> DiskObservationReader<T> {
         let this = self.clone();
         // Wait asynchronously, before occupying a blocking worker. The worker
         // owns this guard even if its caller cancels the lookup.
-        let guard = this.shared.maintenance.clone().lock_owned().await;
+        let guard = this.file_index.maintenance.clone().lock_owned().await;
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
             let mut state = this
-                .shared
+                .file_index
                 .state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -361,7 +360,11 @@ impl<T: JournalEvent> DiskObservationReader<T> {
             }))
             .unwrap_or_else(|_| Err(unavailable("observation maintenance panicked")));
             if result.is_err() {
-                let mut live = this.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut live = this
+                    .file_index
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 // Do not erase append-side progress made during failed I/O.
                 if (live.offset, live.confirmed) == original {
                     *live = State::default();
@@ -463,7 +466,11 @@ impl<T: JournalEvent> DiskObservationReader<T> {
         // EOF-derived work is speculative across that transition; retry using
         // the writer's boundary, even if the byte counts happen to agree.
         {
-            let mut live = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut live = self
+                .file_index
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if !confirmed && self.confirmed_end().is_some() {
                 return Ok(ObservationLookup::Rebuilding {
                     examined_through: 0,
@@ -486,7 +493,11 @@ impl<T: JournalEvent> DiskObservationReader<T> {
             // Serialization, manifest reads, and persistence all use the owned
             // snapshot, outside the index mutex and the fact writer's locks.
             if write_checkpoint(&self.path, state).is_ok() {
-                let mut live = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut live = self
+                    .file_index
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 if live.confirmed == confirmed && live.offset >= state.offset {
                     live.checkpointed = state.offset;
                 }
@@ -515,7 +526,7 @@ enum IoPhase {
 #[cfg(test)]
 impl<T: JournalEvent> DiskObservationReader<T> {
     fn pause_io(&self, phase: IoPhase) {
-        let hook = self.shared.io_hook.lock().unwrap().clone();
+        let hook = self.file_index.io_hook.lock().unwrap().clone();
         if let Some(hook) = hook {
             hook(phase);
         }
@@ -809,7 +820,7 @@ mod tests {
         let latch = Arc::new(IoLatch::default());
         let hook_latch = latch.clone();
         let once = AtomicBool::new(false);
-        *reader.shared.io_hook.lock().unwrap() = Some(Arc::new(move |at| {
+        *reader.file_index.io_hook.lock().unwrap() = Some(Arc::new(move |at| {
             if at == phase && !once.swap(true, Ordering::SeqCst) {
                 hook_latch.wait();
             }
@@ -870,8 +881,8 @@ mod tests {
                 .unwrap();
         let reader = DiskObservationReader::<ChainEvent>::new(path.clone(), true);
         // Holding archive maintenance would deadlock an accidental archive lookup.
-        let _maintenance = reader.shared.maintenance.lock().await;
-        *reader.shared.io_hook.lock().unwrap() = Some(Arc::new(|_| {
+        let _maintenance = reader.file_index.maintenance.lock().await;
+        *reader.file_index.io_hook.lock().unwrap() = Some(Arc::new(|_| {
             panic!("live lookup entered archive maintenance")
         }));
         assert!(completes(journal.read_metrics_tail())
@@ -885,7 +896,7 @@ mod tests {
         let rows = completes(journal.read_metrics_tail()).await.unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id(), latest.id());
-        let state = reader.shared.state.lock().unwrap();
+        let state = reader.file_index.state.lock().unwrap();
         assert!(!state.loaded);
         assert_eq!(state.index.examined_through, 0);
         assert!(!checkpoint_path(&path).exists());
@@ -914,7 +925,7 @@ mod tests {
             let first_end = std::fs::metadata(&path).unwrap().len();
             let reader = DiskObservationReader::<ChainEvent>::new(path.clone(), true);
             if matches!(phase, IoPhase::CheckpointLoad | IoPhase::Rebuild) {
-                *reader.shared.state.lock().unwrap() = State::default();
+                *reader.file_index.state.lock().unwrap() = State::default();
             }
             let latch = stall(&reader, phase);
             let query_reader = reader.clone();
@@ -967,10 +978,16 @@ mod tests {
                 reader.confirmed_end(),
                 Some(std::fs::metadata(&path).unwrap().len())
             );
-            assert!(reader.shared.maintenance.try_lock().is_err());
+            assert!(reader.file_index.maintenance.try_lock().is_err());
             if matches!(phase, IoPhase::CarrierRead | IoPhase::CheckpointWrite) {
                 assert_eq!(
-                    reader.shared.state.lock().unwrap().index.examined_through,
+                    reader
+                        .file_index
+                        .state
+                        .lock()
+                        .unwrap()
+                        .index
+                        .examined_through,
                     4
                 );
             }
@@ -980,7 +997,7 @@ mod tests {
             let lookup = if phase == IoPhase::CheckpointWrite {
                 lookup.abort();
                 assert!(lookup.await.unwrap_err().is_cancelled());
-                assert!(reader.shared.maintenance.try_lock().is_err());
+                assert!(reader.file_index.maintenance.try_lock().is_err());
                 let mut waiting = Box::pin(reader.latest_observation(&key));
                 assert!(futures::poll!(waiting.as_mut()).is_pending());
                 None
@@ -1002,23 +1019,30 @@ mod tests {
                 ));
             }
             // Also wait for a cancelled lookup's retained blocking worker.
-            drop(completes(reader.shared.maintenance.lock()).await);
+            drop(completes(reader.file_index.maintenance.lock()).await);
             let checkpoint = load_checkpoint(&path, reader.confirmed_end().unwrap()).unwrap();
             assert_eq!(checkpoint.index.examined_through, 1);
-            assert_eq!(reader.shared.state.lock().unwrap().checkpointed, first_end);
+            assert_eq!(
+                reader.file_index.state.lock().unwrap().checkpointed,
+                first_end
+            );
             if matches!(phase, IoPhase::CarrierRead | IoPhase::CheckpointWrite) {
                 assert_eq!(
-                    reader.shared.state.lock().unwrap().index.examined_through,
+                    reader
+                        .file_index
+                        .state
+                        .lock()
+                        .unwrap()
+                        .index
+                        .examined_through,
                     4,
                     "an older maintenance snapshot must not replace newer append progress"
                 );
             }
-            // The worker can release maintenance before dropping its captured
-            // reader. Retire every shared owner so this is a cold reopen.
-            let shared = Arc::downgrade(&reader.shared);
+            let file_index = Arc::downgrade(&reader.file_index);
             drop(reader);
             completes(async {
-                while shared.strong_count() != 0 {
+                while file_index.strong_count() != 0 {
                     tokio::task::yield_now().await;
                 }
             })
@@ -1035,7 +1059,7 @@ mod tests {
             let observation = observation.unwrap();
             assert_eq!(observation.position, 3);
             assert_eq!(observation.observation.capture.capture_seq, CaptureSeq(3));
-            assert_eq!(cold.shared.state.lock().unwrap().rebuilt_frames, 2);
+            assert_eq!(cold.file_index.state.lock().unwrap().rebuilt_frames, 2);
         }
     }
 
@@ -1054,9 +1078,9 @@ mod tests {
             let (held_tx, held_rx) = mpsc::channel();
             let (release_tx, release_rx) = mpsc::channel::<()>();
             let holder = std::thread::spawn({
-                let shared = Arc::clone(&reader.shared);
+                let file_index = Arc::clone(&reader.file_index);
                 move || {
-                    let guard = shared.state.lock().unwrap();
+                    let guard = file_index.state.lock().unwrap();
                     held_tx.send(()).unwrap();
                     release_rx.recv().unwrap();
                     guard.offset
@@ -1150,7 +1174,7 @@ mod tests {
                 .unwrap();
         }
         let reader = DiskObservationReader::<ChainEvent>::new(path, true);
-        *reader.shared.state.lock().unwrap() = State::default();
+        *reader.file_index.state.lock().unwrap() = State::default();
         for examined in [256, 512] {
             assert!(matches!(reader.latest_observation(&key).await.unwrap(),
                 ObservationLookup::Rebuilding { examined_through, committed_len: None } if examined_through == examined));
@@ -1177,7 +1201,7 @@ mod tests {
             observation.unwrap().observation.capture.capture_seq,
             CaptureSeq(600)
         );
-        assert_eq!(reader.shared.state.lock().unwrap().rebuilt_frames, 600);
+        assert_eq!(reader.file_index.state.lock().unwrap().rebuilt_frames, 600);
         for examined in [856, 1112] {
             assert!(matches!(reader.latest_observation(&key).await.unwrap(),
                 ObservationLookup::Rebuilding { examined_through, .. } if examined_through == examined));
@@ -1236,7 +1260,13 @@ mod tests {
             CaptureSeq(2)
         );
         assert_eq!(
-            reader.shared.state.lock().unwrap().index.examined_through,
+            reader
+                .file_index
+                .state
+                .lock()
+                .unwrap()
+                .index
+                .examined_through,
             2
         );
     }
@@ -1257,7 +1287,7 @@ mod tests {
         let reader = DiskObservationReader::<ChainEvent>::new(path, true);
         let latch = ReleaseOnDrop(Arc::new(IoLatch::default()));
         let hook_latch = latch.0.clone();
-        *reader.shared.io_hook.lock().unwrap() = Some(Arc::new(move |phase| {
+        *reader.file_index.io_hook.lock().unwrap() = Some(Arc::new(move |phase| {
             if phase == IoPhase::CarrierRead {
                 hook_latch.wait();
                 panic!("optional carrier decoder fault");
@@ -1273,10 +1303,16 @@ mod tests {
         latch.0.release();
         assert!(completes(lookup).await.unwrap().is_err());
         assert_eq!(
-            reader.shared.state.lock().unwrap().index.examined_through,
+            reader
+                .file_index
+                .state
+                .lock()
+                .unwrap()
+                .index
+                .examined_through,
             2
         );
-        *reader.shared.io_hook.lock().unwrap() = None;
+        *reader.file_index.io_hook.lock().unwrap() = None;
         completes(journal.append(recapture(&observed, 3), Default::default()))
             .await
             .unwrap();
@@ -1307,7 +1343,7 @@ mod tests {
         let reader = DiskObservationReader::<ChainEvent>::new(path.clone(), false);
         // Inject a published boundary before a complete-looking, unconfirmed group.
         reader
-            .shared
+            .file_index
             .committed_end
             .store(tail_offset as u64, Ordering::Release);
         let key = key(&observed, ObservationFamily::new("runtime.in_flight"));
@@ -1512,12 +1548,14 @@ mod tests {
             observation,
         } = second.latest_observation(&key).await.unwrap()
         else {
-            panic!("the next shared rebuild must certify the prefix before the torn group");
+            panic!(
+                "the next rebuild of the file index must certify the prefix before the torn group"
+            );
         };
         assert_eq!(committed_len, REBUILD_FRAMES as u64);
         assert_eq!(observation.unwrap().position, 0);
         assert_eq!(
-            first.shared.state.lock().unwrap().rebuilt_frames,
+            first.file_index.state.lock().unwrap().rebuilt_frames,
             REBUILD_FRAMES
         );
     }
@@ -1662,7 +1700,7 @@ mod tests {
             .all(|record| record.envelope.observability.is_none()));
 
         ready(&checkpoint_writer, &key).await;
-        let cached = Arc::downgrade(&checkpoint_writer.shared);
+        let cached = Arc::downgrade(&checkpoint_writer.file_index);
         drop(checkpoint_writer);
         assert!(
             cached.upgrade().is_none(),
@@ -1679,14 +1717,14 @@ mod tests {
         assert_eq!(committed_len, 1_000_001);
         assert_eq!(observation.unwrap().position, 0);
         assert_eq!(
-            reader.shared.state.lock().unwrap().rebuilt_frames,
+            reader.file_index.state.lock().unwrap().rebuilt_frames,
             0,
             "no EventId index or journal scan on checkpoint lookup"
         );
     }
 
     #[tokio::test(start_paused = true)]
-    async fn clones_share_the_gate_and_reopen_recovers_a_checkpoint_suffix() {
+    async fn journal_reopened_rebuilds_checkpoint_suffix() {
         use obzenflow_core::journal::ObservabilityPolicy;
         use std::time::Duration;
 
@@ -1719,7 +1757,7 @@ mod tests {
         assert_eq!(
             first.id(),
             second.id(),
-            "clones share the immutable incarnation"
+            "each clone of a journal has the incarnation of that journal"
         );
         assert!(second
             .append(observed.clone(), Default::default())
@@ -1759,11 +1797,11 @@ mod tests {
         );
         let reader = DiskObservationReader::<ChainEvent>::open(path).unwrap();
         assert_eq!(ready(&reader, &key).await.position, 2);
-        assert_eq!(reader.shared.state.lock().unwrap().rebuilt_frames, 1);
+        assert_eq!(reader.file_index.state.lock().unwrap().rebuilt_frames, 1);
     }
 
     #[tokio::test]
-    async fn missing_corrupt_foreign_and_old_key_checkpoints_share_incremental_rebuilds() {
+    async fn checkpoint_invalid_readers_rebuild_once() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("recovery.log");
         let stage = StageId::new();
@@ -1850,7 +1888,7 @@ mod tests {
                 }
             ));
             assert_eq!(ready(&first, &key).await.position, 0);
-            assert_eq!(first.shared.state.lock().unwrap().rebuilt_frames, 601);
+            assert_eq!(first.file_index.state.lock().unwrap().rebuilt_frames, 601);
             drop(first);
             drop(second);
             std::fs::write(checkpoint_path(&path), &valid).unwrap();

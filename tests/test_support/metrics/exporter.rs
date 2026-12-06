@@ -253,6 +253,24 @@ fn stage_id_with_middleware(
         .ok_or_else(|| anyhow!("no stage found with middleware '{middleware_name}'"))
 }
 
+fn live_policy_metrics() -> (
+    std::sync::Arc<obzenflow_adapters::monitoring::MetricsReadModel>,
+    obzenflow_dsl::FlowBuildContext,
+) {
+    let registry = std::sync::Arc::new(
+        obzenflow_adapters::middleware::control::ControlPolicyTelemetryRegistry::new(),
+    );
+    let model = std::sync::Arc::new(
+        obzenflow_adapters::monitoring::MetricsReadModel::with_control_policy_telemetry(
+            registry.clone(),
+        ),
+    );
+    let context = crate::replay_testkit::unsynced_context()
+        .with_metrics_exporter(model.clone())
+        .with_control_policy_telemetry(registry);
+    (model, context)
+}
+
 fn metric_line_value(
     metrics_text: &str,
     metric_name: &str,
@@ -276,8 +294,8 @@ fn metric_line_value(
 async fn metrics_barrier_smoke_current_thread_paused_time() -> Result<()> {
     let metrics_model =
         std::sync::Arc::new(obzenflow_adapters::monitoring::MetricsReadModel::default());
-    let metrics_context = obzenflow_runtime::run_context::FlowBuildContext::for_tests()
-        .with_metrics_exporter(metrics_model.clone());
+    let metrics_context =
+        obzenflow_dsl::FlowBuildContext::for_tests().with_metrics_exporter(metrics_model.clone());
     let source = burst(10);
     let transform = PassthroughTransform;
     let sink = DiscardSink::<MetricEvent>::new();
@@ -496,10 +514,7 @@ async fn metrics_processing_time_sum_tracks_actual_work() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn metrics_circuit_breaker_counters_are_exported_with_joinable_labels() -> Result<()> {
-    let metrics_model =
-        std::sync::Arc::new(obzenflow_adapters::monitoring::MetricsReadModel::default());
-    let metrics_context =
-        crate::replay_testkit::unsynced_context().with_metrics_exporter(metrics_model.clone());
+    let (metrics_model, metrics_context) = live_policy_metrics();
     // Strict timeout protocol: if the flow or metrics pipeline hangs, fail fast.
     let timeout_flow = Duration::from_secs(30);
     let source = burst(1001);
@@ -579,10 +594,7 @@ async fn metrics_circuit_breaker_counters_are_exported_with_joinable_labels() ->
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn metrics_circuit_breaker_cumulative_are_exported_and_trippable() -> Result<()> {
-    let metrics_model =
-        std::sync::Arc::new(obzenflow_adapters::monitoring::MetricsReadModel::default());
-    let metrics_context =
-        crate::replay_testkit::unsynced_context().with_metrics_exporter(metrics_model.clone());
+    let (metrics_model, metrics_context) = live_policy_metrics();
     // Strict timeout protocol: if the flow or metrics pipeline hangs, fail fast.
     let timeout_flow = Duration::from_secs(30);
     let source = ErrorAfterFirstSource::new();
@@ -713,10 +725,7 @@ async fn metrics_circuit_breaker_cumulative_are_exported_and_trippable() -> Resu
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn metrics_source_rate_based_circuit_breaker_opens_and_exports_lifecycle() -> Result<()> {
-    let metrics_model =
-        std::sync::Arc::new(obzenflow_adapters::monitoring::MetricsReadModel::default());
-    let metrics_context =
-        crate::replay_testkit::unsynced_context().with_metrics_exporter(metrics_model.clone());
+    let (metrics_model, metrics_context) = live_policy_metrics();
     let timeout_flow = Duration::from_secs(30);
     let source = ErrorAfterFirstSource::new();
     let transform = DropTransform;
@@ -792,10 +801,7 @@ async fn metrics_source_rate_based_circuit_breaker_opens_and_exports_lifecycle()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn metrics_rate_limiter_are_exported_with_joinable_labels() -> Result<()> {
-    let metrics_model =
-        std::sync::Arc::new(obzenflow_adapters::monitoring::MetricsReadModel::default());
-    let metrics_context =
-        crate::replay_testkit::unsynced_context().with_metrics_exporter(metrics_model.clone());
+    let (metrics_model, metrics_context) = live_policy_metrics();
     // Strict timeout protocol: if the flow or metrics pipeline hangs, fail fast.
     let timeout_flow = Duration::from_secs(30);
     let total_events: usize = 250;
@@ -956,10 +962,7 @@ async fn metrics_rate_limiter_are_exported_with_joinable_labels() -> Result<()> 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn metrics_circuit_breaker_requests_total_is_accurate_without_summaries() -> Result<()> {
-    let metrics_model =
-        std::sync::Arc::new(obzenflow_adapters::monitoring::MetricsReadModel::default());
-    let metrics_context =
-        crate::replay_testkit::unsynced_context().with_metrics_exporter(metrics_model.clone());
+    let (metrics_model, metrics_context) = live_policy_metrics();
     // This regression test exercises the pre-fix failure mode:
     // Summary events are emitted periodically (>=1000 or 10s). For short runs,
     // Summary-based counters undercount or stay at 0. Wide-event RuntimeContext
@@ -1033,10 +1036,7 @@ async fn metrics_circuit_breaker_requests_total_is_accurate_without_summaries() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn metrics_rate_limiter_events_total_is_accurate_without_summaries() -> Result<()> {
-    let metrics_model =
-        std::sync::Arc::new(obzenflow_adapters::monitoring::MetricsReadModel::default());
-    let metrics_context =
-        crate::replay_testkit::unsynced_context().with_metrics_exporter(metrics_model.clone());
+    let (metrics_model, metrics_context) = live_policy_metrics();
     // Same regression class as CB: WindowUtilization events are periodic.
     // Wide-event RuntimeContext snapshots must carry cumulative RL counters, and
     // utilization must be derivable from bucket state even when no summaries emit.

@@ -9,8 +9,8 @@
 //!
 //! - [`admission_core`]: the surface-neutral admission core (`RateLimiterCore`,
 //!   the token bucket, counters, deadline calculation, summary/pulse window
-//!   state, snapshot projection, and the shared cancellable `acquire_admission`
-//!   helper). It is `ChainEvent`-free (AC20).
+//!   state, snapshot projection, and the cancellable `acquire_admission` helper that
+//!   each surface calls). It has no `ChainEvent`.
 //! - [`config`]: configuration validation.
 //! - [`telemetry`]: turns the core's plain-data outputs into durable
 //!   observability `ChainEvent` lifecycle facts.
@@ -19,29 +19,25 @@
 //! - [`factory`]: the inert `RateLimiter` value and `rate_limit` constructor; declaration and
 //!   materialization are the sole production placement authority.
 //!
-//! This root module holds [`RateLimiterMiddleware`], the shared shell state (the
-//! `RateLimiterCore` plus writer identity) and the inherent helpers the surface
-//! adapters delegate into.
+//! This root module holds [`RateLimiterMiddleware`], which keeps the `RateLimiterCore` and the
+//! writer identity of one attachment, and the helpers that the surface adapters of that
+//! attachment call.
 //!
 //! ## Wait mechanism by placement (FLOWIP-114o, FLOWIP-115d)
 //!
-//! The limiter waits in one of two ways, depending on where it is attached. The
-//! async live-I/O units (the effect and source boundaries) await
-//! their permit through the shared [`admission_core::acquire_admission`] helper
-//! with `tokio::time::sleep`, a cancellable future, so a drain, EOF,
-//! cancellation, or shutdown abandons an in-flight wait. Hosted ingress is
-//! fail-fast and never waits while holding a listener request. Handler-shell
-//! pacing is retired; production placement is exclusively carrier-bound
-//! (AC10/AC50). All paths share one token-bucket, accounting, and
-//! lifecycle-event implementation.
+//! The limiter waits in one of two ways, by the place of its attachment. The effect and source
+//! boundaries are async live-I/O units, and each of them awaits its permit through
+//! [`admission_core::acquire_admission`]. That helper sleeps with `tokio::time::sleep`, a
+//! cancellable future, so a drain, an EOF, a cancellation or a shutdown stops a wait in flight.
+//! Hosted ingress fails fast and never waits while it holds a listener request. Each attachment
+//! is bound to a carrier, and each path uses one implementation of the token bucket, the counts
+//! and the lifecycle events.
 //!
 //! ## No global bucket (FLOWIP-114o Q6, FLOWIP-050d)
 //!
-//! Each limiter attachment owns its own `RateLimiterCore`. Attaching the same
-//! `rate_limit(N)` definition to a source and to an effect yields independent
-//! buckets. There is
-//! deliberately no process-wide shared bucket. Quotas are per protected
-//! dependency, matching the FLOWIP-120c per-effect model.
+//! Each limiter attachment owns its own `RateLimiterCore`. When one `rate_limit(N)` definition is
+//! attached to a source and to an effect, each attachment has an independent bucket. The process
+//! has no global bucket, and each protected dependency has its own quota.
 //!
 //! ## Admission accounting (FLOWIP-114m, FLOWIP-114o)
 //!
@@ -68,13 +64,13 @@ use admission_core::{
 use config::ValidatedRateLimiterConfig;
 use telemetry::{delayed_event, rate_limiter_event};
 
-use crate::middleware::control::provider::PendingControlRegistration;
+use crate::middleware::control::PendingControlRegistration;
 use crate::middleware::{
-    EffectTypeKey, MaterializationClaim, MiddlewareContext, MiddlewareMaterializationContext,
+    MaterializationClaim, MiddlewareContext, MiddlewareMaterializationContext,
 };
 
+use obzenflow_core::event::payloads::execution_payload::ControlSurface;
 use obzenflow_core::{StageId, StageKey, WriterId};
-use obzenflow_runtime::control_plane::{RateLimiterMetrics, RateLimiterSnapshotter};
 use std::sync::Arc;
 // FLOWIP-114o: the limiter's token-bucket refill and stats windows read
 // `tokio::time::Instant` so Tokio paused time advances them in deterministic
@@ -105,6 +101,18 @@ pub struct RateLimiterMiddleware {
     /// stage attribution remain correct in downstream consumers.
     writer_id: WriterId,
     unit: StageKey,
+    surface: ControlSurface,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct LimiterSample {
+    pub(crate) events_total: u64,
+    pub(crate) delayed_total: u64,
+    pub(crate) tokens_consumed_total: f64,
+    pub(crate) delay_ms_total: u64,
+    pub(crate) bucket_tokens: f64,
+    pub(crate) bucket_capacity: f64,
+    pub(crate) utilization: Option<f64>,
 }
 
 impl RateLimiterMiddleware {
@@ -118,7 +126,7 @@ impl RateLimiterMiddleware {
         context: &MiddlewareMaterializationContext<'_>,
         claimant: MaterializationClaim,
     ) -> Result<Self, String> {
-        Self::new_keyed(stage_id, config, context, claimant, None)
+        Self::new_keyed(stage_id, config, context, claimant)
     }
 
     pub(in crate::middleware::control) fn handle_for(&self, stage_id: StageId) -> Self {
@@ -126,17 +134,29 @@ impl RateLimiterMiddleware {
             core: self.core.clone(),
             writer_id: WriterId::from(stage_id),
             unit: self.unit.clone(),
+            surface: self.surface.clone(),
         }
     }
 
-    /// Construct a limiter registered under a per-effect key (FLOWIP-120c):
-    /// one policy instance per protected dependency.
+    pub(crate) fn sample(&self) -> Option<LimiterSample> {
+        let snapshot = self.core.snapshot()?;
+        Some(LimiterSample {
+            events_total: snapshot.events_total,
+            delayed_total: snapshot.delayed_total,
+            tokens_consumed_total: snapshot.tokens_consumed_total,
+            delay_ms_total: snapshot.delay_ms_total,
+            bucket_tokens: snapshot.bucket_tokens,
+            bucket_capacity: snapshot.bucket_capacity,
+            utilization: (snapshot.bucket_capacity > 0.0)
+                .then(|| (1.0 - snapshot.bucket_tokens / snapshot.bucket_capacity).clamp(0.0, 1.0)),
+        })
+    }
+
     pub(in crate::middleware::control) fn new_keyed(
         stage_id: StageId,
         config: ValidatedRateLimiterConfig,
         context: &MiddlewareMaterializationContext<'_>,
         claimant: MaterializationClaim,
-        effect_type: Option<EffectTypeKey>,
     ) -> Result<Self, String> {
         // FLOWIP-120i: under strict replay the limiter is constructed because
         // topology and contracts must match the recorded run, but it consumes
@@ -158,20 +178,23 @@ impl RateLimiterMiddleware {
             }
         );
 
-        let (middleware, snapshotter) =
-            Self::build_unregistered(stage_id, context.unit_name(), config);
-        let middleware = Arc::new(middleware);
-        context
-            .stage_control_registration(
-                claimant,
-                PendingControlRegistration::RateLimiter {
-                    stage_id,
-                    effect_type,
-                    metrics_fn: snapshotter,
-                    shared: middleware.clone(),
-                },
-            )
-            .map_err(|error| error.to_string())?;
+        let middleware = Arc::new(Self::build_unregistered(
+            stage_id,
+            context.unit_name(),
+            context.control_surface(),
+            config,
+        ));
+        if let Some(unit) = context.control_unit() {
+            context
+                .stage_control_registration(
+                    claimant,
+                    PendingControlRegistration::RateLimiter {
+                        unit: unit.clone(),
+                        policy: middleware.clone(),
+                    },
+                )
+                .map_err(|error| error.to_string())?;
+        }
 
         Ok(middleware.handle_for(stage_id))
     }
@@ -179,31 +202,15 @@ impl RateLimiterMiddleware {
     fn build_unregistered(
         stage_id: StageId,
         unit: StageKey,
+        surface: ControlSurface,
         config: ValidatedRateLimiterConfig,
-    ) -> (Self, Arc<RateLimiterSnapshotter>) {
-        let core = Arc::new(RateLimiterCore::new(config));
-        let snapshotter: Arc<RateLimiterSnapshotter> = Arc::new({
-            let core = core.clone();
-            move || {
-                let snap = core.snapshot()?;
-                Some(RateLimiterMetrics {
-                    events_total: snap.events_total,
-                    delayed_total: snap.delayed_total,
-                    tokens_consumed_total: snap.tokens_consumed_total,
-                    delay_seconds_total: snap.delay_seconds_total,
-                    bucket_tokens: snap.bucket_tokens,
-                    bucket_capacity: snap.bucket_capacity,
-                })
-            }
-        });
-        (
-            Self {
-                core,
-                writer_id: WriterId::from(stage_id),
-                unit,
-            },
-            snapshotter,
-        )
+    ) -> Self {
+        Self {
+            core: Arc::new(RateLimiterCore::new(config)),
+            writer_id: WriterId::from(stage_id),
+            unit,
+            surface,
+        }
     }
 
     fn limit_rate(&self) -> f64 {
@@ -218,7 +225,7 @@ impl RateLimiterMiddleware {
         if let Some(pulse) = self.core.take_due_pulse(Instant::now()) {
             ctx.observe(ObservationRecord::RateLimiterActivity {
                 unit: self.unit.clone(),
-                effect_type: None,
+                surface: self.surface.clone(),
                 window_ms: pulse.window_ms,
                 delayed_events: pulse.delayed_events,
                 delay_ms_total: pulse.delay_ms_total,
@@ -235,6 +242,7 @@ impl RateLimiterMiddleware {
                     self.writer_id,
                     RateLimiterFact::ModeChange {
                         unit: self.unit.clone(),
+                        surface: self.surface.clone(),
                         mode_from: from.into(),
                         mode_to: to.into(),
                         limit_rate: self.limit_rate(),
@@ -243,7 +251,7 @@ impl RateLimiterMiddleware {
             }
             ctx.observe(ObservationRecord::RateLimiterUtilisation {
                 unit: self.unit.clone(),
-                effect_type: None,
+                surface: self.surface.clone(),
                 utilization_percent: summary.utilization_percent,
                 events_in_window: summary.events_in_window,
                 window_size_ms: summary.window_size_ms,
@@ -255,7 +263,7 @@ impl RateLimiterMiddleware {
         let writer_id = self.writer_id;
         let holds = ctx.input_holds().cloned();
         let admission = acquire_admission(&self.core, |info: RateLimitDelayEvent| {
-            ctx.write_control_event(delayed_event(writer_id, &self.unit, info));
+            ctx.write_control_event(delayed_event(writer_id, &self.unit, &self.surface, info));
         });
         match holds {
             Some(holds) => holds.wait_for_limiter(admission).await,
@@ -270,7 +278,7 @@ impl RateLimiterMiddleware {
         let writer_id = self.writer_id;
         let holds = ctx.input_holds().cloned();
         let reservation = acquire_reservation(&self.core, |info: RateLimitDelayEvent| {
-            ctx.write_control_event(delayed_event(writer_id, &self.unit, info));
+            ctx.write_control_event(delayed_event(writer_id, &self.unit, &self.surface, info));
         });
         match holds {
             Some(holds) => holds.wait_for_limiter(reservation).await,
@@ -302,9 +310,6 @@ impl RateLimiterMiddleware {
     }
 }
 
-/// Shared test helper: build a `RateLimiterMiddleware` directly from a validated
-/// config. Lives at the module root so the core-behaviour tests here and the
-/// adapter tests in [`hook_adapters`] both use one constructor.
 #[cfg(test)]
 fn test_middleware(
     stage_id: StageId,
@@ -315,7 +320,12 @@ fn test_middleware(
     let validated =
         config::validated_rate_limiter_config(events_per_second, burst_capacity, cost_per_event)
             .expect("test middleware configuration should be valid");
-    RateLimiterMiddleware::build_unregistered(stage_id, StageKey::from("limited"), validated).0
+    RateLimiterMiddleware::build_unregistered(
+        stage_id,
+        StageKey::from("limited"),
+        ControlSurface::SourcePoll,
+        validated,
+    )
 }
 
 #[cfg(test)]
@@ -368,14 +378,16 @@ mod tests {
 
     #[test]
     fn snapshotter_omits_a_contended_bucket_without_holding_stats() {
-        let (middleware, snapshotter) = RateLimiterMiddleware::build_unregistered(
+        let middleware = Arc::new(RateLimiterMiddleware::build_unregistered(
             StageId::new(),
             StageKey::from("limited"),
+            ControlSurface::SourcePoll,
             validated_rate_limiter_config(10.0, Some(10.0), 1.0).unwrap(),
-        );
+        ));
         let bucket = middleware.core.bucket_for_test().lock().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
-        let task = std::thread::spawn(move || tx.send(snapshotter()).unwrap());
+        let sampled = middleware.clone();
+        let task = std::thread::spawn(move || tx.send(sampled.sample()).unwrap());
         assert!(rx
             .recv_timeout(Duration::from_millis(100))
             .expect("capture must not wait for the bucket")
@@ -438,6 +450,7 @@ mod tests {
                         mode_from,
                         mode_to,
                         limit_rate,
+                        ..
                     },
                 )) = &ctx.control_events()[0].payload
                 else {
@@ -507,5 +520,138 @@ mod tests {
             ),
             (0, 0, 0)
         );
+    }
+
+    mod scrape {
+        use super::*;
+        use crate::middleware::control::{
+            ControlPolicies, ControlPolicyTelemetryRegistry, PendingControlRegistration,
+        };
+        use crate::monitoring::test_support::{flow_app, scrape, series, unit_labels};
+        use obzenflow_core::event::payloads::execution_payload::{
+            ExecutionPayload, RateLimiterFact,
+        };
+        use obzenflow_core::event::provenance::RateLimiterAccounting;
+        use obzenflow_core::metrics::{ControlUnit, ControlUnitOwner};
+
+        const DELAY: &str = "obzenflow_rate_limiter_delay_seconds_total";
+
+        fn email() -> ControlSurface {
+            ControlSurface::Effect {
+                effect_type: "notify.email".into(),
+            }
+        }
+
+        fn email_unit(stage: StageId) -> ControlUnit {
+            ControlUnit {
+                owner: ControlUnitOwner::Stage(stage),
+                surface: email(),
+            }
+        }
+
+        fn registered(
+            stage: StageId,
+        ) -> (
+            Arc<ControlPolicyTelemetryRegistry>,
+            Arc<RateLimiterMiddleware>,
+        ) {
+            let policy = Arc::new(RateLimiterMiddleware::build_unregistered(
+                stage,
+                StageKey::from("notify_customer"),
+                email(),
+                validated_rate_limiter_config(10.0, Some(1.0), 1.0).unwrap(),
+            ));
+            let registry = Arc::new(ControlPolicyTelemetryRegistry::new());
+            ControlPolicies::new()
+                .commit_batch(
+                    vec![PendingControlRegistration::RateLimiter {
+                        unit: email_unit(stage),
+                        policy: policy.clone(),
+                    }],
+                    Some(&registry),
+                )
+                .expect("one unit registers");
+            (registry, policy)
+        }
+
+        fn call() -> MiddlewareContext {
+            MiddlewareContext::with_scope(MiddlewareExecutionScope::LiveEffectBoundary)
+        }
+
+        fn first_waits(ctx: &MiddlewareContext) -> Vec<u64> {
+            ctx.control_events()
+                .iter()
+                .filter_map(|event| match &event.payload {
+                    ChainPayload::Execution(ExecutionPayload::RateLimiter(
+                        RateLimiterFact::Delayed { delay_ms, .. },
+                    )) => Some(*delay_ms),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn delay_ms_total_second_sleep_returns_delay_ms() {
+            let (flow_id, stage) = (FlowId::new(), StageId::new());
+            let (registry, policy) = registered(stage);
+            let limiter = policy.handle_for(stage);
+            limiter.acquire_permit_async(&mut call()).await;
+            let (mut second, mut third) = (call(), call());
+
+            tokio::join!(
+                limiter.acquire_permit_async(&mut second),
+                limiter.acquire_permit_async(&mut third)
+            );
+
+            assert_eq!([first_waits(&second), first_waits(&third)], [[100], [100]]);
+            assert_eq!(
+                limiter
+                    .core
+                    .stats_for_test()
+                    .lock()
+                    .unwrap()
+                    .pulse_delay_ms_total,
+                300
+            );
+            let output = scrape(
+                Some(&registry),
+                flow_app(flow_id, &[(stage, "notify_customer")]),
+            );
+            assert_eq!(
+                series(&output, DELAY),
+                [format!(
+                    "{DELAY}{{{}}} 0.2",
+                    unit_labels(flow_id, "notify_customer", Some(stage), &email())
+                )]
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn delay_ms_total_reproduced_adds_registry() {
+            let (flow_id, stage) = (FlowId::new(), StageId::new());
+            let (registry, policy) = registered(stage);
+            let limiter = policy.handle_for(stage);
+            limiter.acquire_permit_async(&mut call()).await;
+            limiter.acquire_permit_async(&mut call()).await;
+            let mut app = flow_app(flow_id, &[(stage, "notify_customer")]);
+            app.rate_limiter_metrics.insert(
+                email_unit(stage),
+                RateLimiterAccounting {
+                    delayed_total: 2,
+                    delay_ms_total: 300,
+                },
+            );
+
+            let output = scrape(Some(&registry), app);
+
+            let labels = unit_labels(flow_id, "notify_customer", Some(stage), &email());
+            assert_eq!(
+                series(&output, "obzenflow_rate_limiter_delayed_total"),
+                [format!(
+                    "obzenflow_rate_limiter_delayed_total{{{labels}}} 3"
+                )]
+            );
+            assert_eq!(series(&output, DELAY), [format!("{DELAY}{{{labels}}} 0.4")]);
+        }
     }
 }

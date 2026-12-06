@@ -189,8 +189,6 @@ impl Reader {
     }
 }
 
-/// Read transport shared by application waiters. It carries observed facts,
-/// never a stop deadline or cached Runtime execution result.
 #[derive(Clone)]
 pub(crate) struct Feed {
     snapshot: tokio::sync::watch::Receiver<Projection>,

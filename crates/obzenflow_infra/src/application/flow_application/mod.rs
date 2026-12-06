@@ -31,6 +31,7 @@ use crate::web::surface_metrics::{HttpSurfaceMetricsCollector, HttpSurfaceMetric
 #[cfg(feature = "warp-server")]
 use crate::web::RuntimeInstanceId;
 use journal_health::JournalHealthSampler;
+use obzenflow_adapters::middleware::control::ControlPolicyTelemetryRegistry;
 use obzenflow_adapters::monitoring::MetricsReadModel;
 use obzenflow_core::ingress::HostedIngressBindingSlot;
 use obzenflow_core::journal::factory::CurrentRunLocator;
@@ -132,6 +133,51 @@ struct HostLifecycle {
 mod journal_health;
 #[cfg(all(test, feature = "warp-server"))]
 mod tests;
+
+fn control_policy_telemetry(
+    metrics_enabled: bool,
+    verb: Option<obzenflow_runtime::bootstrap::ReplayVerb>,
+) -> Option<Arc<ControlPolicyTelemetryRegistry>> {
+    (metrics_enabled && verb != Some(obzenflow_runtime::bootstrap::ReplayVerb::Replay))
+        .then(|| Arc::new(ControlPolicyTelemetryRegistry::new()))
+}
+
+fn flow_build_context(
+    runtime_config: Arc<obzenflow_runtime::runtime_config::ResolvedRuntimeConfig>,
+    ai_models: obzenflow_runtime::ai::AiModelResolvers,
+    metrics_exporter: Option<Arc<dyn MetricsSnapshotExporter>>,
+    control_policy_telemetry: Option<Arc<ControlPolicyTelemetryRegistry>>,
+) -> obzenflow_dsl::FlowBuildContext {
+    let context = obzenflow_dsl::FlowBuildContext::new(runtime_config).with_ai_models(ai_models);
+    let context = match metrics_exporter {
+        Some(exporter) => context.with_metrics_exporter(exporter),
+        None => context,
+    };
+    match control_policy_telemetry {
+        Some(registry) => context.with_control_policy_telemetry(registry),
+        None => context,
+    }
+}
+
+#[cfg(test)]
+mod build_context_tests {
+    use super::{control_policy_telemetry, flow_build_context};
+    use obzenflow_runtime::bootstrap::ReplayVerb;
+    use obzenflow_runtime::runtime_config::ResolvedRuntimeConfig;
+    use std::sync::Arc;
+
+    #[test]
+    fn registry_strict_replay_returns_none() {
+        let context = flow_build_context(
+            Arc::new(ResolvedRuntimeConfig::builtin_defaults()),
+            Default::default(),
+            None,
+            control_policy_telemetry(true, Some(ReplayVerb::Replay)),
+        );
+
+        assert!(context.control_policy_telemetry().is_none());
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ShutdownSignal {
@@ -258,8 +304,8 @@ impl LogLevel {
 ///
 /// **Prefer `FlowApplication::run()` with `#[tokio::main]` for most use cases.** The builder
 /// is needed for an owned runtime, web endpoints, presentation or flow handle hooks.
-/// All launch paths accept shared CLI/TOML diagnostics settings. If you only need
-/// a log level, set the `RUST_LOG` environment variable instead.
+/// Each launch path accepts the diagnostics settings of the CLI and of the TOML file. If you only
+/// need a log level, set the `RUST_LOG` environment variable instead.
 ///
 /// # Example
 /// ```ignore
@@ -366,8 +412,8 @@ impl FlowApplicationBuilder {
 
     /// Register a managed web surface to be hosted by FlowApplication when running with `--server`.
     ///
-    /// This is the preferred extension point for HTTP-facing capabilities that should share
-    /// `FlowApplication` lifecycle, readiness wiring, and shutdown behaviour by default.
+    /// Use this method for an HTTP capability that uses the lifecycle, the readiness wiring and the
+    /// shutdown of `FlowApplication`.
     pub fn with_web_surface(mut self, surface: WebSurfaceAttachment) -> Self {
         self.web_surfaces.push(surface);
         self
@@ -731,9 +777,18 @@ impl FlowApplication {
 
         // One private owner retains every resource from preparation through joined cleanup.
         let mut application = ApplicationLifecycle::new(grace_timeout, config.server.on_terminal);
-        let metrics_model = ((cfg!(feature = "prometheus") && config.metrics.enabled)
-            || (cfg!(feature = "warp-server") && config.server.enabled))
-            .then(|| Arc::new(MetricsReadModel::default()));
+        let metrics_enabled = (cfg!(feature = "prometheus") && config.metrics.enabled)
+            || (cfg!(feature = "warp-server") && config.server.enabled);
+        let control_policy_telemetry = control_policy_telemetry(
+            metrics_enabled,
+            config.replay.as_ref().map(|replay| replay.verb),
+        );
+        let metrics_model = metrics_enabled.then(|| {
+            Arc::new(match &control_policy_telemetry {
+                Some(registry) => MetricsReadModel::with_control_policy_telemetry(registry.clone()),
+                None => MetricsReadModel::default(),
+            })
+        });
         let metrics_exporter = metrics_model
             .as_ref()
             .map(|model| model.clone() as Arc<dyn MetricsSnapshotExporter>);
@@ -864,14 +919,12 @@ impl FlowApplication {
             // Build the flow (this executes the flow! macro) against the
             // explicit per-run context (FLOWIP-010 §7): the host owns the
             // resolved snapshot; the build consumes it as an input.
-            let build_context = obzenflow_runtime::run_context::FlowBuildContext::new(
+            let build_context = flow_build_context(
                 config.runtime_config.clone(),
-            )
-            .with_ai_models(ai_models.unwrap_or_else(crate::ai::builtin_ai_models));
-            let build_context = match metrics_exporter.clone() {
-                Some(exporter) => build_context.with_metrics_exporter(exporter),
-                None => build_context,
-            };
+                ai_models.unwrap_or_else(crate::ai::builtin_ai_models),
+                metrics_exporter.clone(),
+                control_policy_telemetry.clone(),
+            );
             hosted_ingress.serve(config.server.enabled);
             let flow_handle = match flow.build(build_context).await {
                 Ok(handle) => handle,

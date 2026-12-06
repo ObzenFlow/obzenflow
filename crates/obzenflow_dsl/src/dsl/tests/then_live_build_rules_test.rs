@@ -1101,7 +1101,7 @@ fn a_concat_producer_with_a_live_source_is_refused() {
 }
 
 #[test]
-fn a_concat_merge_whose_held_producer_shares_its_source_deadlocks_under_enforce() {
+fn concat_held_producer_same_source_deadlocks() {
     let refusal = monitoring()
         .deadlock(&MONITORING_EDGES)
         .expect_err("an enforced path from transactions to the held input deadlocks")

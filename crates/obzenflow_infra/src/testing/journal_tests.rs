@@ -103,10 +103,6 @@ async fn archive_observation_rewrite_preserves_both_metrics_consumers() {
     )
     .unwrap();
     let factory = SystemEventFactory::new(pipeline);
-    // Control the physical dependency: the metrics writer's first definition
-    // is in the SECOND carrier, in optional evidence. Omitting observations
-    // moves that carrier and removes the definition. Both subsequent metrics
-    // consumers reuse it through the real shared definition store.
     let mut first = factory.pipeline_starting();
     first.envelope.observability = Some(observation(flow, pipeline));
     system.append(first, Default::default()).await.unwrap();

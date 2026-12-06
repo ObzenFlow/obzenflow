@@ -53,8 +53,9 @@ impl MetricsSnapshotExporter for RecordingSnapshots {
 #[test]
 fn topology_retry_attachment_seeds_stage() {
     use crate::metrics::MetricsStore;
-    use crate::pipeline::metrics::retry_stages;
-    use obzenflow_core::event::provenance::RetryAccounting;
+    use crate::pipeline::metrics::control_seeds;
+    use obzenflow_core::event::payloads::execution_payload::ControlSurface;
+    use obzenflow_core::event::provenance::{CircuitBreakerAccounting, RetryAccounting};
     use obzenflow_topology::{
         MiddlewareAttachmentInfo, MiddlewareAttachmentKey, MiddlewareAuthoredSite,
         MiddlewareDetailsInfo, MiddlewareInfo, MiddlewareOperation,
@@ -101,23 +102,33 @@ fn topology_retry_attachment_seeds_stage() {
         .collect();
 
     let mut store = MetricsStore::default();
-    store.seed_retry_stages(retry_stages(&topology));
+    store.seed_control_units(control_seeds(&topology));
+    let effect = ControlSurface::Effect {
+        effect_type: "payment.authorize".into(),
+    };
 
     assert_eq!(
         store.stage_metrics[&stages[0]].retry,
-        Some(RetryAccounting::default())
+        [(effect.clone(), RetryAccounting::default())].into()
     );
-    assert!(!store.stage_metrics.contains_key(&stages[1]));
+    assert!(store.stage_metrics[&stages[0]].circuit_breaker.is_empty());
+    assert_eq!(
+        store.stage_metrics[&stages[1]].circuit_breaker,
+        [(effect, CircuitBreakerAccounting::default())].into()
+    );
+    assert!(store.stage_metrics[&stages[1]].retry.is_empty());
     assert!(!store.stage_metrics.contains_key(&stages[2]));
 }
 
 #[test]
-fn composite_member_retries_sum_into_unit() {
+fn composite_member_counts_returns_unit_sum() {
     use crate::metrics::MetricsStore;
     use crate::pipeline::metrics::composite_members;
-    use obzenflow_core::event::payloads::execution_payload::RetryStopReason;
-    use obzenflow_core::event::provenance::{RetryAccounting, RetryCallOutcome};
-    use obzenflow_core::metrics::ControlUnit;
+    use obzenflow_core::event::payloads::execution_payload::{ControlSurface, RetryStopReason};
+    use obzenflow_core::event::provenance::{
+        CircuitBreakerAccounting, RetryAccounting, RetryCallOutcome,
+    };
+    use obzenflow_core::metrics::{ControlUnit, ControlUnitOwner};
     use obzenflow_topology::StageSubgraphMembership;
 
     let ids: Vec<_> = (1_u128..=3)
@@ -160,19 +171,45 @@ fn composite_member_retries_sum_into_unit() {
         composite_members: composite_members(&topology),
         ..MetricsStore::default()
     };
+    let chat = ControlSurface::Effect {
+        effect_type: "obzenflow.ai.chat_completion".into(),
+    };
     for (stage, accounting) in [
         (map, retry(2, gave_up, 500)),
         (reduce, retry(1, RetryCallOutcome::Succeeded, 250)),
         (other, retry(1, RetryCallOutcome::Succeeded, 250)),
     ] {
-        store.stage_metrics.entry(stage).or_default().retry = Some(accounting);
+        store
+            .stage_metrics
+            .entry(stage)
+            .or_default()
+            .retry
+            .insert(chat.clone(), accounting);
     }
+    for (stage, opened_total) in [(map, 2), (reduce, 0)] {
+        store
+            .stage_metrics
+            .entry(stage)
+            .or_default()
+            .circuit_breaker
+            .insert(
+                chat.clone(),
+                CircuitBreakerAccounting {
+                    opened_total,
+                    ..Default::default()
+                },
+            );
+    }
+    let digest = ControlUnit {
+        owner: ControlUnitOwner::Composite("digest".into()),
+        surface: chat.clone(),
+    };
 
     assert_eq!(
-        store.retry_by_unit(),
+        store.by_unit(|metrics| &metrics.retry, RetryAccounting::add_counts),
         HashMap::from([
             (
-                ControlUnit::Composite("digest".into()),
+                digest.clone(),
                 RetryAccounting {
                     scheduled_total: 3,
                     calls_by_outcome: [(RetryCallOutcome::Succeeded, 1), (gave_up, 1)].into(),
@@ -180,11 +217,19 @@ fn composite_member_retries_sum_into_unit() {
                 },
             ),
             (
-                ControlUnit::Stage(other),
+                ControlUnit {
+                    owner: ControlUnitOwner::Stage(other),
+                    surface: chat,
+                },
                 retry(1, RetryCallOutcome::Succeeded, 250)
             ),
         ])
     );
+    let breakers = store.by_unit(
+        |metrics| &metrics.circuit_breaker,
+        CircuitBreakerAccounting::add_counts,
+    );
+    assert_eq!(breakers[&digest].opened_total, 2);
 }
 
 #[test]

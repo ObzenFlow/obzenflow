@@ -32,44 +32,10 @@ impl ObservabilityContext {
                 runtime.event_loops_total.is_some(),
                 runtime.event_loops_with_work_total.is_some(),
                 runtime.timing.is_some(),
-                runtime.circuit_breaker.is_some(),
-                runtime.rate_limiter.is_some(),
             ]
             .into_iter()
             .filter(|present| *present)
-            .count()
-                + runtime.effect_circuit_breakers.len()
-                + runtime.effect_rate_limiters.len();
-            if runtime.circuit_breaker.as_ref().is_some_and(|cb| {
-                !finite(&[
-                    cb.time_closed_seconds,
-                    cb.time_open_seconds,
-                    cb.time_half_open_seconds,
-                ])
-            }) || runtime.rate_limiter.as_ref().is_some_and(|rl| {
-                !finite(&[
-                    rl.tokens_consumed_total,
-                    rl.delay_seconds_total,
-                    rl.bucket_tokens,
-                    rl.bucket_capacity,
-                ])
-            }) || runtime.effect_circuit_breakers.iter().any(|cb| {
-                !finite(&[
-                    cb.cb_time_closed_seconds,
-                    cb.cb_time_open_seconds,
-                    cb.cb_time_half_open_seconds,
-                    cb.cb_state,
-                ])
-            }) || runtime.effect_rate_limiters.iter().any(|rl| {
-                !finite(&[
-                    rl.rl_tokens_consumed_total,
-                    rl.rl_delay_seconds_total,
-                    rl.rl_bucket_tokens,
-                    rl.rl_bucket_capacity,
-                ])
-            }) {
-                return None;
-            }
+            .count();
         }
         if families == 0 || families > MAX_PACKET_FAMILIES {
             return None;
@@ -92,18 +58,9 @@ impl ObservabilityContext {
         }
         for record in &self.records {
             let valid = match record {
-                ObservationRecord::CircuitBreakerSummary {
-                    rejection_rate,
-                    time_in_closed_seconds,
-                    time_in_open_seconds,
-                    time_in_half_open_seconds,
-                    ..
-                } => finite(&[
-                    *rejection_rate,
-                    *time_in_closed_seconds,
-                    *time_in_open_seconds,
-                    *time_in_half_open_seconds,
-                ]),
+                ObservationRecord::CircuitBreakerSummary { rejection_rate, .. } => {
+                    rejection_rate.is_finite()
+                }
                 ObservationRecord::RateLimiterActivity { limit_rate, .. } => limit_rate.is_finite(),
                 ObservationRecord::RateLimiterUtilisation {
                     utilization_percent,

@@ -584,7 +584,7 @@ async fn a_build_without_a_chat_provider_fails_naming_the_stage() {
             }
         })
     })
-    .build(obzenflow_runtime::run_context::FlowBuildContext::new(
+    .build(obzenflow_dsl::FlowBuildContext::new(
         fake_ai::runtime_config([chat_model("deterministic")], Default::default()),
     ))
     .await;

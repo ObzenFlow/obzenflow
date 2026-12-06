@@ -36,8 +36,8 @@ impl<P: ?Sized + Send + Sync + 'static> Port<P> {
     /// # struct RiskEngineOutage;
     /// # impl RiskEnginePort for RiskEngineOutage {}
     /// let outage = Port::to(RiskEngineOutage);
-    /// let shared = Port::to(Arc::new(RiskEngineOutage));
-    /// # let ports: [Port<dyn RiskEnginePort>; 2] = [outage, shared];
+    /// let in_arc = Port::to(Arc::new(RiskEngineOutage));
+    /// # let ports: [Port<dyn RiskEnginePort>; 2] = [outage, in_arc];
     /// ```
     ///
     /// A port trait without `#[obzenflow::port]` does not compile:
@@ -283,7 +283,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_system_binds_both_ports() {
+    fn one_system_binds_both_ports() {
         let system = Arc::new(Ledger);
         let feed: Port<dyn EntryFeed> = Port::to(Arc::clone(&system));
         let ledger: Port<dyn EntryLedger> = Port::to(Arc::clone(&system));

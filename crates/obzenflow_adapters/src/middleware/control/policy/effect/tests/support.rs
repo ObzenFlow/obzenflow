@@ -2,18 +2,17 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! Shared fixtures for the effect-boundary tests. Everything here is private
-//! to `effect::tests`; production code never sees these helpers.
-
+pub(super) use crate::middleware::control::circuit_breaker::BreakerSample;
 pub(super) use crate::middleware::control::policy::effect::{
     EffectAttemptOutcome, EffectPolicy, EffectPolicyAttachment, PerEffectPolicyBoundary,
     PolicyAdmission,
 };
 pub(super) use crate::middleware::control::resilience::FinalAdmissionTestGate;
-pub(super) use crate::middleware::control::ControlMiddlewareAggregator;
+pub(super) use crate::middleware::control::{ControlPolicies, ControlPolicyTelemetryRegistry};
 pub(super) use crate::middleware::{MiddlewareAbortCause, MiddlewareContext};
 pub(super) use async_trait::async_trait;
 pub(super) use obzenflow_core::config::{ConfigAddress, ConfigSource};
+pub(super) use obzenflow_core::event::payloads::execution_payload::CircuitState;
 pub(super) use obzenflow_core::event::payloads::execution_payload::{
     CircuitBreakerFact, ExecutionPayload, RecoveryFact, RetryStopReason,
 };
@@ -21,8 +20,8 @@ pub(super) use obzenflow_core::event::ChainPayload;
 pub(super) use obzenflow_core::event::{
     ChainEventFactory, EffectFailureCode, EffectFailureSource, RetryDisposition,
 };
+pub(super) use obzenflow_core::metrics::{ControlUnit, ControlUnitOwner};
 pub(super) use obzenflow_core::{ChainEvent, StageId, StageKey, WriterId};
-pub(super) use obzenflow_runtime::control_plane::ControlPlaneProvider;
 pub(super) use obzenflow_runtime::effects::{
     EffectBoundary, EffectBoundaryOutcome, EffectBoundaryReport, EffectCursor, EffectError,
     EffectGuarantee, EffectIdentity, RepeatableEffectOperation,
@@ -139,7 +138,7 @@ pub(super) fn test_effective_config_for_factories_with_snapshot(
 pub(super) fn materialize_effect_attachment(
     factory: &dyn MiddlewareFactory,
     config: &StageConfig,
-    control: &Arc<ControlMiddlewareAggregator>,
+    control: &Arc<TestControl>,
     guarantee: EffectGuarantee,
 ) -> Result<EffectPolicyAttachment, String> {
     materialize_owned_effect_attachment(
@@ -154,7 +153,33 @@ pub(super) fn materialize_effect_attachment(
 pub(super) fn materialize_owned_effect_attachment(
     factory: &dyn MiddlewareFactory,
     config: &StageConfig,
-    control: &Arc<ControlMiddlewareAggregator>,
+    control: &Arc<TestControl>,
+    guarantee: EffectGuarantee,
+    owner: ProtectedUnitOwner,
+) -> Result<EffectPolicyAttachment, String> {
+    materialize_unit(
+        factory,
+        config,
+        UnitPolicies {
+            stage_type: StageType::Transform,
+            policies: &control.policies,
+            telemetry: Some(&control.telemetry),
+        },
+        guarantee,
+        owner,
+    )
+}
+
+pub(super) struct UnitPolicies<'a> {
+    pub(super) stage_type: StageType,
+    pub(super) policies: &'a ControlPolicies,
+    pub(super) telemetry: Option<&'a ControlPolicyTelemetryRegistry>,
+}
+
+pub(super) fn materialize_unit(
+    factory: &dyn MiddlewareFactory,
+    config: &StageConfig,
+    target: UnitPolicies<'_>,
     guarantee: EffectGuarantee,
     owner: ProtectedUnitOwner,
 ) -> Result<EffectPolicyAttachment, String> {
@@ -176,10 +201,17 @@ pub(super) fn materialize_owned_effect_attachment(
         protected_unit: &protected_unit,
         authored_site: MiddlewareAttachmentSite::Effect,
     };
-    materialize_factory_checked(factory, request, config, StageType::Transform, control)
-        .map_err(|error| error.to_string())?
-        .into_effect()
-        .ok_or_else(|| "circuit breaker should materialize an effect attachment".to_string())
+    materialize_factory_checked(
+        factory,
+        request,
+        config,
+        target.stage_type,
+        target.policies,
+        target.telemetry,
+    )
+    .map_err(|error| error.to_string())?
+    .into_effect()
+    .ok_or_else(|| "circuit breaker should materialize an effect attachment".to_string())
 }
 
 pub(super) fn boundary_with_chain(chain: Vec<EffectPolicyAttachment>) -> PerEffectPolicyBoundary {
@@ -202,25 +234,17 @@ pub(super) fn scripted_operation(
 
 pub(super) fn materialized_resilience(
     factory: Box<dyn MiddlewareFactory>,
-) -> (
-    EffectPolicyAttachment,
-    Arc<ControlMiddlewareAggregator>,
-    StageId,
-) {
+) -> (EffectPolicyAttachment, Arc<TestControl>, StageId) {
     materialized_resilience_with_snapshot(factory, &ResolvedRuntimeConfig::builtin_defaults())
 }
 
 pub(super) fn materialized_resilience_with_snapshot(
     factory: Box<dyn MiddlewareFactory>,
     snapshot: &ResolvedRuntimeConfig,
-) -> (
-    EffectPolicyAttachment,
-    Arc<ControlMiddlewareAggregator>,
-    StageId,
-) {
+) -> (EffectPolicyAttachment, Arc<TestControl>, StageId) {
     let config = test_stage_config_for_factories_with_snapshot(&[factory.as_ref()], snapshot);
     let stage_id = config.stage_id;
-    let control = Arc::new(ControlMiddlewareAggregator::new());
+    let control = Arc::new(TestControl::new());
     let attachment = materialize_effect_attachment(
         factory.as_ref(),
         &config,
@@ -333,13 +357,13 @@ pub(super) fn breaker_transitions(
 pub(super) fn composite_members(
     factory: &dyn MiddlewareFactory,
 ) -> (
-    Arc<ControlMiddlewareAggregator>,
+    Arc<TestControl>,
     StageId,
     Arc<PerEffectPolicyBoundary>,
     StageId,
     Arc<PerEffectPolicyBoundary>,
 ) {
-    let control = Arc::new(ControlMiddlewareAggregator::new());
+    let control = Arc::new(TestControl::new());
     let owner = ProtectedUnitOwner::Composite(StageKey::from("digest"));
     let member = || {
         let config = test_stage_config(factory);
@@ -350,7 +374,7 @@ pub(super) fn composite_members(
             EffectGuarantee::ExactlyOnceIdempotent,
             owner.clone(),
         )
-        .expect("a composite member materializes its share of the unit");
+        .expect("a composite member materializes its part of the unit");
         (
             config.stage_id,
             Arc::new(boundary_with_chain(vec![attachment])),
@@ -361,17 +385,55 @@ pub(super) fn composite_members(
     (control, map, map_boundary, reduce, reduce_boundary)
 }
 
-pub(super) fn effect_limiter_events(
-    control: &ControlMiddlewareAggregator,
-    stage_id: StageId,
-) -> u64 {
-    let snapshots = control.effect_rate_limiter_snapshotters(&stage_id);
-    assert_eq!(
-        snapshots.len(),
-        1,
-        "one effect limiter should be registered"
-    );
-    snapshots[0].1()
-        .expect("uncontended limiter measurements")
+#[derive(Default)]
+pub(super) struct TestControl {
+    pub(super) policies: ControlPolicies,
+    pub(super) telemetry: ControlPolicyTelemetryRegistry,
+}
+
+impl TestControl {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(super) fn breakers_of(&self, stage: &StageId) -> Vec<BreakerSample> {
+        self.telemetry
+            .sample()
+            .breakers
+            .into_iter()
+            .filter(|(unit, _)| unit.owner == ControlUnitOwner::Stage(*stage))
+            .map(|(_, sample)| sample.expect("uncontended breaker sample"))
+            .collect()
+    }
+
+    pub(super) fn breaker_of(&self, stage: &StageId) -> BreakerSample {
+        let mut breakers = self.breakers_of(stage);
+        assert_eq!(breakers.len(), 1, "one effect breaker should be registered");
+        breakers.remove(0)
+    }
+
+    pub(super) fn limiter_units(&self) -> Vec<ControlUnit> {
+        self.telemetry
+            .sample()
+            .limiters
+            .into_iter()
+            .map(|(unit, _)| unit)
+            .collect()
+    }
+}
+
+pub(super) fn effect_limiter_events(control: &TestControl, stage_id: StageId) -> u64 {
+    let limiters: Vec<_> = control
+        .telemetry
+        .sample()
+        .limiters
+        .into_iter()
+        .filter(|(unit, _)| unit.owner == ControlUnitOwner::Stage(stage_id))
+        .collect();
+    assert_eq!(limiters.len(), 1, "one effect limiter should be registered");
+    limiters[0]
+        .1
+        .as_ref()
+        .expect("uncontended limiter sample")
         .events_total
 }

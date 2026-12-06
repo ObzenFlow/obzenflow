@@ -15,11 +15,11 @@ use obzenflow_adapters::middleware::{
 use obzenflow_core::TypedPayload;
 use obzenflow_dsl::dsl::stage_descriptor::{EffectfulTransformDescriptor, StageDescriptor};
 use obzenflow_dsl::dsl::typing::{wrap_typed_descriptor, StageTypingMetadata, TypeHint};
+use obzenflow_dsl::FlowBuildContext;
 use obzenflow_dsl::{effectful_stateful, effectful_transform, flow, sink, source, FlowDefinition};
 use obzenflow_infra::journal::memory_journals;
 use obzenflow_runtime::commands::effectful_transform_effects;
 use obzenflow_runtime::effects::{EffectDeclaration, EffectError, Effects, StageCompletion};
-use obzenflow_runtime::run_context::FlowBuildContext;
 use obzenflow_runtime::runtime_config::DslConfigDefault;
 use obzenflow_runtime::stages::common::handler_error::HandlerError;
 use obzenflow_runtime::stages::common::handlers::{
@@ -630,7 +630,7 @@ async fn stateful_policy_and_passive_observer_materialize_without_a_wrapper() {
 async fn controls_on_implementation_compose_with_the_sole_named_effect() {
     build(single_effect_flow!(observers: [limiter()], policy: breaker()))
         .await
-        .expect("implementation limiter and effect breaker share one operation");
+        .expect("implementation limiter and effect breaker protect one operation");
 }
 
 #[tokio::test]

@@ -178,8 +178,9 @@ impl StudioProjection {
         }
     }
 
-    /// Called after the fixed initial prefix, at the connection's observation
-    /// deadline. Recorded and live observations share selection and cadence.
+    /// `StudioProjection::current_measurements` returns the measurement frames at the observation
+    /// deadline of the connection, after the fixed initial prefix. Recorded and live observations
+    /// use one selection and one cadence.
     pub fn current_measurements(&mut self) -> Vec<SseFrame> {
         if let Some(source) = self.live_measurements.clone() {
             if let Some(scope) = source.active_scope() {

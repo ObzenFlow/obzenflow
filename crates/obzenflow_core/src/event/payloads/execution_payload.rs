@@ -5,7 +5,7 @@
 //! Closed, protected execution evidence. Measurements have no variant here.
 
 use super::effect_payload::{
-    EffectAttemptStarted, EffectCursor, EffectRecord, EffectRecoveryAbandoned,
+    EffectAttemptStarted, EffectCursor, EffectRecord, EffectRecoveryAbandoned, EffectType,
 };
 
 use super::flow_control_payload::EofKind;
@@ -210,11 +210,142 @@ pub enum CircuitState {
     HalfOpen,
 }
 
+/// `ControlSurface` names the surface that a breaker, a limiter or a retry policy protects. The
+/// `Effect` and `SinkDelivery` surfaces hold the effect type of the call, and the source surfaces
+/// hold none. Each record writes it as the two fields `surface` and `effect_type`, and
+/// `effect_type` is empty on `source_poll` and `ingress`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[serde(try_from = "ControlSurfaceWire")]
+pub enum ControlSurface {
+    SourcePoll,
+    Ingress,
+    Effect { effect_type: EffectType },
+    SinkDelivery { effect_type: EffectType },
+}
+
+impl ControlSurface {
+    /// `ControlSurface::label` gives the value of the `surface` field and label.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::SourcePoll => ControlSurfaceLabel::SourcePoll.as_str(),
+            Self::Ingress => ControlSurfaceLabel::Ingress.as_str(),
+            Self::Effect { .. } => ControlSurfaceLabel::Effect.as_str(),
+            Self::SinkDelivery { .. } => ControlSurfaceLabel::SinkDelivery.as_str(),
+        }
+    }
+
+    /// `ControlSurface::effect_type` gives the effect type of an `effect` or `sink_delivery`
+    /// surface.
+    pub fn effect_type(&self) -> Option<&EffectType> {
+        match self {
+            Self::SourcePoll | Self::Ingress => None,
+            Self::Effect { effect_type } | Self::SinkDelivery { effect_type } => Some(effect_type),
+        }
+    }
+
+    /// `ControlSurface::effect_type_label` gives the value of the `effect_type` field and label,
+    /// which is empty on `source_poll` and `ingress`.
+    pub fn effect_type_label(&self) -> &str {
+        self.effect_type().map_or("", EffectType::as_str)
+    }
+
+    pub(crate) fn write_refusal(&self) -> Option<String> {
+        self.effect_type()
+            .is_some_and(EffectType::is_empty)
+            .then(|| {
+                format!(
+                    "surface `{}` needs the effect type of its call",
+                    self.label()
+                )
+            })
+    }
+}
+
+impl Serialize for ControlSurface {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{Error, SerializeStruct};
+        if let Some(refusal) = self.write_refusal() {
+            return Err(S::Error::custom(refusal));
+        }
+        let mut state = serializer.serialize_struct("ControlSurface", 2)?;
+        state.serialize_field("surface", self.label())?;
+        state.serialize_field("effect_type", self.effect_type_label())?;
+        state.end()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ControlSurfaceLabel {
+    SourcePoll,
+    Ingress,
+    Effect,
+    SinkDelivery,
+}
+
+impl ControlSurfaceLabel {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::SourcePoll => "source_poll",
+            Self::Ingress => "ingress",
+            Self::Effect => "effect",
+            Self::SinkDelivery => "sink_delivery",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ControlSurfaceWire {
+    surface: ControlSurfaceLabel,
+    effect_type: String,
+}
+
+impl TryFrom<ControlSurfaceWire> for ControlSurface {
+    type Error = String;
+
+    fn try_from(wire: ControlSurfaceWire) -> Result<Self, Self::Error> {
+        Self::from_fields(wire.surface, wire.effect_type)
+    }
+}
+
+impl ControlSurface {
+    pub(crate) fn from_fields(
+        surface: ControlSurfaceLabel,
+        effect_type: String,
+    ) -> Result<Self, String> {
+        let effect_type = (!effect_type.is_empty()).then(|| EffectType::new(effect_type));
+        match (surface, effect_type) {
+            (ControlSurfaceLabel::SourcePoll, None) => Ok(Self::SourcePoll),
+            (ControlSurfaceLabel::Ingress, None) => Ok(Self::Ingress),
+            (ControlSurfaceLabel::Effect, Some(effect_type)) => Ok(Self::Effect { effect_type }),
+            (ControlSurfaceLabel::SinkDelivery, Some(effect_type)) => {
+                Ok(Self::SinkDelivery { effect_type })
+            }
+            (
+                surface @ (ControlSurfaceLabel::SourcePoll | ControlSurfaceLabel::Ingress),
+                Some(_),
+            ) => Err(format!(
+                "surface `{}` has no effect type, so effect_type must be empty",
+                surface.as_str()
+            )),
+            (surface @ (ControlSurfaceLabel::Effect | ControlSurfaceLabel::SinkDelivery), None) => {
+                Err(format!(
+                    "surface `{}` needs the effect type of its call in effect_type",
+                    surface.as_str()
+                ))
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum CircuitBreakerFact {
     Opened {
         unit: StageKey,
+        #[serde(flatten)]
+        surface: ControlSurface,
         /// How long this opening lasts before another probe is permitted.
         cooldown_ms: u64,
         /// Failure rate in the population that caused this transition, not the
@@ -233,11 +364,15 @@ pub enum CircuitBreakerFact {
     },
     Closed {
         unit: StageKey,
+        #[serde(flatten)]
+        surface: ControlSurface,
         success_count: u64,
         recovery_duration_ms: u64,
     },
     Rejected {
         unit: StageKey,
+        #[serde(flatten)]
+        surface: ControlSurface,
         #[serde(default)]
         reason: CircuitBreakerRejectionReason,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -247,12 +382,16 @@ pub enum CircuitBreakerFact {
     },
     HalfOpen {
         unit: StageKey,
+        #[serde(flatten)]
+        surface: ControlSurface,
         test_request_count: u32,
     },
     AttemptSettled {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         member_cursors: Vec<EffectCursor>,
         unit: StageKey,
+        #[serde(flatten)]
+        surface: ControlSurface,
         cursor: EffectCursor,
         attempt: u32,
         health_classification: CircuitBreakerHealthClassification,
@@ -262,6 +401,8 @@ pub enum CircuitBreakerFact {
     },
     StateChanged {
         unit: StageKey,
+        #[serde(flatten)]
+        surface: ControlSurface,
         from_state: CircuitState,
         to_state: CircuitState,
         timestamp: u64,
@@ -278,6 +419,19 @@ impl CircuitBreakerFact {
             | Self::HalfOpen { unit, .. }
             | Self::AttemptSettled { unit, .. }
             | Self::StateChanged { unit, .. } => unit,
+        }
+    }
+
+    /// `CircuitBreakerFact::surface` gives the protected surface of the breaker that wrote this
+    /// fact.
+    pub fn surface(&self) -> &ControlSurface {
+        match self {
+            Self::Opened { surface, .. }
+            | Self::Closed { surface, .. }
+            | Self::Rejected { surface, .. }
+            | Self::HalfOpen { surface, .. }
+            | Self::AttemptSettled { surface, .. }
+            | Self::StateChanged { surface, .. } => surface,
         }
     }
 
@@ -404,18 +558,24 @@ impl RecoveryFact {
 pub enum RateLimiterFact {
     Delayed {
         unit: StageKey,
+        #[serde(flatten)]
+        surface: ControlSurface,
         delay_ms: u64,
         current_rate: f64,
         limit_rate: f64,
     },
     ModeChange {
         unit: StageKey,
+        #[serde(flatten)]
+        surface: ControlSurface,
         mode_from: RateLimiterMode,
         mode_to: RateLimiterMode,
         limit_rate: f64,
     },
     ConfigChanged {
         unit: StageKey,
+        #[serde(flatten)]
+        surface: ControlSurface,
         old_rate: f64,
         new_rate: f64,
     },
@@ -428,6 +588,15 @@ impl RateLimiterFact {
             Self::Delayed { unit, .. }
             | Self::ModeChange { unit, .. }
             | Self::ConfigChanged { unit, .. } => unit,
+        }
+    }
+
+    /// `RateLimiterFact::surface` gives the protected surface of the limiter that wrote this fact.
+    pub fn surface(&self) -> &ControlSurface {
+        match self {
+            Self::Delayed { surface, .. }
+            | Self::ModeChange { surface, .. }
+            | Self::ConfigChanged { surface, .. } => surface,
         }
     }
 
@@ -649,7 +818,7 @@ pub enum CircuitBreakerOpenTrigger {
     HalfOpenProbeFailure,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CircuitBreakerHealthClassification {
     Success,
@@ -692,11 +861,140 @@ pub enum CircuitBreakerRejectionReason {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event::observability::ObservationRecord;
+    use crate::event::provenance::ControlAccounting;
+    use serde_json::json;
+
+    fn four_surfaces() -> [ControlSurface; 4] {
+        [
+            ControlSurface::SourcePoll,
+            ControlSurface::Ingress,
+            ControlSurface::Effect {
+                effect_type: "payment.authorize".into(),
+            },
+            ControlSurface::SinkDelivery {
+                effect_type: "obzenflow.console.output".into(),
+            },
+        ]
+    }
+
+    fn breaker_fact(surface: ControlSurface) -> ExecutionPayload {
+        ExecutionPayload::CircuitBreaker(CircuitBreakerFact::Opened {
+            unit: "authorize_payment".into(),
+            surface,
+            cooldown_ms: 5_000,
+            error_rate: 1.0,
+            failure_count: 3,
+            trigger: CircuitBreakerOpenTrigger::ConsecutiveFailures,
+            observed_calls: 3,
+            slow_call_rate: None,
+            slow_call_count: None,
+            last_error: None,
+        })
+    }
+
+    fn limiter_fact(surface: ControlSurface) -> ExecutionPayload {
+        ExecutionPayload::RateLimiter(RateLimiterFact::Delayed {
+            unit: "authorize_payment".into(),
+            surface,
+            delay_ms: 125,
+            current_rate: 2.0,
+            limit_rate: 1.0,
+        })
+    }
+
+    fn breaker_summary(surface: ControlSurface) -> ObservationRecord {
+        ObservationRecord::CircuitBreakerSummary {
+            unit: "authorize_payment".into(),
+            surface,
+            window_duration_s: 10,
+            requests_processed: 4,
+            requests_rejected: 1,
+            observed_state: CircuitState::Closed,
+            consecutive_failures: 0,
+            rejection_rate: 0.2,
+        }
+    }
+
+    fn accounting_entry(surface: ControlSurface) -> ControlAccounting {
+        let mut entry = ControlAccounting::new(surface);
+        entry.rate_limiter.delayed_total = 2;
+        entry.rate_limiter.delay_ms_total = 250;
+        entry
+    }
+
+    #[test]
+    fn control_surface_four_forms_returns_equal() {
+        for surface in four_surfaces() {
+            let fact = breaker_fact(surface.clone());
+            let encoded = serde_json::to_value(&fact).unwrap();
+            assert_eq!(encoded["surface"], surface.label());
+            assert_eq!(encoded["effect_type"], surface.effect_type_label());
+            assert_eq!(
+                serde_json::from_value::<ExecutionPayload>(encoded).unwrap(),
+                fact
+            );
+            let fact = limiter_fact(surface.clone());
+            let encoded = serde_json::to_value(&fact).unwrap();
+            assert_eq!(
+                serde_json::from_value::<ExecutionPayload>(encoded).unwrap(),
+                fact
+            );
+            let record = breaker_summary(surface.clone());
+            let encoded = serde_json::to_value(&record).unwrap();
+            let decoded: ObservationRecord = serde_json::from_value(encoded.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&decoded).unwrap(), encoded);
+            let entry = accounting_entry(surface);
+            let encoded = serde_json::to_value(&entry).unwrap();
+            assert_eq!(
+                serde_json::from_value::<ControlAccounting>(encoded).unwrap(),
+                entry
+            );
+        }
+    }
+
+    #[test]
+    fn control_surface_mismatched_pair_refused() {
+        let effect = ControlSurface::Effect {
+            effect_type: "payment.authorize".into(),
+        };
+        let pairs = [
+            json!({"surface": "effect", "effect_type": ""}),
+            json!({"surface": "sink_delivery", "effect_type": ""}),
+            json!({"surface": "source_poll", "effect_type": "payment.authorize"}),
+            json!({"surface": "ingress", "effect_type": "payment.authorize"}),
+            json!({"surface": "effect"}),
+            json!({"surface": "poll", "effect_type": ""}),
+        ];
+        for pair in pairs {
+            let mut fact = serde_json::to_value(breaker_fact(effect.clone())).unwrap();
+            let mut record = serde_json::to_value(breaker_summary(effect.clone())).unwrap();
+            let mut entry = serde_json::to_value(accounting_entry(effect.clone())).unwrap();
+            for encoded in [&mut fact, &mut record, &mut entry] {
+                let object = encoded.as_object_mut().unwrap();
+                object.remove("surface");
+                object.remove("effect_type");
+                object.extend(pair.as_object().unwrap().clone());
+            }
+            assert!(serde_json::from_value::<ExecutionPayload>(fact).is_err());
+            assert!(serde_json::from_value::<ObservationRecord>(record).is_err());
+            assert!(serde_json::from_value::<ControlAccounting>(entry).is_err());
+        }
+        let mut record = serde_json::to_value(breaker_summary(effect.clone())).unwrap();
+        record["opened_total"] = json!(1);
+        assert!(serde_json::from_value::<ObservationRecord>(record).is_err());
+        let untyped = ControlSurface::Effect {
+            effect_type: "".into(),
+        };
+        assert!(serde_json::to_value(breaker_fact(untyped.clone())).is_err());
+        assert!(serde_json::to_value(accounting_entry(untyped)).is_err());
+    }
 
     #[test]
     fn opened_fact_requires_and_round_trips_its_cooldown() {
         let mut opening_json = serde_json::json!({
-            "action": "opened", "unit": "orders", "error_rate": 1.0, "failure_count": 3,
+            "action": "opened", "unit": "orders", "surface": "effect",
+            "effect_type": "payment.authorize", "error_rate": 1.0, "failure_count": 3,
             "trigger": "consecutive_failures", "observed_calls": 3,
             "cooldown_ms": 5_000
         });

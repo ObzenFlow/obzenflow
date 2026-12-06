@@ -568,11 +568,8 @@ impl StageResourcesBuilder {
 
     /// Build all resources for all stages
     pub async fn build(self) -> Result<StageResourcesSet, String> {
-        // Create shared message bus
         let message_bus = Arc::new(FsmMessageBus::new());
 
-        // Consume authoring recipes once. Every stage clone in this run shares
-        // one resolver verdict, while a subsequent build receives fresh cells.
         let effect_ports = self.effect_ports.into_run_registry();
 
         // Build backpressure registry once per flow (Phase 1: in-process).
@@ -588,10 +585,6 @@ impl StageResourcesBuilder {
         let liveness_snapshots = LivenessSnapshots::new();
         let reader_positions = ReaderPositions::new();
 
-        // FLOWIP-120r/120n: the one strategy-selection point, constructed once
-        // per flow and cloned per stage. Per-stage construction would fork the
-        // shared `ResumeState` and every frontier write would be lost.
-        //
         // FLOWIP-120u: the verb and the opened archive travel as separate
         // bootstrap fields, so an installed verb without an archive must fail
         // loud here rather than silently selecting Live.
@@ -1053,7 +1046,6 @@ pub struct StageResourcesSet {
     /// Resources for each stage
     pub stage_resources: HashMap<StageId, StageResources>,
 
-    /// Shared message bus
     pub message_bus: Arc<FsmMessageBus>,
 
     /// Flow-scoped logical feed plan derived by the DSL (FLOWIP-120b).
@@ -1071,7 +1063,7 @@ impl StageResourcesSet {
         self.stage_resources.remove(&stage_id)
     }
 
-    /// Get the shared message bus
+    /// `StageResourcesSet::message_bus` returns the message bus that each stage of the flow uses.
     pub fn message_bus(&self) -> &Arc<FsmMessageBus> {
         &self.message_bus
     }

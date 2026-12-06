@@ -173,7 +173,7 @@ fn expand_trait(args: &PortArgs, mut item: ItemTrait) -> TokenStream {
         )
     };
     item = thread_safe(stripped_trait(item));
-    let shared = shared_forwarding(&effects, &item);
+    let forwarding = arc_forwarding(&effects, &item);
     let errors = errors.into_iter().map(syn::Error::into_compile_error);
     let kind = if query_port {
         quote!(#effects::QueryKind)
@@ -201,7 +201,7 @@ fn expand_trait(args: &PortArgs, mut item: ItemTrait) -> TokenStream {
             }
         }
 
-        #shared
+        #forwarding
 
         #(#requests)*
 
@@ -209,7 +209,7 @@ fn expand_trait(args: &PortArgs, mut item: ItemTrait) -> TokenStream {
     }
 }
 
-fn shared_forwarding(effects: &TokenStream, item: &ItemTrait) -> TokenStream {
+fn arc_forwarding(effects: &TokenStream, item: &ItemTrait) -> TokenStream {
     let port = &item.ident;
     let methods = item.items.iter().filter_map(|member| match member {
         TraitItem::Fn(method) => Some(forwarded_method(&method.sig, &method.attrs)),
@@ -217,9 +217,9 @@ fn shared_forwarding(effects: &TokenStream, item: &ItemTrait) -> TokenStream {
     });
     quote! {
         #[#effects::__async_trait]
-        impl<ObzenflowShared> #port for ::std::sync::Arc<ObzenflowShared>
+        impl<ObzenflowInner> #port for ::std::sync::Arc<ObzenflowInner>
         where
-            ObzenflowShared: #port + ?Sized,
+            ObzenflowInner: #port + ?Sized,
         {
             #(#methods)*
         }
