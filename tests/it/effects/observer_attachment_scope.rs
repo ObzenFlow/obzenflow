@@ -197,7 +197,7 @@ struct MultiSurfaceFactory(Arc<MultiSurfaceObserver>);
 
 impl MiddlewareFactory for MultiSurfaceFactory {
     fn label(&self) -> &'static str {
-        "shared-label"
+        "observer-label"
     }
 
     fn override_key(&self) -> MiddlewareOverrideKey {
@@ -240,7 +240,7 @@ impl MiddlewareFactory for MultiSurfaceFactory {
 }
 
 #[tokio::test]
-async fn one_authored_observer_shares_quarantine_across_handler_effect_and_lifecycle() {
+async fn authored_observer_quarantine_spans_surfaces() {
     for fail_at in ["handler", "effect", "lifecycle"] {
         let broad_calls = Arc::new(Mutex::new(Vec::new()));
         let named_calls = Arc::new(Mutex::new(Vec::new()));
@@ -250,7 +250,7 @@ async fn one_authored_observer_shares_quarantine_across_handler_effect_and_lifec
             fail_at,
         }));
         let named = effect_observer(
-            "shared-label",
+            "observer-label",
             RecordsEffects {
                 calls: named_calls.clone(),
             },

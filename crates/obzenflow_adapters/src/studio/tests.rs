@@ -14,6 +14,7 @@ use obzenflow_core::event::provenance::ExecutionAccounting;
 use obzenflow_core::event::provenance::FlowContext;
 use obzenflow_core::event::types::WriterId;
 use obzenflow_core::event::{ChainEvent, ChainEventFactory, JournalEvent, SystemEvent};
+use obzenflow_core::metrics::ControlSurface;
 use obzenflow_core::FlowId;
 use obzenflow_core::{
     id::{JournalId, SystemId},
@@ -22,7 +23,7 @@ use obzenflow_core::{
 use serde_json::{json, Value};
 
 #[test]
-fn throughput_sse_and_prometheus_share_retained_values_without_capture_or_cursor_side_effects() {
+fn throughput_sse_matches_prometheus_retained_value() {
     use crate::monitoring::{projections::PrometheusProjection, MetricsReadModel};
     use obzenflow_core::event::context::StageType;
     use obzenflow_core::event::observability::{
@@ -225,6 +226,7 @@ fn middleware_rebuild_and_live_projection_use_supplied_time_and_preserve_revisio
         7,
         ExecutionPayload::RateLimiter(RateLimiterFact::ModeChange {
             unit: "worker".into(),
+            surface: ControlSurface::SourcePoll,
             mode_from: RateLimiterMode::Normal,
             mode_to: RateLimiterMode::Limiting,
             limit_rate: 10.0,
@@ -247,7 +249,7 @@ fn middleware_rebuild_and_live_projection_use_supplied_time_and_preserve_revisio
         serde_json::from_str::<Value>(&snapshot.data).unwrap(),
         json!({
             "timestamp_ms": 456, "flow_id": "flow", "flow_name": "demo", "vector_clock": envelope.envelope.provenance.journal.vector_clock,
-            "middleware": [{"stage_id": stage.to_string(), "stage_name": "worker", "unit": "worker", "rate_limiter": {"mode": "limiting", "revision": 7, "state_updated_at_ms": envelope.envelope.provenance.event.processing.event_time}}]
+            "middleware": [{"stage_id": stage.to_string(), "stage_name": "worker", "unit": "worker", "surface": "source_poll", "effect_type": "", "rate_limiter": {"mode": "limiting", "revision": 7, "state_updated_at_ms": envelope.envelope.provenance.event.processing.event_time}}]
         })
     );
     let running = fact(SystemPayload::PipelineLifecycle(
@@ -337,7 +339,8 @@ fn composite_breaker_facts_from_two_members_are_one_row() {
         flow_id: FlowId::new(),
         resume_generation: Default::default(),
     };
-    let summary = |stage: StageId, seq: u64, observed_at_ms: u64, successes: u32| {
+    let chat = ControlSurface::Effect("obzenflow.ai.chat_completion".into());
+    let summary = |stage: StageId, seq: u64, observed_at_ms: u64, requests: u32| {
         let mut packet = ObservabilityContext::new(CaptureStamp {
             capture_scope,
             observer: stage.into(),
@@ -349,27 +352,20 @@ fn composite_breaker_facts_from_two_members_are_one_row() {
             .records
             .push(ObservationRecord::CircuitBreakerSummary {
                 unit: "digest".into(),
-                effect_type: None,
+                surface: chat.clone(),
                 window_duration_s: 10,
-                requests_processed: u64::from(successes),
+                requests_processed: u64::from(requests),
                 requests_rejected: 0,
                 observed_state: CircuitState::Closed,
-                consecutive_failures: 0,
                 rejection_rate: 0.0,
-                successes_total: u64::from(successes),
-                failures_total: 0,
-                opened_total: 0,
-                time_in_closed_seconds: 10.0,
-                time_in_open_seconds: 0.0,
-                time_in_half_open_seconds: 0.0,
             });
         packet
             .records
             .push(ObservationRecord::RateLimiterUtilisation {
                 unit: "digest".into(),
-                effect_type: None,
-                utilization_percent: f64::from(successes),
-                events_in_window: u64::from(successes),
+                surface: chat.clone(),
+                utilization_percent: f64::from(requests),
+                events_in_window: u64::from(requests),
                 window_size_ms: 1_000,
             });
         packet
@@ -380,6 +376,7 @@ fn composite_breaker_facts_from_two_members_are_one_row() {
         10,
         ExecutionPayload::CircuitBreaker(CircuitBreakerFact::Opened {
             unit: "digest".into(),
+            surface: chat.clone(),
             cooldown_ms: 5_000,
             error_rate: 1.0,
             failure_count: 1,
@@ -396,6 +393,7 @@ fn composite_breaker_facts_from_two_members_are_one_row() {
         20,
         ExecutionPayload::CircuitBreaker(CircuitBreakerFact::Closed {
             unit: "digest".into(),
+            surface: chat.clone(),
             success_count: 1,
             recovery_duration_ms: 10,
         }),
@@ -404,22 +402,21 @@ fn composite_breaker_facts_from_two_members_are_one_row() {
 
     live.project(&running(map, "digest__map").into(), 1);
     live.project(&running(reduce, "digest__reduce").into(), 1);
-    live.project_measurements(summary(map, 1, 30, 5));
-    live.project_measurements(summary(reduce, 1, 40, 7));
-    live.project_measurements(summary(map, 2, 35, 6));
-    let snapshot = payload(&live.middleware_snapshot(50).unwrap());
-    let rows = snapshot["middleware"].as_array().unwrap();
-    assert_eq!(rows.len(), 1, "summaries from both members are one row");
-    assert_eq!(rows[0]["unit"], "digest");
-    assert_eq!(
-        rows[0]["circuit_breaker"]["successes_total"], 7,
-        "the latest summary wins, whichever member wrote it"
+    for (stage, seq, observed_at_ms, requests) in [(map, 1, 30, 5), (reduce, 1, 40, 7)] {
+        assert!(live
+            .project_measurements(summary(stage, seq, observed_at_ms, requests))
+            .is_empty());
+    }
+    assert!(
+        live.middleware_snapshot(50).is_none(),
+        "a window record makes no row"
     );
-    assert_eq!(rows[0]["rate_limiter"]["utilization_pct"], 7.0);
 
     let frames = live.project(&opened.into(), 100);
     let opening = payload(&frames[0]);
     assert_eq!(opening["unit"], "digest");
+    assert_eq!(opening["surface"], "effect");
+    assert_eq!(opening["effect_type"], "obzenflow.ai.chat_completion");
     assert_eq!(opening["stage_id"], map.to_string());
     assert_eq!(opening["state_to"], "open");
 
@@ -438,8 +435,12 @@ fn composite_breaker_facts_from_two_members_are_one_row() {
     assert_eq!(rows[0]["unit"], "digest");
     assert_eq!(rows[0]["stage_id"], reduce.to_string());
     assert_eq!(rows[0]["stage_name"], "digest__reduce");
+    assert_eq!(rows[0]["surface"], "effect");
+    assert_eq!(rows[0]["effect_type"], "obzenflow.ai.chat_completion");
     assert_eq!(rows[0]["circuit_breaker"]["state"], "closed");
-    assert_eq!(rows[0]["circuit_breaker"]["successes_total"], 7);
+    assert!(rows[0]["circuit_breaker"]
+        .get("requests_processed")
+        .is_none());
 }
 
 #[test]
@@ -815,21 +816,14 @@ fn middleware_transitions_and_snapshots_survive_every_replay_to_live_boundary() 
     };
     let factual =
         |revision, middleware| Input::Fact(Box::new(middleware_fact(stage, revision, middleware)));
-    let summary = |successes| ObservationRecord::CircuitBreakerSummary {
+    let summary = |requests_processed| ObservationRecord::CircuitBreakerSummary {
         unit: "worker".into(),
-        effect_type: None,
+        surface: ControlSurface::SourcePoll,
         window_duration_s: 5,
-        requests_processed: 20,
+        requests_processed,
         requests_rejected: 2,
         observed_state: CircuitState::Closed,
-        consecutive_failures: 0,
         rejection_rate: 0.1,
-        successes_total: successes,
-        failures_total: 2,
-        opened_total: 0,
-        time_in_closed_seconds: 5.0,
-        time_in_open_seconds: 0.0,
-        time_in_half_open_seconds: 0.0,
     };
     let tape = vec![
         measured(1, summary(18)),
@@ -837,6 +831,7 @@ fn middleware_transitions_and_snapshots_survive_every_replay_to_live_boundary() 
             7,
             ExecutionPayload::CircuitBreaker(CircuitBreakerFact::Opened {
                 unit: "worker".into(),
+                surface: ControlSurface::SourcePoll,
                 cooldown_ms: 5_000,
                 error_rate: 0.5,
                 failure_count: 2,
@@ -852,6 +847,7 @@ fn middleware_transitions_and_snapshots_survive_every_replay_to_live_boundary() 
             8,
             ExecutionPayload::CircuitBreaker(CircuitBreakerFact::HalfOpen {
                 unit: "worker".into(),
+                surface: ControlSurface::SourcePoll,
                 test_request_count: 1,
             }),
         ),
@@ -859,6 +855,7 @@ fn middleware_transitions_and_snapshots_survive_every_replay_to_live_boundary() 
             9,
             ExecutionPayload::CircuitBreaker(CircuitBreakerFact::Closed {
                 unit: "worker".into(),
+                surface: ControlSurface::SourcePoll,
                 success_count: 1,
                 recovery_duration_ms: 250,
             }),
@@ -867,7 +864,7 @@ fn middleware_transitions_and_snapshots_survive_every_replay_to_live_boundary() 
             1000,
             ObservationRecord::RateLimiterUtilisation {
                 unit: "worker".into(),
-                effect_type: None,
+                surface: ControlSurface::SourcePoll,
                 utilization_percent: 25.0,
                 events_in_window: 5,
                 window_size_ms: 1000,
@@ -877,6 +874,7 @@ fn middleware_transitions_and_snapshots_survive_every_replay_to_live_boundary() 
             7,
             ExecutionPayload::RateLimiter(RateLimiterFact::ModeChange {
                 unit: "worker".into(),
+                surface: ControlSurface::SourcePoll,
                 mode_from: RateLimiterMode::Normal,
                 mode_to: RateLimiterMode::Limiting,
                 limit_rate: 10.0,
@@ -886,7 +884,7 @@ fn middleware_transitions_and_snapshots_survive_every_replay_to_live_boundary() 
             1001,
             ObservationRecord::RateLimiterActivity {
                 unit: "worker".into(),
-                effect_type: None,
+                surface: ControlSurface::SourcePoll,
                 window_ms: 1000,
                 delayed_events: 3,
                 delay_ms_total: 60,
@@ -898,6 +896,7 @@ fn middleware_transitions_and_snapshots_survive_every_replay_to_live_boundary() 
             8,
             ExecutionPayload::RateLimiter(RateLimiterFact::ConfigChanged {
                 unit: "worker".into(),
+                surface: ControlSurface::SourcePoll,
                 old_rate: 10.0,
                 new_rate: 20.0,
             }),
@@ -924,11 +923,11 @@ fn middleware_transitions_and_snapshots_survive_every_replay_to_live_boundary() 
         frames.push(projected);
         snapshots.push(live.middleware_snapshot(456));
     }
-    assert!(
-        payload(snapshots[0].as_ref().unwrap())["middleware"][0]["circuit_breaker"]
-            .get("state")
-            .is_none()
-    );
+    assert!(snapshots[0].is_none(), "a window record makes no row");
+    assert!(frames
+        .iter()
+        .zip(&tape)
+        .all(|(frames, input)| !matches!(input, Input::Measurement(_)) || frames.is_empty()));
     assert!(payload(&frames[1][0]).get("state_from").is_none());
     assert_eq!(payload(&frames[1][0])["state_to"], "open");
     assert_eq!(payload(&frames[1][0])["context"]["cooldown_ms"], 5_000);
@@ -942,11 +941,13 @@ fn middleware_transitions_and_snapshots_survive_every_replay_to_live_boundary() 
     let cb = &final_snapshot["middleware"][0]["circuit_breaker"];
     assert_eq!(cb["state"], "closed");
     assert_eq!(cb["revision"], 9);
-    assert_eq!(cb["successes_total"], 19);
+    assert!(cb.get("totals_observed_at_ms").is_none());
     let rl = &final_snapshot["middleware"][0]["rate_limiter"];
     assert_eq!(rl["mode"], "limiting");
     assert_eq!(rl["revision"], 7);
-    assert_eq!(rl["utilization_pct"], 25.0);
+    assert!(rl.get("utilization_pct").is_none() && rl.get("window_observed_at_ms").is_none());
+    assert_eq!(final_snapshot["middleware"][0]["surface"], "source_poll");
+    assert_eq!(final_snapshot["middleware"][0]["effect_type"], "");
     for boundary in 0..=tape.len() {
         let mut resumed = empty.clone();
         for (index, input) in tape.iter().enumerate() {
@@ -980,6 +981,7 @@ fn middleware_transitions_and_snapshots_survive_every_replay_to_live_boundary() 
         10,
         ExecutionPayload::CircuitBreaker(CircuitBreakerFact::HalfOpen {
             unit: "worker".into(),
+            surface: ControlSurface::SourcePoll,
             test_request_count: 1,
         }),
     ) else {
@@ -1003,5 +1005,137 @@ fn middleware_transitions_and_snapshots_survive_every_replay_to_live_boundary() 
     let cb = &snapshot["middleware"][0]["circuit_breaker"];
     assert_eq!(cb["state"], "half_open");
     assert_eq!(cb["revision"], 10);
-    assert_eq!(cb["successes_total"], 19);
+    assert!(cb.get("requests_processed").is_none());
+}
+
+fn unit_packet(
+    stage: StageId,
+    records: Vec<obzenflow_core::event::observability::ObservationRecord>,
+) -> ObservabilityContext {
+    use obzenflow_core::event::observability::*;
+    let mut packet = ObservabilityContext::new(CaptureStamp {
+        capture_scope: CaptureScope {
+            flow_id: FlowId::new(),
+            resume_generation: Default::default(),
+        },
+        observer: stage.into(),
+        capture_seq: CaptureSeq(1),
+        capture_reason: CaptureReason::Record,
+        observed_at_ms: 1,
+    });
+    packet.records = records;
+    packet
+}
+
+#[test]
+fn unit_record_selected_emits_no_frame() {
+    use obzenflow_core::event::observability::*;
+    let stage = StageId::new();
+    let surface = ControlSurface::Effect("payment.authorize".into());
+    let mut projection = StudioProjection::new(vec![], ContractBoundaryAliases::default()).unwrap();
+    let frames = projection.project_measurements(unit_packet(
+        stage,
+        vec![
+            ObservationRecord::CircuitBreakerMeasurements(CircuitBreakerMeasurements {
+                unit: "authorize_payment".into(),
+                surface: surface.clone(),
+                capture: None,
+                requests_total: 4,
+                successes_total: 3,
+                failures_total: 1,
+                slow_total: 0,
+                rejections_total: 0,
+                opened_total: 0,
+                consecutive_failures: 1,
+                time_closed_seconds: 1.0,
+                time_open_seconds: 0.0,
+                time_half_open_seconds: 0.0,
+            }),
+            ObservationRecord::RateLimiterMeasurements(RateLimiterMeasurements {
+                unit: "authorize_payment".into(),
+                surface,
+                capture: None,
+                events_total: 4,
+                delayed_total: 1,
+                tokens_consumed_total: 4.0,
+                delay_seconds_total: 0.5,
+                bucket_tokens: 0.0,
+                bucket_capacity: 1.0,
+                utilization: 1.0,
+            }),
+        ],
+    ));
+    assert!(frames.is_empty());
+    assert!(projection.middleware_snapshot(1).is_none());
+}
+
+#[test]
+fn window_record_projected_emits_no_frame() {
+    use obzenflow_core::event::observability::*;
+    let stage = StageId::new();
+    let surface = ControlSurface::Effect("payment.authorize".into());
+    let mut projection = StudioProjection::new(vec![], ContractBoundaryAliases::default()).unwrap();
+    let frames = projection.project_measurements(unit_packet(
+        stage,
+        vec![
+            ObservationRecord::CircuitBreakerSummary {
+                unit: "authorize_payment".into(),
+                surface: surface.clone(),
+                window_duration_s: 10,
+                requests_processed: 12,
+                requests_rejected: 2,
+                observed_state: CircuitState::Closed,
+                rejection_rate: 2.0 / 14.0,
+            },
+            ObservationRecord::RateLimiterUtilisation {
+                unit: "authorize_payment".into(),
+                surface: surface.clone(),
+                utilization_percent: 80.0,
+                events_in_window: 4,
+                window_size_ms: 10_000,
+            },
+            ObservationRecord::RateLimiterActivity {
+                unit: "authorize_payment".into(),
+                surface,
+                window_ms: 1_000,
+                delayed_events: 3,
+                delay_ms_total: 2_100,
+                delay_ms_max: 830,
+                limit_rate: 1.0,
+            },
+        ],
+    ));
+    assert!(frames.is_empty());
+}
+
+#[test]
+fn delayed_fact_projected_emits_wait_started() {
+    let stage = StageId::new();
+    let envelope = middleware_fact(
+        stage,
+        3,
+        ExecutionPayload::RateLimiter(RateLimiterFact::Delayed {
+            unit: "worker".into(),
+            surface: ControlSurface::Effect("payment.authorize".into()),
+            delay_ms: 830,
+            current_rate: 1.2,
+            limit_rate: 1.0,
+        }),
+    );
+    let mut projection = StudioProjection::new(vec![], ContractBoundaryAliases::default()).unwrap();
+    let frames = projection.project(&envelope.clone().into(), 1);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].event.as_deref(), Some("middleware_lifecycle"));
+    assert_eq!(
+        frames[0].id.as_deref(),
+        Some(envelope.envelope.provenance.event.id.to_string().as_str())
+    );
+    let body = payload(&frames[0]);
+    assert_eq!(body["middleware"], "rate_limiter");
+    assert_eq!(body["event_type"], "wait_started");
+    assert_eq!(body["unit"], "worker");
+    assert_eq!(body["surface"], "effect");
+    assert_eq!(body["effect_type"], "payment.authorize");
+    assert_eq!(body["delay_ms"], 830);
+    assert_eq!(body["limit_rate"], 1.0);
 }

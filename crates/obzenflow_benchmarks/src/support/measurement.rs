@@ -2,8 +2,6 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! Shared measurement and work-census harness; no production behaviour.
-
 use super::{allocations, work::WorkScope};
 use serde_json::Value;
 use std::collections::BTreeMap;

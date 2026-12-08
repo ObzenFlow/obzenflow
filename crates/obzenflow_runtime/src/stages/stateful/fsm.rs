@@ -622,7 +622,6 @@ pub struct StatefulResources<H: UnifiedStatefulHandler> {
     /// Backpressure writer handle for this stage's journal (FLOWIP-086k).
     pub backpressure_writer: BackpressureWriter,
 
-    /// Declared outcome contract used by the shared output commit path.
     pub output_contract: OutcomeContract,
 
     /// Backpressure readers keyed by upstream stage ID (FLOWIP-086k).
@@ -725,7 +724,6 @@ impl<H: UnifiedStatefulHandler + Clone + Send + Sync + 'static> StatefulAction<H
                             contract_journal: ctx.data_journal.clone(),
                             config: ContractConfig::default(),
                             reader_stage: Some(ctx.stage_id),
-                            control_plane: ctx.instrumentation.control_plane().clone(),
                             cycle_guard_config: None,
                         })
                         .await

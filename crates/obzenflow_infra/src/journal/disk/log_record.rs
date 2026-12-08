@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! Logical handoff shared by all current-schema disk readers.
+//! `LogRecord` is the record type that each disk reader of the current schema returns.
 
 use obzenflow_core::event::journal_record::JournalRecord;
 use obzenflow_core::event::JournalEvent;

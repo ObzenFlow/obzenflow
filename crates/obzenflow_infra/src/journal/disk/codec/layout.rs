@@ -113,7 +113,6 @@ pub(super) enum Layout {
     Origin,
     Runtime,
     Accounting,
-    RetryAccounting,
     OutputCount,
     InputCount,
     Observation,
@@ -124,10 +123,6 @@ pub(super) enum Layout {
     Measurements,
     Timing,
     Window,
-    CircuitBreaker,
-    RateLimiter,
-    EffectCircuitBreaker,
-    EffectRateLimiter,
     Metrics,
     Sli,
 }
@@ -141,7 +136,6 @@ const EVENT_KINDS: &[&str] = &[
 ];
 const WRITER_KINDS: &[&str] = &["Stage", "System"];
 const CAPTURE_REASONS: &[&str] = &["record", "initial", "periodic", "final"];
-const CIRCUIT_STATES: &[&str] = &["closed", "open", "half_open"];
 
 impl Layout {
     pub(super) fn fields(self) -> &'static [Field] {
@@ -258,16 +252,7 @@ impl Layout {
                             "data_inputs_by_upstream_event_type",
                             K::List(&K::Struct(S::InputCount)),
                         ),
-                        field("retry", K::Struct(S::RetryAccounting)),
-                    ]
-                }
-            }
-            S::RetryAccounting => {
-                const {
-                    &[
-                        field("scheduled_total", K::Unsigned),
-                        field("calls_by_outcome", K::Value),
-                        field("backoff_ms_total", K::Unsigned),
+                        field("control_by_unit", K::List(&K::Value)),
                     ]
                 }
             }
@@ -355,16 +340,6 @@ impl Layout {
                         field("event_loops_total", K::Unsigned),
                         field("event_loops_with_work_total", K::Unsigned),
                         field("timing", K::Struct(S::Timing)),
-                        field("circuit_breaker", K::Struct(S::CircuitBreaker)),
-                        field("rate_limiter", K::Struct(S::RateLimiter)),
-                        field(
-                            "effect_circuit_breakers",
-                            K::List(&K::Struct(S::EffectCircuitBreaker)),
-                        ),
-                        field(
-                            "effect_rate_limiters",
-                            K::List(&K::Struct(S::EffectRateLimiter)),
-                        ),
                     ]
                 }
             }
@@ -387,64 +362,6 @@ impl Layout {
                     &[
                         field("started_at_ms", K::Unsigned),
                         field("ended_at_ms", K::Unsigned),
-                    ]
-                }
-            }
-            S::CircuitBreaker => {
-                const {
-                    &[
-                        field("observed_state", K::Enum(CIRCUIT_STATES)),
-                        field("requests_total", K::Unsigned),
-                        field("successes_total", K::Unsigned),
-                        field("failures_total", K::Unsigned),
-                        field("slow_total", K::Unsigned),
-                        field("rejections_total", K::Unsigned),
-                        field("opened_total", K::Unsigned),
-                        field("time_closed_seconds", K::Float),
-                        field("time_open_seconds", K::Float),
-                        field("time_half_open_seconds", K::Float),
-                    ]
-                }
-            }
-            S::RateLimiter => {
-                const {
-                    &[
-                        field("events_total", K::Unsigned),
-                        field("delayed_total", K::Unsigned),
-                        field("tokens_consumed_total", K::Float),
-                        field("delay_seconds_total", K::Float),
-                        field("bucket_tokens", K::Float),
-                        field("bucket_capacity", K::Float),
-                    ]
-                }
-            }
-            S::EffectCircuitBreaker => {
-                const {
-                    &[
-                        field("effect_type", K::Definition(D::Descriptor)),
-                        field("cb_requests_total", K::Unsigned),
-                        field("cb_successes_total", K::Unsigned),
-                        field("cb_failures_total", K::Unsigned),
-                        field("cb_slow_total", K::Unsigned),
-                        field("cb_rejections_total", K::Unsigned),
-                        field("cb_opened_total", K::Unsigned),
-                        field("cb_time_closed_seconds", K::Float),
-                        field("cb_time_open_seconds", K::Float),
-                        field("cb_time_half_open_seconds", K::Float),
-                        field("cb_state", K::Float),
-                    ]
-                }
-            }
-            S::EffectRateLimiter => {
-                const {
-                    &[
-                        field("effect_type", K::Definition(D::Descriptor)),
-                        field("rl_events_total", K::Unsigned),
-                        field("rl_delayed_total", K::Unsigned),
-                        field("rl_tokens_consumed_total", K::Float),
-                        field("rl_delay_seconds_total", K::Float),
-                        field("rl_bucket_tokens", K::Float),
-                        field("rl_bucket_capacity", K::Float),
                     ]
                 }
             }

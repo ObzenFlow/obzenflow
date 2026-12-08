@@ -543,17 +543,17 @@ fn row_middleware(
     Ok(middleware)
 }
 
-fn shared_middleware(
+fn authored_middleware(
     middleware: Vec<Box<dyn MiddlewareFactory>>,
 ) -> Vec<Arc<dyn MiddlewareFactory>> {
     middleware.into_iter().map(Arc::from).collect()
 }
 
 fn member_middleware(
-    shared: &[Arc<dyn MiddlewareFactory>],
+    authored: &[Arc<dyn MiddlewareFactory>],
     effect: &'static str,
 ) -> Vec<Box<dyn MiddlewareFactory>> {
-    shared
+    authored
         .iter()
         .filter(|factory| factory.effect_scope().is_none_or(|scope| scope == effect))
         .map(|factory| Box::new(Arc::clone(factory)) as Box<dyn MiddlewareFactory>)
@@ -865,7 +865,7 @@ where
         } else {
             vec![R::Effect::EFFECT_TYPE, S::Effect::EFFECT_TYPE]
         };
-        let middleware = shared_middleware(row_middleware(name, &effects, stage.middleware)?);
+        let middleware = authored_middleware(row_middleware(name, &effects, stage.middleware)?);
         let keying = keying(name, self.key, stage.build, stage.binding_source)?;
         let max_open_keys = keying.max_open_keys();
         let max_open_windows = NonZeroU64::new(max_open_keys.unwrap_or(DEFAULT_MAX_OPEN_KEYS))

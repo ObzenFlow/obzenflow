@@ -56,8 +56,6 @@ impl ConsoleConnections {
 
     pub(super) fn close(&self) {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        // Registration and closure share this latch: a racing accept can never
-        // install an open socket after this snapshot has been shut down.
         state.closing = true;
         for socket in state.sockets.values() {
             if let Err(error) = socket.shutdown(Shutdown::Both) {

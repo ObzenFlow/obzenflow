@@ -4,9 +4,11 @@
 
 use crate::middleware::MiddlewareContext;
 use async_trait::async_trait;
+use obzenflow_core::event::observability::ObservationRecorder;
 use obzenflow_core::event::{EffectFailureCode, EffectFailureSource, RetryDisposition};
 use obzenflow_core::ChainEvent;
 use obzenflow_runtime::effects::EffectError;
+use std::sync::Arc;
 
 /// Structured cause returned by a typed policy rejection so the effect
 /// boundary can record it under the protected effect cursor.
@@ -49,6 +51,10 @@ pub trait EffectPolicy: Send + Sync {
     /// Observation of how the attempt ended. Runs for every policy that
     /// admitted, regardless of which arm ended the attempt.
     fn observe(&self, attempt: &EffectAttemptOutcome<'_>, ctx: &mut MiddlewareContext);
+
+    /// `EffectPolicy::install_observation_recorder` gives the policy the observation recorder
+    /// of its stage. The policy offers the measurements of its unit to that recorder.
+    fn install_observation_recorder(&self, _recorder: Arc<dyn ObservationRecorder>) {}
 }
 
 /// Event-aware effect policy for controls that genuinely need parent-event
@@ -65,4 +71,8 @@ pub trait EventAwareEffectPolicy: Send + Sync {
         attempt: &EffectAttemptOutcome<'_>,
         ctx: &mut MiddlewareContext,
     );
+
+    /// `EventAwareEffectPolicy::install_observation_recorder` gives the policy the
+    /// observation recorder of its stage.
+    fn install_observation_recorder(&self, _recorder: Arc<dyn ObservationRecorder>) {}
 }

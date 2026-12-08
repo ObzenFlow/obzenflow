@@ -898,7 +898,7 @@ async fn placeholder_read_ends_input() {
 }
 
 #[tokio::test]
-async fn shared_cold_port_resolves_once() {
+async fn two_sources_cold_port_resolves_once() {
     let builds = Arc::new(AtomicUsize::new(0));
     let script = Script(Arc::new(vec![vec![Marker::Row], vec![Marker::Row]]));
     let counted = builds.clone();
@@ -914,7 +914,7 @@ async fn shared_cold_port_resolves_once() {
     let ports = EffectPortRegistry::collect_from_declarations(
         left_declarations.iter().chain(right_declarations.iter()),
     )
-    .expect("one shared port registers once");
+    .expect("one port of two sources registers once");
     let runtime = |declarations: Vec<EffectDeclaration>| {
         declarations
             .iter()

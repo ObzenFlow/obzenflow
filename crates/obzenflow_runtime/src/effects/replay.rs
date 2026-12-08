@@ -466,10 +466,6 @@ pub(super) fn is_routable_output_fact(
     }
 }
 
-/// FLOWIP-120a: decode a committed or recorded effect outcome into the effect's
-/// typed output. Replay and the live transactional commit share this one decode
-/// path, so a live transactional return value is byte-identical to what a replay
-/// reconstructs from the same record.
 pub(super) fn decode_effect_outcome<T>(outcome: &EffectOutcomePayload) -> Result<T, EffectError>
 where
     T: DeserializeOwned,

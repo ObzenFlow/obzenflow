@@ -12,6 +12,7 @@ use crate::stages::common::supervision::catch_up::{CatchUpDisposition, CatchUpEv
 use obzenflow_core::event::payloads::effect_payload::{
     CallKind, CAPTURE_EFFECT_TYPE, SETTLEMENT_EFFECT_TYPE,
 };
+use obzenflow_core::metrics::ControlSurface;
 use obzenflow_core::MiddlewareExecutionScope;
 pub(super) use sink_group::SinkGroup;
 
@@ -157,6 +158,7 @@ impl AffineStart {
             output_contract: None,
             backpressure_writer: Some(&self.backpressure_writer),
             observer_scope: MiddlewareExecutionScope::LiveEffectBoundary,
+            recovery_unit: None,
         };
         crate::supervised_base::publication::with_snapshot(
             self.causal.clone(),
@@ -498,6 +500,18 @@ pub(crate) struct EffectsCore {
 }
 
 impl EffectsCore {
+    fn recovery_unit(&self, effect_type: &EffectType) -> ControlSurface {
+        let delivery =
+            self.ctx.stage.flow_context.as_ref().is_some_and(|flow| {
+                flow.stage_type == obzenflow_core::event::context::StageType::Sink
+            });
+        if delivery {
+            ControlSurface::SinkDelivery(effect_type.clone())
+        } else {
+            ControlSurface::Effect(effect_type.clone())
+        }
+    }
+
     pub(crate) fn new(ctx: EffectInvocationContext) -> Self {
         Self {
             causal: crate::supervised_base::publication::capture(),
@@ -1346,6 +1360,7 @@ impl EffectsCore {
             output_contract: Some(&self.ctx.stage.output_contract),
             backpressure_writer: Some(&self.ctx.backpressure_writer),
             observer_scope: MiddlewareExecutionScope::LiveEffectBoundary,
+            recovery_unit: None,
         };
         crate::supervised_base::publication::with_snapshot(
             self.causal.clone(),
@@ -1604,8 +1619,14 @@ impl EffectsCore {
                     ));
                 }
                 for (wait, rows) in &selected.progress_batches {
-                    self.commit_replayed_progress_group(&cursor, *wait, rows.clone(), &selected)
-                        .await?;
+                    self.commit_replayed_progress_group(
+                        &cursor,
+                        *wait,
+                        rows.clone(),
+                        &selected,
+                        &self.recovery_unit(&EffectType::from(E::EFFECT_TYPE)),
+                    )
+                    .await?;
                 }
                 return self
                     .recorded_outcome(E::OutcomeSemantics::decode_success(&[&record]))
@@ -1684,6 +1705,7 @@ impl EffectsCore {
                                     *wait,
                                     rows.clone(),
                                     &selected,
+                                    &self.recovery_unit(&EffectType::from(E::EFFECT_TYPE)),
                                 )
                                 .await?;
                             }
@@ -1705,6 +1727,7 @@ impl EffectsCore {
                                 attempt,
                                 Duration::ZERO,
                                 RowLineage::Reproduced(None),
+                                &ControlSurface::SourcePoll,
                             )
                             .await?;
                             return output_result.map(SelectedCall::Reproduced);
@@ -1725,6 +1748,7 @@ impl EffectsCore {
                                 *wait,
                                 rows.clone(),
                                 &selected,
+                                &self.recovery_unit(&EffectType::from(E::EFFECT_TYPE)),
                             )
                             .await?;
                         }
@@ -2055,7 +2079,11 @@ impl EffectsCore {
         let outcome_slot: ExecutedOutcomeSlot<E::Outcome> = Arc::new(Mutex::new(None));
         let failure_slot = Arc::new(Mutex::new(None::<(EffectError, EffectObservation)>));
         let started = Arc::new(AtomicBool::new(false));
-        let (input_holds, progress) = self.effect_recovery(&cursor, committed_waits);
+        let (input_holds, progress) = self.effect_recovery(
+            &cursor,
+            committed_waits,
+            self.recovery_unit(&EffectType::from(E::EFFECT_TYPE)),
+        );
         let operation = {
             let started = started.clone();
             let slot = outcome_slot.clone();
@@ -2255,7 +2283,11 @@ impl EffectsCore {
         let outcome_slot: ExecutedOutcomeSlot<E::Outcome> = Arc::new(Mutex::new(None));
         let failure_slot = Arc::new(Mutex::new(None::<(EffectError, EffectObservation)>));
         let committed_start = Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let (input_holds, progress) = self.effect_recovery(&cursor, committed_waits);
+        let (input_holds, progress) = self.effect_recovery(
+            &cursor,
+            committed_waits,
+            self.recovery_unit(&EffectType::from(E::EFFECT_TYPE)),
+        );
         let operation = {
             let slot = outcome_slot.clone();
             let failure = failure_slot.clone();
@@ -2475,6 +2507,7 @@ impl EffectsCore {
             output_contract: None,
             backpressure_writer: Some(&self.ctx.backpressure_writer),
             observer_scope: MiddlewareExecutionScope::LiveEffectBoundary,
+            recovery_unit: None,
         };
         match crate::supervised_base::publication::with_snapshot(
             self.causal.clone(),
@@ -2510,6 +2543,7 @@ impl EffectsCore {
         attempt: EffectAttemptOrdinal,
         control_events: Vec<ChainEvent>,
     ) -> Result<(), EffectError> {
+        let unit = self.recovery_unit(&descriptor.effect_type);
         let facts = match success {
             PreparedEffectSuccess::DomainFacts(facts) => facts,
             PreparedEffectSuccess::RecordedReply(output) => {
@@ -2548,6 +2582,7 @@ impl EffectsCore {
                         }],
                         control_events,
                         RowLineage::Live,
+                        &unit,
                     )
                     .await;
             }
@@ -2588,7 +2623,7 @@ impl EffectsCore {
                 intent: StageAppendIntent::NormalStageData,
             })
             .collect();
-        self.commit_terminal_group(&cursor, entries, control_events, RowLineage::Live)
+        self.commit_terminal_group(&cursor, entries, control_events, RowLineage::Live, &unit)
             .await?;
         self.routed_output_fact_count = self
             .routed_output_fact_count
@@ -2607,6 +2642,7 @@ impl EffectsCore {
         attempt: EffectAttemptOrdinal,
         mut control_events: Vec<ChainEvent>,
     ) -> Result<(), EffectError> {
+        let unit = self.recovery_unit(&descriptor.effect_type);
         let (observation, error) = observed_failure;
         error.ensure_recordable_failure()?;
         if matches!(error, EffectError::EffectTargetInvariantViolation { .. }) {
@@ -2618,6 +2654,7 @@ impl EffectsCore {
                 preterminal,
                 MiddlewareExecutionScope::LiveEffectBoundary,
                 RowLineage::Live,
+                &unit,
             )
             .await?;
             control_events = terminal;
@@ -2662,6 +2699,7 @@ impl EffectsCore {
             }],
             control_events,
             RowLineage::Live,
+            &unit,
         )
         .await
     }
@@ -2679,6 +2717,7 @@ impl EffectsCore {
             reason,
             control_events,
         } = abandonment;
+        let unit = self.recovery_unit(&descriptor.effect_type);
         let error = EffectError::RecoveryAbandoned {
             last_started_attempt: highest_started_attempt,
             failure_source: reason.cause.source.clone(),
@@ -2752,6 +2791,7 @@ impl EffectsCore {
             ],
             control_events,
             RowLineage::Live,
+            &unit,
         )
         .await?;
         Err(error)
@@ -2817,8 +2857,14 @@ impl EffectsCore {
             request: self.query_request.clone(),
         };
         let delay = err.retry_after().unwrap_or_default();
-        self.commit_query_attempt_group(record, attempt, delay, RowLineage::Live)
-            .await
+        self.commit_query_attempt_group(
+            record,
+            attempt,
+            delay,
+            RowLineage::Live,
+            &ControlSurface::SourcePoll,
+        )
+        .await
     }
 
     async fn commit_query_attempt_group(
@@ -2827,6 +2873,7 @@ impl EffectsCore {
         attempt: EffectAttemptOrdinal,
         delay: Duration,
         lineage: RowLineage<'_>,
+        unit: &ControlSurface,
     ) -> Result<(), EffectError> {
         let observer_scope = match lineage {
             RowLineage::Live => MiddlewareExecutionScope::LiveEffectBoundary,
@@ -2874,6 +2921,7 @@ impl EffectsCore {
             output_contract: None,
             backpressure_writer: Some(&self.ctx.backpressure_writer),
             observer_scope,
+            recovery_unit: Some(unit),
         };
         if let Err(error) = crate::supervised_base::publication::with_snapshot(
             self.causal.clone(),
@@ -2900,6 +2948,7 @@ impl EffectsCore {
         err: &EffectError,
         control_events: Vec<ChainEvent>,
     ) -> Result<(), EffectError> {
+        let unit = self.recovery_unit(&descriptor.effect_type);
         err.ensure_recordable_failure()?;
         let record = EffectRecord {
             observation,
@@ -2933,6 +2982,7 @@ impl EffectsCore {
             }],
             control_events,
             RowLineage::Live,
+            &unit,
         )
         .await?;
         Ok(())
@@ -2946,6 +2996,7 @@ impl EffectsCore {
         reason: EffectAbortReason,
         control_events: Vec<ChainEvent>,
     ) -> Result<T, EffectError> {
+        let unit = self.recovery_unit(&descriptor.effect_type);
         let err = EffectError::BoundaryRejected {
             rejected_by: reason.cause.source.clone(),
             code: reason.cause.code.clone(),
@@ -2984,6 +3035,7 @@ impl EffectsCore {
             }],
             control_events,
             RowLineage::Live,
+            &unit,
         )
         .await?;
         Err(err)
@@ -3275,8 +3327,13 @@ impl EffectsCore {
                     .take();
                 if let Some((port_result, outcome)) = settled {
                     if let Some(prepared) = outcome.as_ref() {
-                        self.commit_deferred_transactional_outcome(&cursor, prepared, Vec::new())
-                            .await?;
+                        self.commit_deferred_transactional_outcome(
+                            &cursor,
+                            prepared,
+                            Vec::new(),
+                            &self.recovery_unit(&EffectType::from(E::EFFECT_TYPE)),
+                        )
+                        .await?;
                     }
                     let result =
                         self.settle_transactional::<E>(output_ordinal, port_result, outcome);
@@ -3347,8 +3404,13 @@ impl EffectsCore {
                     self.observe_effect_result(E::EFFECT_TYPE, &result);
                     return result;
                 };
-                self.commit_deferred_transactional_outcome(&cursor, prepared, control_events)
-                    .await?;
+                self.commit_deferred_transactional_outcome(
+                    &cursor,
+                    prepared,
+                    control_events,
+                    &self.recovery_unit(&EffectType::from(E::EFFECT_TYPE)),
+                )
+                .await?;
                 let result = self.settle_transactional::<E>(output_ordinal, port_result, outcome);
                 self.observe_effect_result(E::EFFECT_TYPE, &result);
                 result
@@ -3377,6 +3439,7 @@ impl EffectsCore {
         cursor: &EffectCursor,
         outcome: &PreparedEffectOutcome<T>,
         control_events: Vec<ChainEvent>,
+        unit: &ControlSurface,
     ) -> Result<(), EffectError>
     where
         T: Clone + Send + Sync + 'static,
@@ -3435,7 +3498,7 @@ impl EffectsCore {
                 }]
             }
         };
-        self.commit_terminal_group(cursor, entries, control_events, RowLineage::Live)
+        self.commit_terminal_group(cursor, entries, control_events, RowLineage::Live, unit)
             .await
     }
 
@@ -3632,9 +3695,11 @@ impl EffectsCore {
         &self,
         cursor: &EffectCursor,
         committed_waits: u32,
+        unit: ControlSurface,
     ) -> (InputHolds, EffectProgress) {
         let holds = self.input_holds();
         let progress = EffectProgress::journal(ProgressJournal {
+            unit,
             cursor: cursor.clone(),
             committed_waits: std::sync::atomic::AtomicU32::new(committed_waits),
             data_journal: self.ctx.stage.data_journal.clone(),
@@ -3757,6 +3822,7 @@ impl EffectsCore {
         origin: Option<EffectFactOrigin>,
         control_events: Vec<ChainEvent>,
     ) -> Result<(), EffectError> {
+        let unit = self.recovery_unit(&descriptor.effect_type);
         match success {
             PreparedEffectSuccess::DomainFacts(facts) => {
                 self.append_success_facts_with_control_events(
@@ -3796,6 +3862,7 @@ impl EffectsCore {
                     }],
                     control_events,
                     RowLineage::Live,
+                    &unit,
                 )
                 .await
             }
@@ -3847,6 +3914,7 @@ impl EffectsCore {
                     output_contract: Some(&self.ctx.stage.output_contract),
                     backpressure_writer: Some(&self.ctx.backpressure_writer),
                     observer_scope: MiddlewareExecutionScope::LiveEffectBoundary,
+                    recovery_unit: None,
                 },
                 &self.ctx.parent,
                 events,
@@ -3870,6 +3938,7 @@ impl EffectsCore {
         origin: Option<EffectFactOrigin>,
         control_events: Vec<ChainEvent>,
     ) -> Result<(), EffectError> {
+        let unit = self.recovery_unit(&descriptor.effect_type);
         if facts.is_empty() {
             return Err(EffectError::Execution(
                 "effect success output must author at least one fact".to_string(),
@@ -3906,8 +3975,14 @@ impl EffectsCore {
                 intent: StageAppendIntent::NormalStageData,
             })
             .collect();
-        self.commit_terminal_group(&cursor, outcome_entries, control_events, RowLineage::Live)
-            .await?;
+        self.commit_terminal_group(
+            &cursor,
+            outcome_entries,
+            control_events,
+            RowLineage::Live,
+            &unit,
+        )
+        .await?;
         self.routed_output_fact_count = self
             .routed_output_fact_count
             .checked_add(routed_fact_count)
@@ -3922,6 +3997,7 @@ impl EffectsCore {
         outcome_entries: Vec<AtomicCommitEntry>,
         control_events: Vec<ChainEvent>,
         lineage: RowLineage<'_>,
+        unit: &ControlSurface,
     ) -> Result<(), EffectError> {
         let mut entries: Vec<AtomicCommitEntry> = control_events
             .into_iter()
@@ -3949,6 +4025,7 @@ impl EffectsCore {
             output_contract: Some(&self.ctx.stage.output_contract),
             backpressure_writer: Some(&self.ctx.backpressure_writer),
             observer_scope: MiddlewareExecutionScope::LiveEffectBoundary,
+            recovery_unit: Some(unit),
         };
         match crate::supervised_base::publication::with_snapshot(
             self.causal.clone(),
@@ -3987,6 +4064,7 @@ impl EffectsCore {
         control_events: Vec<ChainEvent>,
         observer_scope: obzenflow_core::MiddlewareExecutionScope,
         lineage: RowLineage<'_>,
+        unit: &ControlSurface,
     ) -> Result<(), EffectError> {
         if control_events.is_empty() {
             return Ok(());
@@ -4017,6 +4095,7 @@ impl EffectsCore {
             output_contract: None,
             backpressure_writer: Some(&self.ctx.backpressure_writer),
             observer_scope,
+            recovery_unit: Some(unit),
         };
         if let Err(error) = crate::supervised_base::publication::with_snapshot(
             self.causal.clone(),
@@ -4040,6 +4119,7 @@ impl EffectsCore {
         wait: u32,
         rows: Vec<ChainEvent>,
         history: &EffectCursorHistory,
+        unit: &ControlSurface,
     ) -> Result<(), EffectError> {
         let group_id = effect_recovery_progress_group_id(cursor, wait);
         if rows.iter().any(|event| {
@@ -4088,6 +4168,7 @@ impl EffectsCore {
             output_contract: None,
             backpressure_writer: Some(&self.ctx.backpressure_writer),
             observer_scope: MiddlewareExecutionScope::StrictReplayHandler,
+            recovery_unit: Some(unit),
         };
         if let Err(error) = crate::supervised_base::publication::with_snapshot(
             self.causal.clone(),
@@ -4111,6 +4192,7 @@ impl EffectsCore {
         history: &EffectCursorHistory,
         descriptor: EffectDescriptor,
     ) -> Result<(), EffectError> {
+        let unit = self.recovery_unit(&descriptor.effect_type);
         for started in &history.attempts {
             let mut event = build_effect_attempt_started_event(
                 self.ctx.stage.writer_id,
@@ -4142,6 +4224,7 @@ impl EffectsCore {
                     control_events.to_vec(),
                     MiddlewareExecutionScope::StrictReplayHandler,
                     RowLineage::Reproduced(Some(history)),
+                    &unit,
                 )
                 .await?;
             }
@@ -4157,10 +4240,11 @@ impl EffectsCore {
         descriptor: EffectDescriptor,
         materialization: EffectRecordMaterialization,
     ) -> Result<(), EffectError> {
+        let unit = self.recovery_unit(&descriptor.effect_type);
         self.append_replayed_prefix(&cursor, history, descriptor.clone())
             .await?;
         for (wait, rows) in &history.progress_batches {
-            self.commit_replayed_progress_group(&cursor, *wait, rows.clone(), history)
+            self.commit_replayed_progress_group(&cursor, *wait, rows.clone(), history, &unit)
                 .await?;
         }
 
@@ -4286,6 +4370,7 @@ impl EffectsCore {
             entries,
             terminal_control_events,
             RowLineage::Reproduced(Some(history)),
+            &unit,
         )
         .await?;
         self.routed_output_fact_count = self

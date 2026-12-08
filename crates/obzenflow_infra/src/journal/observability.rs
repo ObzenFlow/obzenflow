@@ -239,7 +239,7 @@ pub(crate) mod tests {
             .unwrap();
         assert!(
             denied.envelope.observability.is_none(),
-            "shared handle cannot bypass the journal gate"
+            "a cloned handle cannot bypass the journal gate"
         );
         assert_eq!(
             serde_json::to_value(&selected.payload).unwrap(),
@@ -376,7 +376,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn sparse_memory_journals_share_only_their_own_allowance() {
+    async fn sparse_memory_journal_gate_conforms() {
         let stage = StageId::new();
         conformance(
             Arc::new(MemoryJournal::with_owner(JournalOwner::stage(stage))),
@@ -387,7 +387,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn sparse_disk_journals_share_only_their_own_allowance() {
+    async fn sparse_disk_journal_gate_conforms() {
         let directory = tempfile::tempdir().unwrap();
         let stage = StageId::new();
         conformance(

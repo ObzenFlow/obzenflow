@@ -8,7 +8,7 @@
 //! namespace (`cursor.recorded_flow_id`, FLOWIP-120b): a live run mints in
 //! its own flow id's namespace, and every replay generation inherits
 //! generation zero's. Identity equality is therefore meaningful exactly when
-//! the two runs share a replay lineage.
+//! the two runs belong to one replay lineage.
 //!
 //! The candidate manifest's `replay` block is the fast first check that a
 //! lineage is asserted. The authoritative proof is namespace equality read

@@ -273,8 +273,6 @@ fn test(flags: &[String]) -> Result<()> {
     run_validation(&root, &artifacts, &invocation_id, &source.content_sha256)
 }
 
-/// Private subprocess entry shared by native validation and the ordinary
-/// PostgreSQL command. It owns evidence; the service owner still owns cleanup.
 pub(crate) fn run_validation(
     root: &Path,
     artifacts: &Path,

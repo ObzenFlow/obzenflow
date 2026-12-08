@@ -68,8 +68,6 @@ impl Allocator {
     }
 }
 
-/// Match only the stable structured cause shared by a live boundary rejection
-/// and its strict-replay `RecordedFailure` form.
 pub(crate) fn is_reserve_policy_rejection(error: &EffectError) -> bool {
     error.failure_cause().is_some_and(|cause| {
         cause.source.as_str() == "circuit_breaker"

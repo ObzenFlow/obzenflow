@@ -2,8 +2,6 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! Shared pipeline contexts, controlled journals, stages and runner fixtures.
-
 use crate::id_conversions::StageIdExt;
 use crate::metrics::observations::ObservationRegistry;
 use crate::pipeline::fsm::{PipelineContext, PipelineFsmEvent, PipelineFsmState};

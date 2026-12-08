@@ -60,7 +60,6 @@ pub trait StatefulHandler: Send + Sync {
     /// default ignores it.
     fn install_lineage_policy(&mut self, _policy: obzenflow_core::config::LineagePolicy) {}
 
-    /// Installed once by the runtime before the handler is shared.
     fn install_writer_id(&mut self, _writer_id: WriterId) {}
     fn install_observation_recorder(&mut self, _recorder: Arc<dyn ObservationRecorder>) {}
 
@@ -164,7 +163,6 @@ pub trait UnifiedStatefulHandler: Send + Sync {
     /// FLOWIP-010 §7: forwarded to the wrapped handler at stage build.
     fn install_lineage_policy(&mut self, _policy: obzenflow_core::config::LineagePolicy) {}
 
-    /// Installed once by the runtime before the handler is shared.
     fn install_writer_id(&mut self, _writer_id: WriterId) {}
     fn install_observation_recorder(&mut self, _recorder: Arc<dyn ObservationRecorder>) {}
 

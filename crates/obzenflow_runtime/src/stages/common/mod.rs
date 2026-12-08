@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! Common components shared across all stage types
+//! This module contains the components that all stage types use.
 
 pub(crate) mod backpressure_activity_pulse;
 pub mod control_strategies;

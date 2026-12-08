@@ -258,8 +258,8 @@ impl LogLevel {
 ///
 /// **Prefer `FlowApplication::run()` with `#[tokio::main]` for most use cases.** The builder
 /// is needed for an owned runtime, web endpoints, presentation or flow handle hooks.
-/// All launch paths accept shared CLI/TOML diagnostics settings. If you only need
-/// a log level, set the `RUST_LOG` environment variable instead.
+/// `FlowApplication::run` and the builder read the same diagnostics settings from the
+/// command line and from TOML. To set only a log level, use the `RUST_LOG` environment variable.
 ///
 /// # Example
 /// ```ignore
@@ -366,8 +366,8 @@ impl FlowApplicationBuilder {
 
     /// Register a managed web surface to be hosted by FlowApplication when running with `--server`.
     ///
-    /// This is the preferred extension point for HTTP-facing capabilities that should share
-    /// `FlowApplication` lifecycle, readiness wiring, and shutdown behaviour by default.
+    /// Use this method for an HTTP capability that follows the lifecycle, readiness and
+    /// shutdown of `FlowApplication`.
     pub fn with_web_surface(mut self, surface: WebSurfaceAttachment) -> Self {
         self.web_surfaces.push(surface);
         self
@@ -1048,6 +1048,10 @@ impl FlowApplication {
                             .await;
                         break 'run (result, Some(flow_name.clone()), run_state, None);
                     }
+                    crate::web::endpoints::event_ingestion::install_ingress_recorder(
+                        &slot,
+                        &flow_handle,
+                    );
                 }
                 for endpoint in endpoints {
                     all_extra_endpoints.push(label_endpoint(&surface_name, endpoint));
@@ -1492,6 +1496,15 @@ impl FlowApplication {
                             .edge_idle_seconds
                             .insert((edge.upstream, edge.reader), edge.idle_ms.0 as f64 / 1000.0);
                     }
+                }
+            });
+            liveness_snapshots.with_finished(|finished| {
+                for (stage_id, seconds) in finished {
+                    snapshot
+                        .liveness_metrics
+                        .stage_activity_seconds
+                        .entry(*stage_id)
+                        .or_insert(*seconds);
                 }
             });
         }

@@ -51,10 +51,12 @@ impl MetricsSnapshotExporter for RecordingSnapshots {
 }
 
 #[test]
-fn topology_retry_attachment_seeds_stage() {
+fn retry_attachment_topology_seeds_unit() {
+    use crate::metrics::control_fold::SeededUnits;
     use crate::metrics::MetricsStore;
-    use crate::pipeline::metrics::retry_stages;
+    use crate::pipeline::metrics::control_units;
     use obzenflow_core::event::provenance::RetryAccounting;
+    use obzenflow_core::metrics::{ControlSurface, ControlUnit, ControlUnitOwner};
     use obzenflow_topology::{
         MiddlewareAttachmentInfo, MiddlewareAttachmentKey, MiddlewareAuthoredSite,
         MiddlewareDetailsInfo, MiddlewareInfo, MiddlewareOperation,
@@ -100,15 +102,28 @@ fn topology_retry_attachment_seeds_stage() {
         .map(|id| StageId::from_topology_id(*id))
         .collect();
 
-    let mut store = MetricsStore::default();
-    store.seed_retry_stages(retry_stages(&topology));
-
+    let unit = |stage: StageId| {
+        ControlUnit::new(
+            ControlUnitOwner::Stage(stage),
+            ControlSurface::Effect("payment.authorize".into()),
+        )
+    };
+    let units = control_units(&topology);
     assert_eq!(
-        store.stage_metrics[&stages[0]].retry,
-        Some(RetryAccounting::default())
+        units,
+        SeededUnits {
+            breakers: [unit(stages[1])].into(),
+            limiters: Default::default(),
+            retries: [unit(stages[0])].into(),
+        }
     );
-    assert!(!store.stage_metrics.contains_key(&stages[1]));
-    assert!(!store.stage_metrics.contains_key(&stages[2]));
+
+    let mut store = MetricsStore::default();
+    store.seed_control_units(units);
+    assert_eq!(
+        store.retry_by_unit(&store.control_counts_by_unit()),
+        HashMap::from([(unit(stages[0]), RetryAccounting::default())])
+    );
 }
 
 #[test]
@@ -116,8 +131,8 @@ fn composite_member_retries_sum_into_unit() {
     use crate::metrics::MetricsStore;
     use crate::pipeline::metrics::composite_members;
     use obzenflow_core::event::payloads::execution_payload::RetryStopReason;
-    use obzenflow_core::event::provenance::{RetryAccounting, RetryCallOutcome};
-    use obzenflow_core::metrics::ControlUnit;
+    use obzenflow_core::event::provenance::{ControlAccounting, RetryAccounting, RetryCallOutcome};
+    use obzenflow_core::metrics::{ControlSurface, ControlUnit, ControlUnitOwner};
     use obzenflow_topology::StageSubgraphMembership;
 
     let ids: Vec<_> = (1_u128..=3)
@@ -160,19 +175,28 @@ fn composite_member_retries_sum_into_unit() {
         composite_members: composite_members(&topology),
         ..MetricsStore::default()
     };
-    for (stage, accounting) in [
-        (map, retry(2, gave_up, 500)),
-        (reduce, retry(1, RetryCallOutcome::Succeeded, 250)),
-        (other, retry(1, RetryCallOutcome::Succeeded, 250)),
+    let chat = ControlSurface::Effect("obzenflow.ai.chat_completion".into());
+    let payment = ControlSurface::Effect("payment.authorize".into());
+    for (stage, surface, accounting) in [
+        (map, &chat, retry(2, gave_up, 500)),
+        (reduce, &chat, retry(1, RetryCallOutcome::Succeeded, 250)),
+        (other, &payment, retry(1, RetryCallOutcome::Succeeded, 250)),
     ] {
-        store.stage_metrics.entry(stage).or_default().retry = Some(accounting);
+        let mut counts = ControlAccounting::new(surface.clone());
+        counts.retry = accounting;
+        store
+            .stage_metrics
+            .entry(stage)
+            .or_default()
+            .control_by_unit
+            .insert(surface.clone(), counts);
     }
 
     assert_eq!(
-        store.retry_by_unit(),
+        store.retry_by_unit(&store.control_counts_by_unit()),
         HashMap::from([
             (
-                ControlUnit::Composite("digest".into()),
+                ControlUnit::new(ControlUnitOwner::Composite("digest".into()), chat.clone()),
                 RetryAccounting {
                     scheduled_total: 3,
                     calls_by_outcome: [(RetryCallOutcome::Succeeded, 1), (gave_up, 1)].into(),
@@ -180,7 +204,7 @@ fn composite_member_retries_sum_into_unit() {
                 },
             ),
             (
-                ControlUnit::Stage(other),
+                ControlUnit::new(ControlUnitOwner::Stage(other), payment),
                 retry(1, RetryCallOutcome::Succeeded, 250)
             ),
         ])

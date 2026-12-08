@@ -22,8 +22,6 @@ use obzenflow_runtime::run_context::FlowBuildContext;
 #[cfg(feature = "test-support")]
 use std::sync::Arc;
 
-/// Validate shared hosted ownership before any factory, connector, or journal
-/// can materialize. The final write-once fill remains the race-safety guard.
 fn validate_hosted_ingress_bindings<'a>(
     bindings: impl IntoIterator<
         Item = (
@@ -1543,7 +1541,7 @@ where
 
         // Flow-scoped control middleware aggregator (FLOWIP-059a-3).
         let control_middleware = std::sync::Arc::new(
-            obzenflow_adapters::middleware::control::ControlMiddlewareAggregator::new(),
+            obzenflow_adapters::middleware::control::ControlPolicies::new(),
         );
 
 
@@ -1830,7 +1828,7 @@ mod hosted_ownership_tests {
         let first = HostedIngressBindingSlot::new("orders");
         let second = HostedIngressBindingSlot::new("orders");
         validate_hosted_ingress_bindings([("first", &first), ("second", &second)])
-            .expect("ownership follows shared cells, not matching key strings");
+            .expect("ownership follows cell identity, not matching key strings");
         assert!(!first.is_filled());
         assert!(!second.is_filled());
     }

@@ -17,13 +17,15 @@
 //! across the architectural boundary.
 
 use super::control::circuit_breaker::CircuitBreakerMiddleware;
+use super::control::policies::PendingControlRegistration;
 use super::control::policy::{
     EffectPolicy, EffectPolicyAttachment, EventAwareEffectPolicy, SourcePolicy,
 };
-use super::control::provider::PendingControlRegistration;
-use super::control::{ControlMiddlewareAggregator, RateLimiterMiddleware};
+use super::control::{ControlPolicies, RateLimiterMiddleware};
 use obzenflow_core::event::context::StageType;
+use obzenflow_core::event::EffectType;
 use obzenflow_core::ingress::{IngressBoundaryMiddleware, IngressKey};
+use obzenflow_core::metrics::{ControlSurface, ControlUnit, ControlUnitOwner};
 use obzenflow_core::{StageId, StageKey};
 use obzenflow_runtime::effects::EffectGuarantee;
 use obzenflow_runtime::pipeline::config::StageConfig;
@@ -112,9 +114,8 @@ pub enum IngressEndpointKind {
     Batch,
 }
 
-/// The admission route scope. The default `Admission` scope is shared by the
-/// work-admission endpoints of one hosted surface, so a client cannot bypass the
-/// limiter by switching submission endpoint.
+/// `IngressRouteScope` selects the work-admission endpoints of a hosted surface that one
+/// ingress unit covers. The default `Admission` scope puts all of them under one limiter.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum IngressRouteScope {
     Admission,
@@ -288,8 +289,8 @@ pub struct ProtectedUnitId {
     pub unit: ProtectedUnit,
 }
 
-/// The authored object a protected unit belongs to. A composite's members share
-/// one policy instance per unit and name the composite in their evidence.
+/// `ProtectedUnitOwner` names the authored object that owns a protected unit. All members of
+/// a composite use one policy instance for each unit. Their evidence names the composite.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ProtectedUnitOwner {
     Stage,
@@ -469,9 +470,6 @@ pub struct MiddlewareDeclaration {
     materialization_claim: MaterializationClaim,
 }
 
-/// Sealed semantic identity shared by structural composition validation,
-/// materialisation authority, and returned-attachment validation. Public
-/// declaration and attachment constructors can create only `Ordinary`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MaterializationClaim {
     Ordinary,
@@ -946,9 +944,9 @@ pub enum MiddlewareAuthorityError {
 }
 
 /// Invocation-local construction inputs for one checked materialisation.
-/// Shared control-plane mutations are staged here and remain invisible until
-/// the adapter-owned gateway validates the returned semantic claim and commits
-/// the complete batch.
+/// The context keeps each control registration until the checked gateway validates the
+/// returned claim. The gateway then commits all registrations to [`ControlPolicies`] in
+/// one batch.
 pub struct MiddlewareMaterializationContext<'a> {
     pub config: &'a StageConfig,
     /// The type of the stage being attached to. Source-poll materialization uses
@@ -966,7 +964,7 @@ pub struct MiddlewareMaterializationContext<'a> {
     attachment_id: MiddlewareAttachmentId,
     invocation_token: Arc<()>,
     pending: Mutex<Vec<PendingControlRegistration>>,
-    control: Option<&'a ControlMiddlewareAggregator>,
+    control: Option<&'a ControlPolicies>,
 }
 
 impl<'a> MiddlewareMaterializationContext<'a> {
@@ -1000,7 +998,7 @@ impl<'a> MiddlewareMaterializationContext<'a> {
         }
     }
 
-    pub(crate) fn with_control(mut self, control: &'a ControlMiddlewareAggregator) -> Self {
+    pub(crate) fn with_control(mut self, control: &'a ControlPolicies) -> Self {
         self.control = Some(control);
         self
     }
@@ -1017,14 +1015,41 @@ impl<'a> MiddlewareMaterializationContext<'a> {
         }
     }
 
-    pub(crate) fn shared_breaker(&self) -> Option<Arc<CircuitBreakerMiddleware>> {
-        self.control?
-            .shared_breaker(&self.owner, self.effect_type.as_ref())
+    /// `MiddlewareMaterializationContext::control_surface` returns the control surface of the
+    /// unit that this context materializes. An effect attachment on a sink gets
+    /// `ControlSurface::SinkDelivery`.
+    pub fn control_surface(&self) -> ControlSurface {
+        let effect_type = || {
+            EffectType::new(
+                self.effect_type
+                    .as_ref()
+                    .map_or("", |effect_type| effect_type.as_str()),
+            )
+        };
+        match self.surface {
+            MiddlewareSurfaceKind::SourcePoll => ControlSurface::SourcePoll,
+            MiddlewareSurfaceKind::Ingress => ControlSurface::Ingress,
+            _ if self.stage_type == StageType::Sink => ControlSurface::SinkDelivery(effect_type()),
+            _ => ControlSurface::Effect(effect_type()),
+        }
     }
 
-    pub(crate) fn shared_limiter(&self) -> Option<Arc<RateLimiterMiddleware>> {
-        self.control?
-            .shared_limiter(&self.owner, self.effect_type.as_ref())
+    fn unit(&self) -> Option<ControlUnit> {
+        let ProtectedUnitOwner::Composite(composite) = &self.owner else {
+            return None;
+        };
+        Some(ControlUnit::new(
+            ControlUnitOwner::Composite(composite.clone()),
+            self.control_surface(),
+        ))
+    }
+
+    pub(crate) fn unit_breaker(&self) -> Option<Arc<CircuitBreakerMiddleware>> {
+        self.control?.breaker(&self.unit()?)
+    }
+
+    pub(crate) fn unit_limiter(&self) -> Option<Arc<RateLimiterMiddleware>> {
+        self.control?.limiter(&self.unit()?)
     }
 
     fn ensure_claim(&self, claimant: MaterializationClaim) -> Result<(), MiddlewareAuthorityError> {
@@ -1091,17 +1116,15 @@ impl<'a> MiddlewareMaterializationContext<'a> {
         registration: PendingControlRegistration,
     ) -> Result<(), MiddlewareAuthorityError> {
         self.ensure_claim(claimant)?;
-        let (attempted_stage, attempted_effect) = registration.target();
-        if attempted_stage != self.stage_id || attempted_effect != self.effect_type.as_ref() {
+        let (attempted_stage, attempted_surface) = registration.target();
+        let expected_surface = self.control_surface();
+        if attempted_stage != self.stage_id || attempted_surface != &expected_surface {
             return Err(MiddlewareAuthorityError::RegistrationTargetMismatch {
                 middleware: self.middleware,
                 expected_stage: self.stage_id,
-                expected_effect: self
-                    .effect_type
-                    .as_ref()
-                    .map(|effect| effect.as_str().to_string()),
+                expected_effect: expected_surface.effect_type().map(ToString::to_string),
                 attempted_stage,
-                attempted_effect: attempted_effect.map(|effect| effect.as_str().to_string()),
+                attempted_effect: attempted_surface.effect_type().map(ToString::to_string),
             });
         }
         self.pending
@@ -1502,7 +1525,7 @@ mod tests {
     fn validates_source_poll_and_derives_stable_attachment_id() {
         let stage_id = StageId::new_const(1);
         let declaration = MiddlewareDeclaration::control_with_family(
-            "shared_label",
+            "control_label",
             "circuit_breaker",
             vec![
                 MiddlewareSurfaceKind::SourcePoll,
@@ -1528,7 +1551,7 @@ mod tests {
         assert_eq!(first, second);
         assert_eq!(first.as_ulid(), second.as_ulid());
         let other_family = MiddlewareDeclaration::control_with_family(
-            "shared_label",
+            "control_label",
             "rate_limiter",
             vec![
                 MiddlewareSurfaceKind::SourcePoll,

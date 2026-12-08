@@ -50,8 +50,7 @@ impl FsmContext for TestContext {}
 
 impl TestContext {
     fn assert_publication_owner(&self) {
-        let current =
-            PublicationScope::current().expect("the shared runner must install its owner");
+        let current = PublicationScope::current().expect("the `run()` loop must install its owner");
         assert!(Arc::ptr_eq(&self.publications, &current));
     }
 }

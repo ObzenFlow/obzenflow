@@ -14,23 +14,20 @@ use super::tiktoken::TiktokenEstimator;
 #[cfg(feature = "ai-tiktoken")]
 const TOKENIZER_BACKEND_TIKTOKEN: &str = "tiktoken";
 
-/// Best-available shared estimator for a model.
+/// `estimator_for_model` returns the best available token estimator for `model` in an `Arc`.
+/// It is the primary entry point for callers.
 ///
 /// When the `ai-tiktoken` feature is enabled, this attempts to construct a
 /// `TiktokenEstimator` for the provided model name and falls back to the
 /// heuristic estimator when the model is not recognised. In the top-level
 /// `obzenflow` crate, the `ai` umbrella feature includes tokenizer support, so
 /// most callers do not need to reason about `ai-tiktoken` separately.
-///
-/// This is the primary caller-facing entry point. AI flows often reuse one
-/// estimator across multiple stages and cloneable handlers, so the public
-/// default should expose shared ownership rather than force callers to
-/// translate a boxed trait object into `Arc` themselves.
 pub fn estimator_for_model(model: &str) -> Arc<dyn TokenEstimator> {
     resolve_estimator_for_model(model).estimator()
 }
 
-/// Best-available shared estimator plus one-time resolution metadata for a model.
+/// `resolve_estimator_for_model` returns the best available token estimator for `model`
+/// with its `TokenEstimatorResolutionInfo`.
 ///
 /// This should be preferred when operators or examples need to surface whether
 /// the tokenizer path was actually exercised or why a heuristic fallback was

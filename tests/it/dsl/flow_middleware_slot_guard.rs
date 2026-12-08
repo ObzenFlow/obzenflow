@@ -52,7 +52,7 @@ fn deleted_flow_middleware_plumbing_stays_absent() {
     }
     assert!(
         builder.contains(".create_handle(config, resources, control_middleware.clone())"),
-        "all stages must retain the one shared control aggregator"
+        "all stages must hold the one control aggregator of the flow"
     );
 
     let stage_descriptor = source(&root, "crates/obzenflow_dsl/src/dsl/stage_descriptor.rs");

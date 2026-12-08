@@ -1,0 +1,56 @@
+# To show the AML example in Studio, start it with
+#   --config examples/aml_overnight_monitoring/obzenflow.studio.toml
+
+[server]
+enabled = true
+host = "127.0.0.1"
+port = 9090
+startup_mode = "manual"
+
+# The browser loads Studio from the phonebook origin, so each request to this
+# runtime is cross-origin. 7010 is the studiod origin and 8080 is the
+# `trunk serve` origin. 127.0.0.1 and localhost are different origins.
+[server.cors]
+mode = "allow-list"
+allow_origins = [
+    "http://127.0.0.1:7010",
+    "http://localhost:7010",
+    "http://127.0.0.1:8080",
+    "http://localhost:8080",
+]
+
+[studio]
+enabled = true
+phonebook_url = "http://127.0.0.1:7010"
+job_id = "aml_overnight_monitoring"
+advertise_url = "http://127.0.0.1:9090"
+
+# --config replaces obzenflow.toml, so the settings that follow are a copy of it.
+[runtime.backpressure.flow]
+mode = "enforce"
+window = 64
+stall_timeout_ms = 30000
+
+[runtime.backpressure.stages.daily_profile.edges.alerts]
+mode = "track"
+
+# The journal can rebuild the case register, so a rebuild can write to it.
+[runtime.stages.case_register]
+rebuild = "allowed"
+
+[app]
+account_history = "examples/aml_overnight_monitoring/fixtures/account-history.csv"
+transactions = "examples/aml_overnight_monitoring/fixtures/transactions.csv"
+fx_rates = "examples/aml_overnight_monitoring/fixtures/simulated-treasury-rates.csv"
+risk_ledger = "target/aml-risk-calls.jsonl"
+case_ledger = "target/aml-case-calls.jsonl"
+cleared_register = "target/aml-cleared.csv"
+unscored_register = "target/aml-unscored.csv"
+case_register = "target/aml-cases.csv"
+unopened_register = "target/aml-unopened-alerts.csv"
+risk_engine = "simulated"
+case_system = "simulated"
+
+[app.rules]
+fan_out_counterparties = 10
+fan_in_counterparties = 10

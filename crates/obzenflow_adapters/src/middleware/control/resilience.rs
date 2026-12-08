@@ -598,7 +598,7 @@ impl MiddlewareFactory for EffectPlanFactory {
                     e,
                 )
             })?;
-        let MiddlewareSurface::Effect(effect) = request.surface else {
+        let MiddlewareSurface::Effect(_) = request.surface else {
             unreachable!("validated effect plan")
         };
         let view = context.config_view();
@@ -622,22 +622,21 @@ impl MiddlewareFactory for EffectPlanFactory {
         })?;
         let breaker = breaker
             .as_ref()
-            .map(|value| match context.shared_breaker() {
-                Some(shared) => Ok(Arc::new(shared.handle_for(context.config.stage_id))),
+            .map(|value| match context.unit_breaker() {
+                Some(policy) => Ok(Arc::new(policy.handle_for(context.config.stage_id))),
                 None => CircuitBreakerFactory::from_effect_breaker(value)
-                    .build_middleware_keyed(
+                    .build_middleware(
                         context.config,
                         context,
                         MaterializationClaim::EffectResilience,
-                        Some(effect.effect_type.clone()),
                     )
                     .map(|(state, _)| Arc::new(state)),
             })
             .transpose()?;
         let limiter = limiter
             .map(|value| {
-                if let Some(shared) = context.shared_limiter() {
-                    return Ok(Arc::new(shared.handle_for(context.config.stage_id)));
+                if let Some(policy) = context.unit_limiter() {
+                    return Ok(Arc::new(policy.handle_for(context.config.stage_id)));
                 }
                 let config = value.validate().map_err(|e| {
                     MiddlewareFactoryError::invalid_configuration(
@@ -646,12 +645,11 @@ impl MiddlewareFactory for EffectPlanFactory {
                         e,
                     )
                 })?;
-                RateLimiterMiddleware::new_keyed(
+                RateLimiterMiddleware::new(
                     context.config.stage_id,
                     config,
                     context,
                     MaterializationClaim::EffectResilience,
-                    Some(effect.effect_type.clone()),
                 )
                 .map(Arc::new)
                 .map_err(|e| {
@@ -1090,6 +1088,18 @@ impl Drop for AffineLimiterSettlementGuard {
 }
 
 impl EffectResilienceMiddleware {
+    pub(in crate::middleware::control) fn install_observation_recorder(
+        &self,
+        recorder: Arc<dyn obzenflow_core::event::observability::ObservationRecorder>,
+    ) {
+        if let Some(breaker) = &self.breaker {
+            breaker.install_observation_recorder(recorder.clone());
+        }
+        if let Some(limiter) = &self.limiter {
+            limiter.install_observation_recorder(recorder);
+        }
+    }
+
     pub(in crate::middleware::control) fn sink_admission_wait(&self) -> Duration {
         self.limiter
             .as_ref()
@@ -1495,6 +1505,7 @@ impl EffectResilienceMiddleware {
                 CircuitBreakerAttemptSettledEventParams {
                     member_cursors: identity.member_cursors(),
                     unit: breaker.unit().clone(),
+                    surface: breaker.surface().clone(),
                     cursor: identity.first.cursor.clone(),
                     attempt: call.attempt,
                     health_classification: evidence_classification(classification.as_ref()),
@@ -1760,6 +1771,7 @@ impl EffectResilienceMiddleware {
                 CircuitBreakerAttemptSettledEventParams {
                     member_cursors: identity.member_cursors(),
                     unit: breaker.unit().clone(),
+                    surface: breaker.surface().clone(),
                     cursor: identity.first.cursor.clone(),
                     attempt,
                     health_classification: evidence_classification(classification.as_ref()),

@@ -56,7 +56,6 @@ pub trait UnifiedJoinHandler: sealed::Sealed + Send + Sync {
     /// FLOWIP-010 §7: forwarded to the wrapped handler at stage build.
     fn install_lineage_policy(&mut self, _policy: obzenflow_core::config::LineagePolicy) {}
 
-    /// Installed once by the runtime before the handler is shared.
     fn install_writer_id(&mut self, _writer_id: WriterId) {}
 
     /// Installed once by the flow build with the join's and its catalog's stage names.

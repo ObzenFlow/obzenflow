@@ -7,6 +7,7 @@
 mod buffer;
 pub mod builder;
 pub mod constants;
+pub(crate) mod control_fold;
 pub mod fsm;
 pub mod handle;
 pub mod inputs;

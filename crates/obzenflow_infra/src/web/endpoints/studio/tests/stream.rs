@@ -580,7 +580,7 @@ async fn fresh_valid_resume_and_missing_cursor_converge_on_terminal_snapshot() {
 async fn reconnect_after_fact_recovers_measurements_only_after_factual_catch_up() {
     use obzenflow_core::event::observability::*;
     use obzenflow_core::event::payloads::execution_payload::{
-        CircuitBreakerFact, CircuitBreakerOpenTrigger, CircuitState,
+        CircuitBreakerFact, CircuitBreakerOpenTrigger,
     };
     use obzenflow_runtime::metrics::observations::LatestObservationMap;
 
@@ -611,21 +611,13 @@ async fn reconnect_after_fact_recovers_measurements_only_after_factual_catch_up(
         });
         packet
             .records
-            .push(ObservationRecord::CircuitBreakerSummary {
-                unit: "worker".into(),
-                effect_type: None,
-                window_duration_s: 1,
-                requests_processed: seq,
-                requests_rejected: 0,
-                observed_state: CircuitState::Closed,
-                consecutive_failures: 0,
-                rejection_rate: 0.0,
-                successes_total: seq,
-                failures_total: 0,
-                opened_total: 0,
-                time_in_closed_seconds: 1.0,
-                time_in_open_seconds: 0.0,
-                time_in_half_open_seconds: 0.0,
+            .push(ObservationRecord::BackpressureActivity {
+                window_ms: 1_000,
+                delayed_events: seq,
+                delay_ms_total: seq,
+                delay_ms_max: 1,
+                min_credit: Some(0),
+                limiting_downstream_stage_id: None,
             });
         packet
     };
@@ -633,6 +625,7 @@ async fn reconnect_after_fact_recovers_measurements_only_after_factual_catch_up(
         stage.into(),
         ExecutionPayload::CircuitBreaker(CircuitBreakerFact::Opened {
             unit: "worker".into(),
+            surface: obzenflow_core::metrics::ControlSurface::SourcePoll,
             cooldown_ms: 5_000,
             error_rate: 1.0,
             failure_count: 3,
@@ -736,8 +729,6 @@ async fn terminal_projection_body(
 async fn clean_cancellation_and_contradictory_history_surface_at_the_route() {
     let left = StageId::new();
     let right = StageId::new();
-    // Independent child journals have no shared append order. This shutdown
-    // has one cause; Core separately tests retaining the first applied reason.
     let cancelled = terminal_projection_body(
         vec![
             StageLifecycleFact::Cancelled {
@@ -1130,6 +1121,7 @@ async fn bootstrap_fallback_restores_middleware_before_post_cut_facts() {
                 breaker,
                 ExecutionPayload::CircuitBreaker(CircuitBreakerFact::Opened {
                     unit: breaker.to_string().into(),
+                    surface: obzenflow_core::metrics::ControlSurface::SourcePoll,
                     cooldown_ms: 5_000,
                     error_rate: 1.0,
                     failure_count: 3,
@@ -1146,6 +1138,7 @@ async fn bootstrap_fallback_restores_middleware_before_post_cut_facts() {
                 limiter,
                 ExecutionPayload::RateLimiter(RateLimiterFact::ModeChange {
                     unit: limiter.to_string().into(),
+                    surface: obzenflow_core::metrics::ControlSurface::SourcePoll,
                     mode_from: RateLimiterMode::Normal,
                     mode_to: RateLimiterMode::Limiting,
                     limit_rate: 10.0,
@@ -1187,6 +1180,7 @@ async fn bootstrap_fallback_restores_middleware_before_post_cut_facts() {
                 breaker,
                 ExecutionPayload::CircuitBreaker(CircuitBreakerFact::StateChanged {
                     unit: breaker.to_string().into(),
+                    surface: obzenflow_core::metrics::ControlSurface::SourcePoll,
                     from_state: CircuitState::Open,
                     to_state: CircuitState::Closed,
                     timestamp: 421,

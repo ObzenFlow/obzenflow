@@ -187,7 +187,7 @@ fn journal_summary_preserves_distinct_authors_punctuation_and_lexical_versions()
         renderer.context.supervisors.insert(
             writer_id(record),
             SupervisorDescriptor {
-                name: "shared".into(),
+                name: "author".into(),
                 kind: SupervisorKind::Transform,
                 supervision: SupervisionMode::HandlerSupervised,
             },
@@ -250,12 +250,12 @@ fn journal_summary_preserves_distinct_authors_punctuation_and_lexical_versions()
     assert_eq!(
         rows,
         [
-            vec!["1", "fact/runtime.stream.watermark_declared@1", "shared"],
-            vec!["1", "fact/sensor.value@1", "shared"],
-            vec!["1", "fact/sensor.value@unit/reading@1", "shared"],
-            vec!["1", "fact/sensor.value@unit/reading@10", "shared"],
-            vec!["1", "fact/sensor.value@unit/reading@2", "shared"],
-            vec!["1", "fact/sensor.value@unit/reading@1", "shared"],
+            vec!["1", "fact/runtime.stream.watermark_declared@1", "author"],
+            vec!["1", "fact/sensor.value@1", "author"],
+            vec!["1", "fact/sensor.value@unit/reading@1", "author"],
+            vec!["1", "fact/sensor.value@unit/reading@10", "author"],
+            vec!["1", "fact/sensor.value@unit/reading@2", "author"],
+            vec!["1", "fact/sensor.value@unit/reading@1", "author"],
         ]
     );
 }
@@ -1511,7 +1511,7 @@ fn missing_parents_flush_naming_only_recorded_input_types_without_grouping_unrel
             ))
             .count(),
         3,
-        "matching values do not establish shared parents"
+        "matching values do not establish the same parents"
     );
     assert_eq!(
         text.matches("sensor.classified ← classify(sensor.reading)")

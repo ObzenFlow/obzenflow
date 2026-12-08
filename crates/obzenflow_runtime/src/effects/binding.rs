@@ -441,7 +441,7 @@ impl<E: BoundEffect> EffectBinding<E> {
     }
 
     #[doc(hidden)]
-    pub fn shares_construction_family(&self, other: &Self) -> bool {
+    pub fn same_construction_family(&self, other: &Self) -> bool {
         self.projection.family.same_as(&other.projection.family)
     }
 

@@ -426,3 +426,87 @@ async fn replay_waited_call_reconstructs_outcome() {
         ["runtime.retry.scheduled"]
     );
 }
+
+fn retry_counts(
+    instrumentation: &crate::metrics::instrumentation::StageInstrumentation,
+) -> Vec<(obzenflow_core::metrics::ControlSurface, u64)> {
+    let mut counts: Vec<_> = instrumentation
+        .snapshot()
+        .accounting
+        .control_by_unit
+        .into_iter()
+        .map(|entry| (entry.surface, entry.retry.scheduled_total))
+        .collect();
+    counts.sort();
+    counts
+}
+
+#[tokio::test]
+async fn retry_scheduled_before_wait_carries_unit() {
+    let Waiting {
+        journal,
+        committed,
+        mut ctx,
+        ..
+    } = waiting();
+    let instrumentation = Arc::new(crate::metrics::instrumentation::StageInstrumentation::new());
+    stage_mut(&mut ctx).instrumentation = Some(instrumentation.clone());
+    let call = tokio::spawn(async move {
+        EffectsCore::new(ctx)
+            .perform(counting(&Arc::new(AtomicUsize::new(0))))
+            .await
+    });
+    committed.notified().await;
+    call.abort();
+    assert!(matches!(call.await, Err(error) if error.is_cancelled()));
+
+    let unit = obzenflow_core::metrics::ControlSurface::Effect("test.counting".into());
+    let scheduled = journal
+        .events()
+        .into_iter()
+        .find(|record| record.event_type() == "runtime.retry.scheduled")
+        .expect("the progress group commits before the wait")
+        .authored();
+    let carried = scheduled
+        .runtime
+        .as_ref()
+        .and_then(|runtime| runtime.accounting.unit(&unit))
+        .map(|counts| counts.retry.scheduled_total);
+    assert_eq!(carried, Some(1));
+    assert_eq!(retry_counts(&instrumentation), [(unit, 1)]);
+}
+
+#[tokio::test]
+async fn stage_two_retries_separates_counts() {
+    let Waiting {
+        release, mut ctx, ..
+    } = waiting();
+    let instrumentation = Arc::new(crate::metrics::instrumentation::StageInstrumentation::new());
+    stage_mut(&mut ctx).instrumentation = Some(instrumentation.clone());
+    let mut core = EffectsCore::new(ctx);
+    release.notify_one();
+    core.perform(counting(&Arc::new(AtomicUsize::new(0))))
+        .await
+        .expect("the first call succeeds");
+    release.notify_one();
+    core.perform(AffineCountingEffect {
+        calls: Arc::new(AtomicUsize::new(0)),
+        binding: bound(),
+    })
+    .await
+    .expect("the second call succeeds");
+
+    assert_eq!(
+        retry_counts(&instrumentation),
+        [
+            (
+                obzenflow_core::metrics::ControlSurface::Effect("test.affine_counting".into()),
+                1
+            ),
+            (
+                obzenflow_core::metrics::ControlSurface::Effect("test.counting".into()),
+                1
+            ),
+        ]
+    );
+}

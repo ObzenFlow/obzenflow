@@ -18,6 +18,5 @@ pub(crate) mod dispatch;
 mod strategies;
 pub use strategies::{BackoffStrategy, CompositeStrategy, JonestownSignalStrategy};
 
-// The shared `Pause` wake vocabulary.
 mod hooks;
 pub use hooks::{CreditWaker, WakeOn};

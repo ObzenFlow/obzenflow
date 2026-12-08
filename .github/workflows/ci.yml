@@ -385,7 +385,7 @@ jobs:
               coldJob.replace('          mkdir "$CARGO_HOME"', '          mkdir -p "$CARGO_HOME"'),
               coldJob.replace("          cargo xtask test", "          cargo fetch --locked\n          cargo xtask test"),
               coldJob.replace("        env:\n", "        env:\n          PATH: /tmp/tools\n"),
-              coldJob.replace("    steps:\n", "    env:\n      CARGO_HOME: shared-cache\n    steps:\n"),
+              coldJob.replace("    steps:\n", "    env:\n      CARGO_HOME: job-cargo-home\n    steps:\n"),
             ]) {
               assert.throws(() => verifyColdDependencyJob(broken));
             }

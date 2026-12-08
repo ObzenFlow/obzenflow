@@ -173,7 +173,7 @@ pub enum ReplayError {
     },
 
     /// Another run holds the lock on the head of the history. A rebuild holds the
-    /// lock alone, and resumes share it.
+    /// lock alone. Two or more resumes can hold the lock at the same time.
     #[error("{}", history_in_use(.verb, .archive))]
     HistoryInUse { verb: ReplayVerb, archive: PathBuf },
 

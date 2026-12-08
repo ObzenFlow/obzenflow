@@ -98,7 +98,8 @@ enum PhysicalCallState {
     },
 }
 
-/// Shared, policy-neutral receipt for a physical effect call.
+/// `PhysicalCallReceipt` is a policy-neutral receipt for a physical effect call. All
+/// clones of a receipt hold one call state.
 ///
 /// The runtime owns the state transitions. Boundary adapters may only observe
 /// them, including synchronously during cancellation-driven `Drop`.

@@ -68,8 +68,6 @@ pub(crate) struct RoleEdge {
     pub role: Option<JoinRole>,
 }
 
-/// Logical binding validation is shared by public flows and private composite
-/// expansions. A `None` descriptor denotes an outer composite binding.
 pub(crate) fn validate_authored(
     connections: &[AuthoredConnection],
     members: &HashMap<&str, Option<&dyn StageDescriptor>>,
@@ -179,8 +177,6 @@ fn validate_first_producer(
     Err(format!("merge '{merge}' uses concat, so topology wires exactly one producer after '{first}'; it wires {wired}"))
 }
 
-/// Flatten only after validation. Shared catalog edges from distinct tuples
-/// coalesce at their first authored occurrence; no other edges are deduplicated.
 pub(crate) fn role_edges(connections: Vec<AuthoredConnection>) -> Vec<RoleEdge> {
     let mut catalogs = HashSet::new();
     let mut result = Vec::new();

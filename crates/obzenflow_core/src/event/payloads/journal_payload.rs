@@ -9,6 +9,7 @@ use super::{ChainPayload, SystemPayload};
 use crate::event::provenance::{ChainEventProvenance, RecordProvenance, SystemEventProvenance};
 use crate::event::JournalEvent;
 use crate::journal::metrics_tail::MetricsTailKey;
+use crate::metrics::ControlUnit;
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
 
@@ -102,17 +103,36 @@ impl JournalPayload for ChainPayload {
                 _ => {}
             }
         }
-        if let Self::Execution(ExecutionPayload::CircuitBreaker(fact)) = self {
-            use super::execution_payload::CircuitBreakerFact;
-            if matches!(
-                fact,
-                CircuitBreakerFact::Opened { .. }
-                    | CircuitBreakerFact::Closed { .. }
-                    | CircuitBreakerFact::HalfOpen { .. }
-                    | CircuitBreakerFact::StateChanged { .. }
-            ) {
-                visit(MetricsTailKey::CircuitBreaker(stage));
+        let stage_name = Some(provenance.flow_context.stage_name.as_str());
+        match self {
+            Self::Execution(ExecutionPayload::CircuitBreaker(fact)) => {
+                use super::execution_payload::CircuitBreakerFact;
+                if matches!(
+                    fact,
+                    CircuitBreakerFact::Opened { .. }
+                        | CircuitBreakerFact::Closed { .. }
+                        | CircuitBreakerFact::HalfOpen { .. }
+                        | CircuitBreakerFact::StateChanged { .. }
+                ) {
+                    visit(MetricsTailKey::CircuitBreaker(ControlUnit::of_fact(
+                        stage,
+                        stage_name,
+                        fact.unit(),
+                        fact.surface(),
+                    )));
+                }
             }
+            Self::Execution(ExecutionPayload::RateLimiter(
+                fact @ super::execution_payload::RateLimiterFact::ModeChange { .. },
+            )) => {
+                visit(MetricsTailKey::RateLimiterMode(ControlUnit::of_fact(
+                    stage,
+                    stage_name,
+                    fact.unit(),
+                    fact.surface(),
+                )));
+            }
+            _ => {}
         }
     }
 

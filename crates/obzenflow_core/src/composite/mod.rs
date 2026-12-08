@@ -5,8 +5,8 @@
 //! Calculates a composite group's status from its member stages.
 //!
 //! Supply membership through [`CompositeDefinition`] and apply stage events in
-//! journal order. These shared rules let consumers such as Studio agree on the
-//! group's status without each implementing their own interpretation.
+//! journal order. Consumers such as Studio apply these rules and get the same
+//! status for each group.
 
 mod projection;
 

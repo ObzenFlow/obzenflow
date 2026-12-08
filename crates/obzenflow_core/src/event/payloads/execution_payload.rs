@@ -18,6 +18,7 @@ use crate::event::status::processing_status::ErrorKind;
 use crate::event::types::{Count, DurationMs};
 use crate::event::vocabulary;
 use crate::journal::{ArchiveStatus, StatusDerivation};
+use crate::metrics::ControlSurface;
 use crate::{StageId, StageKey};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -202,7 +203,7 @@ impl StageLifecycleFact {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CircuitState {
     Closed,
@@ -215,6 +216,8 @@ pub enum CircuitState {
 pub enum CircuitBreakerFact {
     Opened {
         unit: StageKey,
+        #[serde(flatten)]
+        surface: ControlSurface,
         /// How long this opening lasts before another probe is permitted.
         cooldown_ms: u64,
         /// Failure rate in the population that caused this transition, not the
@@ -233,11 +236,15 @@ pub enum CircuitBreakerFact {
     },
     Closed {
         unit: StageKey,
+        #[serde(flatten)]
+        surface: ControlSurface,
         success_count: u64,
         recovery_duration_ms: u64,
     },
     Rejected {
         unit: StageKey,
+        #[serde(flatten)]
+        surface: ControlSurface,
         #[serde(default)]
         reason: CircuitBreakerRejectionReason,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -247,12 +254,16 @@ pub enum CircuitBreakerFact {
     },
     HalfOpen {
         unit: StageKey,
+        #[serde(flatten)]
+        surface: ControlSurface,
         test_request_count: u32,
     },
     AttemptSettled {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         member_cursors: Vec<EffectCursor>,
         unit: StageKey,
+        #[serde(flatten)]
+        surface: ControlSurface,
         cursor: EffectCursor,
         attempt: u32,
         health_classification: CircuitBreakerHealthClassification,
@@ -262,6 +273,8 @@ pub enum CircuitBreakerFact {
     },
     StateChanged {
         unit: StageKey,
+        #[serde(flatten)]
+        surface: ControlSurface,
         from_state: CircuitState,
         to_state: CircuitState,
         timestamp: u64,
@@ -278,6 +291,17 @@ impl CircuitBreakerFact {
             | Self::HalfOpen { unit, .. }
             | Self::AttemptSettled { unit, .. }
             | Self::StateChanged { unit, .. } => unit,
+        }
+    }
+
+    pub fn surface(&self) -> &ControlSurface {
+        match self {
+            Self::Opened { surface, .. }
+            | Self::Closed { surface, .. }
+            | Self::Rejected { surface, .. }
+            | Self::HalfOpen { surface, .. }
+            | Self::AttemptSettled { surface, .. }
+            | Self::StateChanged { surface, .. } => surface,
         }
     }
 
@@ -404,18 +428,24 @@ impl RecoveryFact {
 pub enum RateLimiterFact {
     Delayed {
         unit: StageKey,
+        #[serde(flatten)]
+        surface: ControlSurface,
         delay_ms: u64,
         current_rate: f64,
         limit_rate: f64,
     },
     ModeChange {
         unit: StageKey,
+        #[serde(flatten)]
+        surface: ControlSurface,
         mode_from: RateLimiterMode,
         mode_to: RateLimiterMode,
         limit_rate: f64,
     },
     ConfigChanged {
         unit: StageKey,
+        #[serde(flatten)]
+        surface: ControlSurface,
         old_rate: f64,
         new_rate: f64,
     },
@@ -431,6 +461,14 @@ impl RateLimiterFact {
         }
     }
 
+    pub fn surface(&self) -> &ControlSurface {
+        match self {
+            Self::Delayed { surface, .. }
+            | Self::ModeChange { surface, .. }
+            | Self::ConfigChanged { surface, .. } => surface,
+        }
+    }
+
     pub fn event_type(&self) -> &'static str {
         match self {
             Self::Delayed { .. } => vocabulary::rate_limiter::WAIT_STARTED,
@@ -440,7 +478,7 @@ impl RateLimiterFact {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RateLimiterMode {
     Normal,
@@ -649,7 +687,7 @@ pub enum CircuitBreakerOpenTrigger {
     HalfOpenProbeFailure,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CircuitBreakerHealthClassification {
     Success,
@@ -696,7 +734,8 @@ mod tests {
     #[test]
     fn opened_fact_requires_and_round_trips_its_cooldown() {
         let mut opening_json = serde_json::json!({
-            "action": "opened", "unit": "orders", "error_rate": 1.0, "failure_count": 3,
+            "action": "opened", "unit": "orders", "surface": "source_poll", "effect_type": "",
+            "error_rate": 1.0, "failure_count": 3,
             "trigger": "consecutive_failures", "observed_calls": 3,
             "cooldown_ms": 5_000
         });

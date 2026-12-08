@@ -2,12 +2,14 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! Optional observation packets shared by live handoff and committed attachments.
+//! This module contains the optional observation packets. Live handoff and committed attachments
+//! carry these packets.
 
 use super::payloads::execution_payload::CircuitState;
 use super::types::DurationMs;
 use crate::ai::LlmObservability;
 use crate::id::FlowId;
+use crate::metrics::ControlSurface;
 use crate::time::MetricsDuration;
 use crate::{EventId, ReaderGeneration, StageId, StageKey, WriterId};
 use serde::{Deserialize, Serialize};
@@ -115,27 +117,22 @@ pub enum ObservationRecord {
     Llm {
         metadata: LlmObservability,
     },
+    CircuitBreakerMeasurements(CircuitBreakerMeasurements),
+    RateLimiterMeasurements(RateLimiterMeasurements),
     CircuitBreakerSummary {
         unit: StageKey,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        effect_type: Option<String>,
+        #[serde(flatten)]
+        surface: ControlSurface,
         window_duration_s: u64,
         requests_processed: u64,
         requests_rejected: u64,
         observed_state: CircuitState,
-        consecutive_failures: usize,
         rejection_rate: f64,
-        successes_total: u64,
-        failures_total: u64,
-        opened_total: u64,
-        time_in_closed_seconds: f64,
-        time_in_open_seconds: f64,
-        time_in_half_open_seconds: f64,
     },
     RateLimiterActivity {
         unit: StageKey,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        effect_type: Option<String>,
+        #[serde(flatten)]
+        surface: ControlSurface,
         window_ms: u64,
         delayed_events: u64,
         delay_ms_total: u64,
@@ -144,8 +141,8 @@ pub enum ObservationRecord {
     },
     RateLimiterUtilisation {
         unit: StageKey,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        effect_type: Option<String>,
+        #[serde(flatten)]
+        surface: ControlSurface,
         utilization_percent: f64,
         events_in_window: u64,
         window_size_ms: u64,
@@ -188,6 +185,30 @@ pub enum ObservationRecord {
     HttpSurface {
         snapshot: self::http::HttpSurfaceMetricsSnapshot,
     },
+}
+
+impl ObservationRecord {
+    /// `ObservationRecord::capture` returns the stamp that a measurement record keeps when a
+    /// journal record carries it for another capture.
+    pub fn capture(&self) -> Option<CaptureStamp> {
+        match self {
+            Self::CircuitBreakerMeasurements(measurements) => measurements.capture,
+            Self::RateLimiterMeasurements(measurements) => measurements.capture,
+            _ => None,
+        }
+    }
+
+    /// `ObservationRecord::with_capture` returns a copy of the record with the stamp `capture`.
+    /// Only the measurement records of a unit take the stamp.
+    pub fn with_capture(&self, capture: Option<CaptureStamp>) -> Self {
+        let mut record = self.clone();
+        match &mut record {
+            Self::CircuitBreakerMeasurements(measurements) => measurements.capture = capture,
+            Self::RateLimiterMeasurements(measurements) => measurements.capture = capture,
+            _ => {}
+        }
+        record
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -363,12 +384,14 @@ pub trait ObservationSource: Send + Sync {
     fn snapshot(&self) -> Vec<ObservabilityContext>;
 }
 
+pub mod control_measurements;
 pub mod families;
 pub mod http;
 pub mod measurement_snapshots;
 pub mod runtime_observability;
 pub mod runtime_snapshot;
 
+pub use control_measurements::{CircuitBreakerMeasurements, RateLimiterMeasurements};
 pub use families::{observation_families, ObservationFamily, ObservationSubject};
 pub use http::*;
 
@@ -378,8 +401,5 @@ impl From<SourceRemaining> for ObservationRecord {
     }
 }
 pub use measurement_snapshots::{MetricsSnapshot, SliSnapshot};
-pub use runtime_observability::{
-    CircuitBreakerMeasurements, EffectCircuitBreakerContext, EffectRateLimiterContext,
-    MeasurementWindow, RateLimiterMeasurements, RuntimeObservability, TimingMeasurements,
-};
+pub use runtime_observability::{MeasurementWindow, RuntimeObservability, TimingMeasurements};
 pub use runtime_snapshot::{ExecutionProgress, RuntimeSnapshot};

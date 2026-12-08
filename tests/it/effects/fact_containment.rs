@@ -352,7 +352,7 @@ fn colliding_event_type_flow(journal_base: PathBuf) -> FlowDefinition {
 }
 
 #[tokio::test]
-async fn outcome_members_shared_event_type_refused() {
+async fn outcome_members_duplicate_event_type_refused() {
     let temp = tempfile::tempdir().expect("tempdir");
     let journal_base = temp.path().join("journals");
 

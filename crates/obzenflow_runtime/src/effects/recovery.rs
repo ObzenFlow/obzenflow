@@ -7,6 +7,7 @@ use crate::backpressure::BackpressureReader;
 use crate::stages::common::heartbeat::{PolicyWait, PolicyWaitGuard};
 use crate::stages::common::supervision::backpressure_drain::CONTROL_RESPONSIVENESS_CAP;
 use obzenflow_core::event::CausalFrontier;
+use obzenflow_core::metrics::ControlSurface;
 use obzenflow_core::MiddlewareExecutionScope;
 use std::sync::atomic::AtomicU32;
 use tokio::time::Instant;
@@ -175,6 +176,7 @@ pub(crate) struct ProgressJournal {
     pub(crate) parent: crate::messaging::DeliveredRecord<ChainPayload>,
     pub(crate) causal: CausalFrontier,
     pub(crate) coordinator: Arc<EffectCursorCoordinator>,
+    pub(crate) unit: ControlSurface,
 }
 
 impl ProgressJournal {
@@ -210,6 +212,7 @@ impl ProgressJournal {
             output_contract: None,
             backpressure_writer: Some(&self.backpressure_writer),
             observer_scope: MiddlewareExecutionScope::LiveEffectBoundary,
+            recovery_unit: Some(&self.unit),
         };
         crate::supervised_base::publication::with_snapshot(
             self.causal.clone(),

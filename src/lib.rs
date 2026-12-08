@@ -88,7 +88,7 @@
 //!
 //! Control middleware attaches with the live I/O unit it protects, for example
 //! `source!(Out with rate_limit(10.0) => handler)`. Controls and passive
-//! observers share `with middleware` or `with { first, second }`, written
+//! observers both use `with middleware` or `with { first, second }`, written
 //! before `=>`. Middleware built with `.for_effect::<E>()` guards only that
 //! effect, such as `let fetch_retry = retry().max_attempts(3).for_effect::<Fetch>();`.
 //! The flow builder validates the complete plan before it materializes any

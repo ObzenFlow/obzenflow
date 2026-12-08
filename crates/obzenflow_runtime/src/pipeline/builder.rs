@@ -580,6 +580,7 @@ impl PipelineBuilder {
                     .runtime_execution
                     .as_ref()
                     .map(crate::execution::RuntimeExecution::source_phases),
+                execution: self.runtime_execution.clone(),
                 pipeline_writer_id: WriterId::from(system_id),
                 observations: self.observations.clone(),
                 host_observations: self.host_observations.clone(),

@@ -73,8 +73,6 @@ impl TypedPayload for Enriched {
     const EVENT_TYPE: &'static str = "resume_effects.enriched";
 }
 
-/// Counts real executions via the shared counter; a suppressed catch-up
-/// replay never reaches the counter.
 struct CallCounter {
     calls: Arc<AtomicUsize>,
 }

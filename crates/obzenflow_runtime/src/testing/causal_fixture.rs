@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! Shared commitment preparation for the existing in-memory test doubles.
 use obzenflow_core::event::provenance::JournalProvenance;
 use obzenflow_core::event::{CausalCoordinate, JournalClock, JournalEvent, JournalRecord};
 use obzenflow_core::journal::{AppendOptions, JournalError};

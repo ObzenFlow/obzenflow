@@ -150,7 +150,7 @@ where
                 <X::Effect as Effect>::EFFECT_TYPE,
                 <Head::Effect as Effect>::EFFECT_TYPE
             ),
-            "two effects this handler allows share an effect type; each effect type is \
+            "two effects this handler allows have the same effect type; each effect type is \
              allowed once"
         );
         Rest::OK

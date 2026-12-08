@@ -39,13 +39,13 @@ impl AppendOutcome {
 
 #[derive(Clone)]
 pub(crate) struct AppendHealth {
-    shared: Arc<Mutex<JournalWriteHealth>>,
+    health: Arc<Mutex<JournalWriteHealth>>,
 }
 
 impl AppendHealth {
     pub(crate) fn open(committed_records: u64, committed_frame_bytes: Option<u64>) -> Self {
         Self {
-            shared: Arc::new(Mutex::new(JournalWriteHealth {
+            health: Arc::new(Mutex::new(JournalWriteHealth {
                 committed_records,
                 committed_frame_bytes,
                 appended_frame_bytes: committed_frame_bytes.map(|_| 0),
@@ -55,12 +55,12 @@ impl AppendHealth {
     }
 
     pub(crate) fn sample(&self) -> JournalWriteHealth {
-        *self.shared.lock().unwrap_or_else(PoisonError::into_inner)
+        *self.health.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn settle(&self, started: Instant, outcome: AppendOutcome) {
         let duration = MetricsDuration::from_std(started.elapsed());
-        let mut health = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut health = self.health.lock().unwrap_or_else(PoisonError::into_inner);
         match outcome {
             AppendOutcome::Committed {
                 records,

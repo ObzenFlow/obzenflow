@@ -335,14 +335,8 @@ impl JournalProbe {
         }
     }
 
-    /// Wait until the stage has produced `n` data-event envelopes at the requested cycle depth.
-    ///
-    /// Matches `ChainEvent::cycle_scc_id == Some(scc_id)` and
-    /// `ChainEvent::cycle_depth == Some(depth)`.
-    ///
-    /// Under fan-out inside an SCC, multiple derived children may share the same
-    /// `(cycle_scc_id, cycle_depth)` pair; this method counts matching envelopes, not
-    /// logical cycle iterations.
+    /// `expect_event_at_cycle_depth` waits until the stage journal contains `n` data events at
+    /// cycle depth `depth` in the SCC `scc_id`. It counts each child of a fan-out at that depth.
     pub async fn expect_event_at_cycle_depth(
         &self,
         scc_id: SccId,
@@ -582,6 +576,7 @@ mod tests {
             },
             ingress_evidence: None,
             source_phases: None,
+            execution: None,
             observations: Arc::new(ObservationRegistry::default()),
             host_observations: Arc::new(NoObservations),
 

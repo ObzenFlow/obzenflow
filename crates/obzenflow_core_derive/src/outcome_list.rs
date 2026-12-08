@@ -11,7 +11,7 @@ use syn::{Token, Type};
 const COMMAS: &str = "outcomes are separated with `|`: write `outcome![A | B]`, and `(A, B)` for \
                       facts written together";
 
-const REPEATED: &str = "duplicate fact in an outcome: two facts share an event \
+const REPEATED: &str = "duplicate fact in an outcome: two facts have the same event \
                         type; each fact type appears exactly once";
 
 pub(crate) fn expand(input: TokenStream) -> TokenStream {

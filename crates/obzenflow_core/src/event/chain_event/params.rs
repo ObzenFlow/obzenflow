@@ -8,6 +8,7 @@ use crate::event::payloads::execution_payload::{
 };
 use crate::event::types::{Count, EventId, JournalIndex, JournalPath, SeqNo, ViolationCause};
 use crate::event::vector_clock::VectorClock;
+use crate::metrics::ControlSurface;
 use crate::StageKey;
 
 #[derive(Debug, Clone)]
@@ -57,6 +58,7 @@ pub struct CircuitBreakerSummaryEventParams {
 #[derive(Debug, Clone)]
 pub struct CircuitBreakerOpenedEventParams {
     pub unit: StageKey,
+    pub surface: ControlSurface,
     pub cooldown_ms: u64,
     pub trigger: CircuitBreakerOpenTrigger,
     pub observed_calls: u64,
@@ -71,6 +73,7 @@ pub struct CircuitBreakerOpenedEventParams {
 pub struct CircuitBreakerAttemptSettledEventParams {
     pub member_cursors: Vec<EffectCursor>,
     pub unit: StageKey,
+    pub surface: ControlSurface,
     pub cursor: EffectCursor,
     pub attempt: u32,
     pub health_classification: CircuitBreakerHealthClassification,

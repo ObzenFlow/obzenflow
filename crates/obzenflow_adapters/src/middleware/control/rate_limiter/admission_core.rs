@@ -4,17 +4,13 @@
 
 //! Surface-neutral rate-limiter admission core (FLOWIP-115d).
 //!
-//! `RateLimiterCore` owns the token bucket, admission counters, deadline
-//! calculation, summary/pulse window state, and snapshot projection for one
-//! protected unit. It is the reusable primitive shared by the source, effect,
-//! and ingress adapters.
-//!
 //! This file is deliberately free of `ChainEvent`, `MiddlewareContext`,
 //! `MiddlewareExecutionScope`, source/effect policy traits, ingress
 //! boundary traits, HTTP DTOs, journalling types, and protocol response DTOs
 //! (FLOWIP-115d AC20). It returns plain data; the adapters turn that data into
 //! lifecycle/control facts.
 
+use obzenflow_core::event::observability::CaptureReason;
 use obzenflow_core::event::payloads::execution_payload::RateLimiterMode as RecordedRateLimiterMode;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -135,7 +131,7 @@ pub(crate) struct RateLimiterStats {
     pub(crate) events_total: u64,
     pub(crate) delayed_total: u64,
     pub(crate) tokens_consumed_total: f64,
-    pub(crate) delay_seconds_total: f64,
+    pub(crate) first_wait_ms_total: u64,
 
     // ---- Window counters (reset on summary emission) ----
     pub(crate) events_window: u64,
@@ -158,7 +154,7 @@ impl RateLimiterStats {
             events_total: 0,
             delayed_total: 0,
             tokens_consumed_total: 0.0,
-            delay_seconds_total: 0.0,
+            first_wait_ms_total: 0,
             events_window: 0,
             delayed_window: 0,
             tokens_consumed_window: 0.0,
@@ -187,21 +183,29 @@ pub(crate) enum AdmissionDecision {
 }
 
 /// Private affine reservation used by `EffectResilience`.
-///
-/// Reserving removes capacity from the shared bucket but does not move
-/// admitted counters. Committing consumes the handle and accounts exactly one
-/// physical attempt; dropping an uncommitted handle refunds its capacity.
 #[must_use = "an uncommitted rate-limit reservation is cancelled on drop"]
 pub(in crate::middleware::control) struct RateLimitReservation {
     core: Arc<RateLimiterCore>,
     cost: f64,
     committed: bool,
+    measurements: Option<Arc<super::UnitMeasurements>>,
 }
 
 impl RateLimitReservation {
+    pub(super) fn offering_after_commit(
+        mut self,
+        measurements: Arc<super::UnitMeasurements>,
+    ) -> Self {
+        self.measurements = Some(measurements);
+        self
+    }
+
     pub(in crate::middleware::control) fn commit(mut self) {
         self.core.record_admitted(self.cost);
         self.committed = true;
+        if let Some(measurements) = &self.measurements {
+            measurements.offer(CaptureReason::Record);
+        }
     }
 }
 
@@ -243,8 +247,6 @@ pub(crate) struct RateLimitPulse {
     pub(crate) delay_ms_max: u64,
 }
 
-/// Read-only snapshot of the admission counters and bucket state, projected by
-/// the control-plane snapshotter into runtime metrics.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RateLimiterCoreSnapshot {
     pub(crate) events_total: u64,
@@ -253,6 +255,7 @@ pub(crate) struct RateLimiterCoreSnapshot {
     pub(crate) delay_seconds_total: f64,
     pub(crate) bucket_tokens: f64,
     pub(crate) bucket_capacity: f64,
+    pub(crate) utilization: f64,
 }
 
 /// Surface-neutral token-bucket admission core for one protected unit.
@@ -323,6 +326,7 @@ impl RateLimiterCore {
                 core: self.clone(),
                 cost,
                 committed: false,
+                measurements: None,
             }),
             AdmissionDecision::WouldWait { retry_after } => Err(retry_after),
         }
@@ -338,12 +342,10 @@ impl RateLimiterCore {
         }
     }
 
-    /// Record that this acquire was delayed for the first time, returning the
-    /// current consumption rate used by the one-shot `Delayed` fact. Bumps the
-    /// delayed counters exactly once per logical acquire.
-    pub(crate) fn note_first_delay(&self) -> f64 {
+    pub(crate) fn note_first_delay(&self, first_wait_ms: u64) -> f64 {
         if let Ok(mut stats) = self.stats.lock() {
             stats.delayed_total += 1;
+            stats.first_wait_ms_total = stats.first_wait_ms_total.saturating_add(first_wait_ms);
             stats.delayed_window += 1;
             stats.pulse_delayed_events += 1;
 
@@ -361,31 +363,34 @@ impl RateLimiterCore {
     /// Record observed wait time after a sleep on the blocked path.
     pub(crate) fn record_waited(&self, waited: Duration) {
         if let Ok(mut stats) = self.stats.lock() {
-            stats.delay_seconds_total += waited.as_secs_f64();
             let waited_ms = waited.as_millis() as u64;
             stats.pulse_delay_ms_total = stats.pulse_delay_ms_total.saturating_add(waited_ms);
             stats.pulse_delay_ms_max = stats.pulse_delay_ms_max.max(waited_ms);
         }
     }
 
-    pub(crate) fn snapshot(&self) -> Option<RateLimiterCoreSnapshot> {
-        // Skip this optional snapshot if a lock is busy or poisoned.
-        let stats = match self.stats.try_lock() {
-            Ok(stats) => stats,
-            Err(_) => return None,
+    pub(crate) fn measure(&self, offer: impl FnOnce(RateLimiterCoreSnapshot)) {
+        let Ok(stats) = self.stats.try_lock() else {
+            return;
         };
-        let bucket = match self.bucket.try_lock() {
-            Ok(bucket) => bucket,
-            Err(_) => return None,
+        let (bucket_tokens, bucket_capacity) = match self.bucket.try_lock() {
+            Ok(bucket) => (bucket.available_at(Instant::now()), bucket.capacity),
+            Err(_) => return,
         };
-        Some(RateLimiterCoreSnapshot {
+        let utilization = if bucket_capacity > 0.0 {
+            (1.0 - bucket_tokens / bucket_capacity).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        offer(RateLimiterCoreSnapshot {
             events_total: stats.events_total,
             delayed_total: stats.delayed_total,
             tokens_consumed_total: stats.tokens_consumed_total,
-            delay_seconds_total: stats.delay_seconds_total,
-            bucket_tokens: bucket.available_at(Instant::now()),
-            bucket_capacity: bucket.capacity,
-        })
+            delay_seconds_total: stats.first_wait_ms_total as f64 / 1000.0,
+            bucket_tokens,
+            bucket_capacity,
+            utilization,
+        });
     }
 
     /// Emit an activity pulse if the pulse window has elapsed, resetting the
@@ -521,14 +526,6 @@ impl RateLimiterCore {
     }
 }
 
-/// Shared cancellable async acquisition helper (FLOWIP-114o / FLOWIP-115d).
-///
-/// Both the effect-boundary and source-boundary paths (and any future
-/// waiting-capable surface) delegate here, so the live I/O surfaces share one
-/// accounting and lifecycle implementation. It awaits its permit with
-/// `tokio::time::sleep` (a cancellable future) and returns once a token has
-/// been consumed.
-///
 /// Invariants: it holds no bucket, stats, or lifecycle lock across `await`; it
 /// emits the one-shot `Delayed` fact through `on_first_delay` before the first
 /// sleep; and if the future is dropped before admission completes, no token is
@@ -549,9 +546,10 @@ where
             AdmissionDecision::WouldWait { retry_after } => {
                 if !delayed_this_acquire {
                     delayed_this_acquire = true;
-                    let current_rate = core.note_first_delay();
+                    let delay_ms = retry_after.as_millis() as u64;
+                    let current_rate = core.note_first_delay(delay_ms);
                     on_first_delay(RateLimitDelayEvent {
-                        delay_ms: retry_after.as_millis() as u64,
+                        delay_ms,
                         current_rate,
                         limit_rate: core.limit_rate,
                     });
@@ -583,9 +581,10 @@ where
             Err(retry_after) => {
                 if !delayed_this_acquire {
                     delayed_this_acquire = true;
-                    let current_rate = core.note_first_delay();
+                    let delay_ms = retry_after.as_millis() as u64;
+                    let current_rate = core.note_first_delay(delay_ms);
                     on_first_delay(RateLimitDelayEvent {
-                        delay_ms: retry_after.as_millis() as u64,
+                        delay_ms,
                         current_rate,
                         limit_rate: core.limit_rate,
                     });
@@ -639,6 +638,12 @@ mod tests {
         assert!((wait.as_secs_f64() - 2.5).abs() < 0.1);
     }
 
+    fn reading(core: &RateLimiterCore) -> RateLimiterCoreSnapshot {
+        let mut reading = None;
+        core.measure(|measured| reading = Some(measured));
+        reading.expect("measurement captured")
+    }
+
     #[test]
     fn uncommitted_reservation_refunds_capacity_without_accounting_an_attempt() {
         let config = validated_rate_limiter_config(1.0, Some(1.0), 1.0).unwrap();
@@ -646,14 +651,11 @@ mod tests {
         let reservation = core.try_reserve_at(1.0, Instant::now()).unwrap();
 
         assert_eq!(core.bucket.lock().unwrap().tokens, 0.0);
-        assert_eq!(
-            core.snapshot().expect("measurement captured").events_total,
-            0
-        );
+        assert_eq!(reading(&core).events_total, 0);
         drop(reservation);
 
         assert_eq!(core.bucket.lock().unwrap().tokens, 1.0);
-        let snapshot = core.snapshot().expect("measurement captured");
+        let snapshot = reading(&core);
         assert_eq!(snapshot.events_total, 0);
         assert_eq!(snapshot.tokens_consumed_total, 0.0);
     }
@@ -665,8 +667,21 @@ mod tests {
         core.try_reserve_at(1.0, Instant::now()).unwrap().commit();
 
         assert!(core.bucket.lock().unwrap().tokens < 0.001);
-        let snapshot = core.snapshot().expect("measurement captured");
+        let snapshot = reading(&core);
         assert_eq!(snapshot.events_total, 1);
         assert_eq!(snapshot.tokens_consumed_total, 1.0);
+    }
+
+    #[test]
+    fn limiter_utilization_empty_bucket_returns_one() {
+        let config = validated_rate_limiter_config(0.001, Some(1.0), 1.0).unwrap();
+        let core = Arc::new(RateLimiterCore::new(config));
+        core.try_reserve_at(1.0, Instant::now()).unwrap().commit();
+
+        let utilization = reading(&core).utilization;
+        assert!(
+            (1.0 - 1e-6..=1.0).contains(&utilization),
+            "utilization {utilization}"
+        );
     }
 }

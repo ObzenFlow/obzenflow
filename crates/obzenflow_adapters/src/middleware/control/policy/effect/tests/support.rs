@@ -2,18 +2,18 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! Shared fixtures for the effect-boundary tests. Everything here is private
-//! to `effect::tests`; production code never sees these helpers.
-
 pub(super) use crate::middleware::control::policy::effect::{
     EffectAttemptOutcome, EffectPolicy, EffectPolicyAttachment, PerEffectPolicyBoundary,
     PolicyAdmission,
 };
 pub(super) use crate::middleware::control::resilience::FinalAdmissionTestGate;
-pub(super) use crate::middleware::control::ControlMiddlewareAggregator;
+pub(super) use crate::middleware::control::ControlPolicies;
 pub(super) use crate::middleware::{MiddlewareAbortCause, MiddlewareContext};
 pub(super) use async_trait::async_trait;
 pub(super) use obzenflow_core::config::{ConfigAddress, ConfigSource};
+pub(super) use obzenflow_core::event::observability::{
+    CircuitBreakerMeasurements, ObservationRecord, RateLimiterMeasurements,
+};
 pub(super) use obzenflow_core::event::payloads::execution_payload::{
     CircuitBreakerFact, ExecutionPayload, RecoveryFact, RetryStopReason,
 };
@@ -22,7 +22,6 @@ pub(super) use obzenflow_core::event::{
     ChainEventFactory, EffectFailureCode, EffectFailureSource, RetryDisposition,
 };
 pub(super) use obzenflow_core::{ChainEvent, StageId, StageKey, WriterId};
-pub(super) use obzenflow_runtime::control_plane::ControlPlaneProvider;
 pub(super) use obzenflow_runtime::effects::{
     EffectBoundary, EffectBoundaryOutcome, EffectBoundaryReport, EffectCursor, EffectError,
     EffectGuarantee, EffectIdentity, RepeatableEffectOperation,
@@ -139,7 +138,7 @@ pub(super) fn test_effective_config_for_factories_with_snapshot(
 pub(super) fn materialize_effect_attachment(
     factory: &dyn MiddlewareFactory,
     config: &StageConfig,
-    control: &Arc<ControlMiddlewareAggregator>,
+    control: &Arc<ControlPolicies>,
     guarantee: EffectGuarantee,
 ) -> Result<EffectPolicyAttachment, String> {
     materialize_owned_effect_attachment(
@@ -154,7 +153,7 @@ pub(super) fn materialize_effect_attachment(
 pub(super) fn materialize_owned_effect_attachment(
     factory: &dyn MiddlewareFactory,
     config: &StageConfig,
-    control: &Arc<ControlMiddlewareAggregator>,
+    control: &Arc<ControlPolicies>,
     guarantee: EffectGuarantee,
     owner: ProtectedUnitOwner,
 ) -> Result<EffectPolicyAttachment, String> {
@@ -200,27 +199,75 @@ pub(super) fn scripted_operation(
     })
 }
 
+#[derive(Clone)]
+pub(super) struct UnitRecords {
+    execution: obzenflow_runtime::execution::RuntimeExecution,
+    flow_id: obzenflow_core::FlowId,
+}
+
+impl UnitRecords {
+    pub(super) fn new() -> Self {
+        Self {
+            execution: obzenflow_runtime::execution::RuntimeExecution::new(
+                obzenflow_runtime::execution::RuntimeMode::Live,
+                None,
+            ),
+            flow_id: obzenflow_core::FlowId::new(),
+        }
+    }
+
+    pub(super) fn install(&self, attachment: &EffectPolicyAttachment, stage_id: StageId) {
+        attachment.install_observation_recorder(
+            self.execution
+                .observation_recorder(self.flow_id, WriterId::from(stage_id)),
+        );
+    }
+
+    fn latest(&self, stage_id: StageId) -> Vec<ObservationRecord> {
+        use obzenflow_core::event::observability::ObservationSource;
+        self.execution
+            .observations()
+            .snapshot()
+            .into_iter()
+            .filter(|packet| packet.capture.observer == WriterId::from(stage_id))
+            .flat_map(|packet| packet.records)
+            .collect()
+    }
+
+    pub(super) fn breaker(&self, stage_id: StageId) -> Option<CircuitBreakerMeasurements> {
+        self.latest(stage_id)
+            .into_iter()
+            .rev()
+            .find_map(|record| match record {
+                ObservationRecord::CircuitBreakerMeasurements(measurements) => Some(measurements),
+                _ => None,
+            })
+    }
+
+    pub(super) fn limiter(&self, stage_id: StageId) -> Option<RateLimiterMeasurements> {
+        self.latest(stage_id)
+            .into_iter()
+            .rev()
+            .find_map(|record| match record {
+                ObservationRecord::RateLimiterMeasurements(measurements) => Some(measurements),
+                _ => None,
+            })
+    }
+}
+
 pub(super) fn materialized_resilience(
     factory: Box<dyn MiddlewareFactory>,
-) -> (
-    EffectPolicyAttachment,
-    Arc<ControlMiddlewareAggregator>,
-    StageId,
-) {
+) -> (EffectPolicyAttachment, UnitRecords, StageId) {
     materialized_resilience_with_snapshot(factory, &ResolvedRuntimeConfig::builtin_defaults())
 }
 
 pub(super) fn materialized_resilience_with_snapshot(
     factory: Box<dyn MiddlewareFactory>,
     snapshot: &ResolvedRuntimeConfig,
-) -> (
-    EffectPolicyAttachment,
-    Arc<ControlMiddlewareAggregator>,
-    StageId,
-) {
+) -> (EffectPolicyAttachment, UnitRecords, StageId) {
     let config = test_stage_config_for_factories_with_snapshot(&[factory.as_ref()], snapshot);
     let stage_id = config.stage_id;
-    let control = Arc::new(ControlMiddlewareAggregator::new());
+    let control = Arc::new(ControlPolicies::new());
     let attachment = materialize_effect_attachment(
         factory.as_ref(),
         &config,
@@ -228,7 +275,9 @@ pub(super) fn materialized_resilience_with_snapshot(
         EffectGuarantee::ExactlyOnceIdempotent,
     )
     .expect("resilience aggregate should materialize for an idempotent effect");
-    (attachment, control, stage_id)
+    let records = UnitRecords::new();
+    records.install(&attachment, stage_id);
+    (attachment, records, stage_id)
 }
 
 pub(super) fn file_effect_snapshot(entries: &[(&str, ConfigValue)]) -> ResolvedRuntimeConfig {
@@ -333,13 +382,14 @@ pub(super) fn breaker_transitions(
 pub(super) fn composite_members(
     factory: &dyn MiddlewareFactory,
 ) -> (
-    Arc<ControlMiddlewareAggregator>,
+    UnitRecords,
     StageId,
     Arc<PerEffectPolicyBoundary>,
     StageId,
     Arc<PerEffectPolicyBoundary>,
 ) {
-    let control = Arc::new(ControlMiddlewareAggregator::new());
+    let control = Arc::new(ControlPolicies::new());
+    let records = UnitRecords::new();
     let owner = ProtectedUnitOwner::Composite(StageKey::from("digest"));
     let member = || {
         let config = test_stage_config(factory);
@@ -350,7 +400,8 @@ pub(super) fn composite_members(
             EffectGuarantee::ExactlyOnceIdempotent,
             owner.clone(),
         )
-        .expect("a composite member materializes its share of the unit");
+        .expect("a composite member materializes its handle of the unit");
+        records.install(&attachment, config.stage_id);
         (
             config.stage_id,
             Arc::new(boundary_with_chain(vec![attachment])),
@@ -358,20 +409,12 @@ pub(super) fn composite_members(
     };
     let (map, map_boundary) = member();
     let (reduce, reduce_boundary) = member();
-    (control, map, map_boundary, reduce, reduce_boundary)
+    (records, map, map_boundary, reduce, reduce_boundary)
 }
 
-pub(super) fn effect_limiter_events(
-    control: &ControlMiddlewareAggregator,
-    stage_id: StageId,
-) -> u64 {
-    let snapshots = control.effect_rate_limiter_snapshotters(&stage_id);
-    assert_eq!(
-        snapshots.len(),
-        1,
-        "one effect limiter should be registered"
-    );
-    snapshots[0].1()
-        .expect("uncontended limiter measurements")
+pub(super) fn effect_limiter_events(records: &UnitRecords, stage_id: StageId) -> u64 {
+    records
+        .limiter(stage_id)
+        .expect("one effect limiter offers its measurements")
         .events_total
 }

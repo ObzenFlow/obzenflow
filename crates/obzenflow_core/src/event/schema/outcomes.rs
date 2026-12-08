@@ -3,11 +3,6 @@
 // https://obzenflow.dev
 
 //! Outcomes.
-//!
-//! A typed transform returns one fact, an `outcome![...]` list or
-//! [`Outcomes`], each of which lowers to flat named facts through the
-//! shared [`OutcomeFacts`] marshalling and [`Outcome`] membership
-//! machinery. The returned value is never persisted.
 
 use super::member_set::{EmptySet, WithMember};
 use super::outcome::Outcome;

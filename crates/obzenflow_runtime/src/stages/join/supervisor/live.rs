@@ -637,8 +637,6 @@ fn recorded_rank<'a>(
     (meta.generation, *side, meta.ordinal, meta.key)
 }
 
-/// Run the periodic contract ticks for both join sides (the idle-path block
-/// shared by the unordered and canonical dispatchers).
 async fn run_live_contract_ticks<
     H: UnifiedJoinHandler + Clone + std::fmt::Debug + Send + Sync + 'static,
 >(

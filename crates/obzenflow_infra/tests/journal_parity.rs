@@ -219,8 +219,6 @@ async fn test_journal_physical_order_precedes_event_id_across_authors() {
     let (low, high) = if a.id < b.id { (a, b) } else { (b, a) };
 
     for journal in [&disk_journal, &memory_journal] {
-        // Different event authors still share this physical journal sequence.
-        // Causality must win over the opposite EventId order.
         journal
             .append(high.clone(), Default::default())
             .await

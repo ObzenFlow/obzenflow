@@ -16,8 +16,6 @@ use obzenflow_runtime::stages::common::handler_error::HandlerError;
 use obzenflow_runtime::stages::common::handlers::EffectfulTransformHandler;
 use serde::{Deserialize, Serialize};
 
-/// File-local payloads for the stalled-transition test. The JSON shape is
-/// shared, but the source and transform author different fact identities.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct ProbeEvent {
     value: u64,

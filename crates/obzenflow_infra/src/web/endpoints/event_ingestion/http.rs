@@ -2,17 +2,15 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! FLOWIP-084l: the hosted HTTP admission path shared by `/events` and `/batch`.
-
+use super::admission::{
+    admit_submission, AdmittedRequest, EdgeRefusal, IngestionState, MemberRefusal,
+};
 use super::auth::{authorize_request, header_value};
 use super::contract::{
     refusal_response, IngressErrorCode, SubmissionMemberOutcome, SubmissionMemberResult,
     SubmissionResponse, INVALID_IDEMPOTENCY_KEY,
 };
 use super::settlement::EvidenceState;
-use super::shared::{
-    admit_submission, AdmittedRequest, EdgeRefusal, IngestionState, MemberRefusal,
-};
 use obzenflow_core::ingress::{
     EventSubmission, IngressAttemptContext, IngressAttemptSeq, IngressRequestId,
     InvalidIngressRequestId,

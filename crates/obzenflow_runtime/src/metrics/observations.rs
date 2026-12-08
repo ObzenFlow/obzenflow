@@ -213,6 +213,41 @@ impl LatestObservationMap {
         }))
     }
 
+    pub(crate) fn unit_measurements(
+        &self,
+        observer: WriterId,
+        scope: CaptureScope,
+    ) -> Vec<ObservationRecord> {
+        let Ok(view) = self.view.try_lock() else {
+            return Vec::new();
+        };
+        let mut retained: Vec<&ObservabilityContext> = view
+            .latest
+            .iter()
+            .filter(|(key, packet)| {
+                key.observer == observer && packet.capture.capture_scope == scope
+            })
+            .map(|(_, packet)| packet)
+            .collect();
+        retained.sort_by_key(|packet| packet.capture.capture_seq);
+        retained
+            .into_iter()
+            .flat_map(|packet| {
+                packet
+                    .records
+                    .iter()
+                    .filter(|record| {
+                        matches!(
+                            record,
+                            ObservationRecord::CircuitBreakerMeasurements(_)
+                                | ObservationRecord::RateLimiterMeasurements(_)
+                        )
+                    })
+                    .map(|record| record.with_capture(Some(packet.capture)))
+            })
+            .collect()
+    }
+
     /// An independent copy of the retained values and active scope.
     pub fn retained_copy(&self) -> Self {
         let view = self
@@ -392,6 +427,14 @@ impl ObservationOwner {
 
     pub fn offer(&self, packet: ObservabilityContext) {
         self.registry.offer(packet);
+    }
+
+    pub(crate) fn attach_unit_measurements(&self, packet: &mut ObservabilityContext) {
+        packet.records.extend(
+            self.registry
+                .latest
+                .unit_measurements(self.observer, self.scope),
+        );
     }
 }
 
@@ -601,7 +644,7 @@ mod tests {
     }
 
     #[test]
-    fn owners_share_sequence_across_helper_recreation_and_drop_on_contention() {
+    fn recreated_capture_owner_continues_sequence() {
         let execution = RuntimeExecution::new(RuntimeMode::Live, None);
         let observations = execution.observations();
         let scope = CaptureScope {

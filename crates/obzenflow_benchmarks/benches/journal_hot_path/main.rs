@@ -40,7 +40,6 @@ fn bench(c: &mut Criterion) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let report = serde_json::json!({
             "measurement_contract": support::MEASUREMENT_CONTRACT,
-            // Local validator source-identity check; omit this from shared summaries.
             "compiled_manifest_dir": env!("CARGO_MANIFEST_DIR"),
             "cases": censuses,
         });

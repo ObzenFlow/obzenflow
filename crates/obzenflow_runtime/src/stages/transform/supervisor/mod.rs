@@ -513,10 +513,6 @@ impl<H: UnifiedTransformHandler + Clone + Debug + Send + Sync + 'static> Externa
     }
 }
 
-// ---------------------------------------------------------------------------
-// Helper methods shared by running.rs and draining.rs
-// ---------------------------------------------------------------------------
-
 impl<H: UnifiedTransformHandler + Clone + Debug + Send + Sync + 'static> TransformSupervisor<H> {
     pub(super) async fn check_cycle_guard_data_event(
         &mut self,

@@ -2,9 +2,6 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! Recovery timing, cancellation, and shared-authority laws for the final
-//! `EffectResilience` attachment (FLOWIP-115n).
-
 use super::support::*;
 use crate::middleware::control::resilience::EffectPlanFactory;
 use obzenflow_core::event::payloads::execution_payload::RecoveryFact;
@@ -50,10 +47,8 @@ async fn breaker_free_retry_has_independent_budget_admission_and_evidence() {
             ));
         }
         let factory = compose_effect_controls(controls).expect("supported breaker-free plan");
-        let (attachment, control, stage_id) = materialized_resilience(factory);
-        assert!(control
-            .effect_circuit_breaker_snapshotters(&stage_id)
-            .is_empty());
+        let (attachment, records, stage_id) = materialized_resilience(factory);
+        assert!(records.breaker(stage_id).is_none());
         let boundary = boundary_with_chain(vec![attachment]);
         for input_seq in [101, 102] {
             let calls = Arc::new(AtomicUsize::new(0));
@@ -100,7 +95,7 @@ async fn breaker_free_retry_has_independent_budget_admission_and_evidence() {
                 .all(|event| !event.consumes_data_credit()));
         }
         if limited {
-            assert_eq!(effect_limiter_events(control.as_ref(), stage_id), 6);
+            assert_eq!(effect_limiter_events(&records, stage_id), 6);
         }
     }
 }
@@ -115,11 +110,9 @@ async fn limiter_only_records_each_physical_call_without_retrying_or_breaker_hea
         Box::new(rate_limit(1_000.0)),
     )])
     .expect("limiter-only plan");
-    let (attachment, control, stage_id) = materialized_resilience(factory);
+    let (attachment, records, stage_id) = materialized_resilience(factory);
     let boundary = boundary_with_chain(vec![attachment]);
-    assert!(control
-        .effect_circuit_breaker_snapshotters(&stage_id)
-        .is_empty());
+    assert!(records.breaker(stage_id).is_none());
     for succeeds in [false, true] {
         let calls = Arc::new(AtomicUsize::new(0));
         let report = boundary
@@ -152,7 +145,7 @@ async fn limiter_only_records_each_physical_call_without_retrying_or_breaker_hea
             _ => panic!("limiter-only plan must preserve the physical outcome"),
         }
     }
-    assert_eq!(effect_limiter_events(control.as_ref(), stage_id), 2);
+    assert_eq!(effect_limiter_events(&records, stage_id), 2);
 }
 
 #[tokio::test(start_paused = true)]
@@ -205,7 +198,7 @@ async fn cancellation_after_limiter_reservation_refunds_before_any_physical_call
             )
             .build()
             .expect("cancellable effect plan");
-        let (attachment, control, stage_id) = materialized_resilience(factory);
+        let (attachment, records, stage_id) = materialized_resilience(factory);
         let target = identity_at(501);
         let gate = FinalAdmissionTestGate::new(target.first.cursor.clone(), 0);
         attachment
@@ -231,7 +224,7 @@ async fn cancellation_after_limiter_reservation_refunds_before_any_physical_call
         pending.abort();
         assert!(matches!(pending.await, Err(error) if error.is_cancelled()));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
-        assert_eq!(effect_limiter_events(control.as_ref(), stage_id), 0);
+        assert_eq!(effect_limiter_events(&records, stage_id), 0);
         let start = tokio::time::Instant::now();
         let next = boundary
             .around_repeatable_effect(
@@ -250,7 +243,7 @@ async fn cancellation_after_limiter_reservation_refunds_before_any_physical_call
             "the abandoned reservation must refund the sole token"
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(effect_limiter_events(control.as_ref(), stage_id), 1);
+        assert_eq!(effect_limiter_events(&records, stage_id), 1);
     }
 }
 
@@ -420,7 +413,7 @@ async fn stage_broadcast_configuration_cannot_create_omitted_retry_or_limiter_co
             .is_none());
     }
 
-    let (attachment, control, stage_id) = materialized_resilience_with_snapshot(factory, &snapshot);
+    let (attachment, records, stage_id) = materialized_resilience_with_snapshot(factory, &snapshot);
     let boundary = boundary_with_chain(vec![attachment]);
     let calls = Arc::new(AtomicUsize::new(0));
     let report = boundary
@@ -434,9 +427,7 @@ async fn stage_broadcast_configuration_cannot_create_omitted_retry_or_limiter_co
         .await;
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert!(retry_delays(&report).is_empty());
-    assert!(control
-        .effect_rate_limiter_snapshotters(&stage_id)
-        .is_empty());
+    assert!(records.limiter(stage_id).is_none());
 }
 
 #[tokio::test]
@@ -743,7 +734,7 @@ async fn assert_resilience_limiter_uses_supplied_implicit_burst(snapshot: &Resol
     .rate_limit_each_attempt(crate::middleware::control::rate_limit(1.0))
     .build()
     .expect("burst proof aggregate");
-    let (attachment, control, stage_id) = materialized_resilience_with_snapshot(factory, snapshot);
+    let (attachment, records, stage_id) = materialized_resilience_with_snapshot(factory, snapshot);
     let boundary = boundary_with_chain(vec![attachment]);
     let calls = Arc::new(AtomicUsize::new(0));
     let started = tokio::time::Instant::now();
@@ -764,7 +755,7 @@ async fn assert_resilience_limiter_uses_supplied_implicit_burst(snapshot: &Resol
 
     assert_eq!(started.elapsed(), Duration::ZERO);
     assert_eq!(calls.load(Ordering::SeqCst), 3);
-    assert_eq!(effect_limiter_events(control.as_ref(), stage_id), 3);
+    assert_eq!(effect_limiter_events(&records, stage_id), 3);
 }
 
 #[tokio::test(start_paused = true)]
@@ -993,7 +984,7 @@ async fn retry_limiter_wait_crossing_deadline_refunds_and_preserves_error() {
         .rate_limit_each_attempt(crate::middleware::control::rate_limit(1.0).burst_capacity(1.0))
         .build()
         .expect("attempt-window resilience aggregate");
-        let (attachment, control, stage_id) = materialized_resilience(factory);
+        let (attachment, records, stage_id) = materialized_resilience(factory);
         let boundary = boundary_with_chain(vec![attachment]);
         let calls = Arc::new(AtomicUsize::new(0));
 
@@ -1021,7 +1012,7 @@ async fn retry_limiter_wait_crossing_deadline_refunds_and_preserves_error() {
             retry_exhaustions(&report),
             [(1, RetryStopReason::AttemptStartWindow)]
         );
-        assert_eq!(effect_limiter_events(control.as_ref(), stage_id), 1);
+        assert_eq!(effect_limiter_events(&records, stage_id), 1);
 
         let fresh_started = tokio::time::Instant::now();
         let fresh = boundary
@@ -1036,7 +1027,7 @@ async fn retry_limiter_wait_crossing_deadline_refunds_and_preserves_error() {
             EffectBoundaryOutcome::Executed(Ok(_))
         ));
         assert_eq!(fresh_started.elapsed(), Duration::ZERO);
-        assert_eq!(effect_limiter_events(control.as_ref(), stage_id), 2);
+        assert_eq!(effect_limiter_events(&records, stage_id), 2);
     }
 }
 
@@ -1165,7 +1156,7 @@ async fn stale_initial_reservation_cannot_cross_open_recover_closed_cycle() {
     .rate_limit_each_attempt(crate::middleware::control::rate_limit(1.0).burst_capacity(1.0))
     .build()
     .expect("ABA resilience aggregate");
-    let (attachment, control, stage_id) = materialized_resilience(factory);
+    let (attachment, records, stage_id) = materialized_resilience(factory);
     let target_identity = identity_at(2);
     let gate = FinalAdmissionTestGate::new(target_identity.first.cursor.clone(), 0);
     let resilience = attachment
@@ -1232,7 +1223,7 @@ async fn stale_initial_reservation_cannot_cross_open_recover_closed_cycle() {
         EffectBoundaryOutcome::Executed(Ok(_))
     ));
 
-    assert_eq!(effect_limiter_events(control.as_ref(), stage_id), 3);
+    assert_eq!(effect_limiter_events(&records, stage_id), 3);
     gate.release();
     let target = target.await.expect("target task should complete");
     assert!(matches!(
@@ -1242,7 +1233,7 @@ async fn stale_initial_reservation_cannot_cross_open_recover_closed_cycle() {
     ));
     assert_eq!(target_calls.load(Ordering::SeqCst), 0);
     assert!(settled_attempts(&target).is_empty());
-    assert_eq!(effect_limiter_events(control.as_ref(), stage_id), 3);
+    assert_eq!(effect_limiter_events(&records, stage_id), 3);
 
     let fresh_started = tokio::time::Instant::now();
     let fresh = boundary
@@ -1257,7 +1248,7 @@ async fn stale_initial_reservation_cannot_cross_open_recover_closed_cycle() {
         EffectBoundaryOutcome::Executed(Ok(_))
     ));
     assert_eq!(fresh_started.elapsed(), Duration::ZERO);
-    assert_eq!(effect_limiter_events(control.as_ref(), stage_id), 4);
+    assert_eq!(effect_limiter_events(&records, stage_id), 4);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1278,7 +1269,7 @@ async fn stale_retry_reservation_preserves_last_physical_error_after_recovery_cy
     .rate_limit_each_attempt(crate::middleware::control::rate_limit(1.0).burst_capacity(1.0))
     .build()
     .expect("retry ABA resilience aggregate");
-    let (attachment, control, stage_id) = materialized_resilience(factory);
+    let (attachment, records, stage_id) = materialized_resilience(factory);
     let target_identity = identity_at(12);
     let gate = FinalAdmissionTestGate::new(target_identity.first.cursor.clone(), 1);
     let resilience = attachment
@@ -1347,7 +1338,7 @@ async fn stale_retry_reservation_preserves_last_physical_error_after_recovery_cy
         EffectBoundaryOutcome::Executed(Ok(_))
     ));
 
-    assert_eq!(effect_limiter_events(control.as_ref(), stage_id), 4);
+    assert_eq!(effect_limiter_events(&records, stage_id), 4);
     gate.release();
     let target = target.await.expect("target task should complete");
     assert!(matches!(
@@ -1362,7 +1353,7 @@ async fn stale_retry_reservation_preserves_last_physical_error_after_recovery_cy
         retry_exhaustions(&target),
         [(1, RetryStopReason::CircuitNoLongerClosed)]
     );
-    assert_eq!(effect_limiter_events(control.as_ref(), stage_id), 4);
+    assert_eq!(effect_limiter_events(&records, stage_id), 4);
 
     let fresh_started = tokio::time::Instant::now();
     let fresh = boundary
@@ -1377,11 +1368,11 @@ async fn stale_retry_reservation_preserves_last_physical_error_after_recovery_cy
         EffectBoundaryOutcome::Executed(Ok(_))
     ));
     assert_eq!(fresh_started.elapsed(), Duration::ZERO);
-    assert_eq!(effect_limiter_events(control.as_ref(), stage_id), 5);
+    assert_eq!(effect_limiter_events(&records, stage_id), 5);
 }
 
 #[tokio::test(start_paused = true)]
-async fn open_half_open_recovery_and_chronic_failure_share_one_authority() {
+async fn chronic_failure_after_probe_reopens_breaker() {
     let factory = EffectPlanFactory::with_breaker(
         crate::middleware::control::circuit_breaker()
             .consecutive_failures(1)
@@ -1390,7 +1381,7 @@ async fn open_half_open_recovery_and_chronic_failure_share_one_authority() {
     )
     .build()
     .expect("recovery resilience aggregate");
-    let (attachment, control, stage_id) = materialized_resilience(factory);
+    let (attachment, records, stage_id) = materialized_resilience(factory);
     let boundary = boundary_with_chain(vec![attachment]);
     let calls = Arc::new(AtomicUsize::new(0));
 
@@ -1455,17 +1446,18 @@ async fn open_half_open_recovery_and_chronic_failure_share_one_authority() {
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 3);
 
-    let breaker = control.effect_circuit_breaker_snapshotters(&stage_id);
-    let metrics = breaker[0].1().expect("measurement captured");
+    let metrics = records.breaker(stage_id).expect("measurement captured");
     assert_eq!(metrics.requests_total, 3);
     assert_eq!(metrics.successes_total, 1);
     assert_eq!(metrics.failures_total, 2);
     assert_eq!(metrics.rejections_total, 1);
     assert_eq!(metrics.opened_total, 2);
-    assert!(matches!(
-        metrics.state,
-        obzenflow_runtime::control_plane::CircuitBreakerState::Open
-    ));
+    assert!(chronic.control_events.iter().any(|event| matches!(
+        event.payload,
+        ChainPayload::Execution(ExecutionPayload::CircuitBreaker(
+            CircuitBreakerFact::Opened { .. }
+        ))
+    )));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1479,7 +1471,7 @@ async fn probe_busy_rejection_has_no_attempt_or_committed_permit() {
     .rate_limit_each_attempt(crate::middleware::control::rate_limit(1_000.0).burst_capacity(3.0))
     .build()
     .expect("probe-busy resilience aggregate");
-    let (attachment, control, stage_id) = materialized_resilience(factory);
+    let (attachment, records, stage_id) = materialized_resilience(factory);
     let boundary = Arc::new(boundary_with_chain(vec![attachment]));
 
     let opening = boundary
@@ -1553,7 +1545,7 @@ async fn probe_busy_rejection_has_no_attempt_or_committed_permit() {
         "the zero-attempt completion must remain keyed to the rejected invocation"
     );
     assert_eq!(
-        effect_limiter_events(control.as_ref(), stage_id),
+        effect_limiter_events(&records, stage_id),
         2,
         "only the opening call and active probe may commit permits"
     );
@@ -1565,8 +1557,7 @@ async fn probe_busy_rejection_has_no_attempt_or_committed_permit() {
         EffectBoundaryOutcome::Executed(Ok(_))
     ));
 
-    let breaker = control.effect_circuit_breaker_snapshotters(&stage_id);
-    let metrics = breaker[0].1().expect("measurement captured");
+    let metrics = records.breaker(stage_id).expect("measurement captured");
     assert_eq!(metrics.requests_total, 2);
     assert_eq!(metrics.failures_total, 1);
     assert_eq!(metrics.successes_total, 1);
@@ -1574,7 +1565,7 @@ async fn probe_busy_rejection_has_no_attempt_or_committed_permit() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn composite_members_share_one_breaker_and_write_their_own_evidence() {
+async fn composite_map_outage_rejects_reduce_call() {
     let factory = EffectPlanFactory::with_breaker(
         crate::middleware::control::circuit_breaker()
             .consecutive_failures(1)
@@ -1583,7 +1574,7 @@ async fn composite_members_share_one_breaker_and_write_their_own_evidence() {
     )
     .build()
     .expect("composite breaker aggregate");
-    let (control, map, map_boundary, reduce, reduce_boundary) = composite_members(factory.as_ref());
+    let (records, map, map_boundary, reduce, reduce_boundary) = composite_members(factory.as_ref());
     let calls = Arc::new(AtomicUsize::new(0));
 
     let outage = map_boundary
@@ -1643,14 +1634,17 @@ async fn composite_members_share_one_breaker_and_write_their_own_evidence() {
         "the member whose call caused a transition writes it"
     );
 
-    assert!(
-        control
-            .effect_circuit_breaker_snapshotters(&reduce)
-            .is_empty(),
-        "the shared unit registers its measurements once"
+    let earlier = records
+        .breaker(map)
+        .expect("the map member offers measurements");
+    let metrics = records
+        .breaker(reduce)
+        .expect("the reduce member offers measurements");
+    assert_eq!(
+        (&earlier.unit, &earlier.surface),
+        (&metrics.unit, &metrics.surface),
+        "both members offer the measurements of one unit"
     );
-    let shared = control.effect_circuit_breaker_snapshotters(&map);
-    let metrics = shared[0].1().expect("measurement captured");
     assert_eq!(metrics.requests_total, 2);
     assert_eq!(metrics.failures_total, 1);
     assert_eq!(metrics.successes_total, 1);
@@ -1669,14 +1663,14 @@ async fn half_open_admits_one_probe_across_composite_members() {
     .rate_limit_each_attempt(crate::middleware::control::rate_limit(1_000.0).burst_capacity(3.0))
     .build()
     .expect("composite resilience aggregate");
-    let (control, map, map_boundary, reduce, reduce_boundary) = composite_members(factory.as_ref());
+    let (records, map, map_boundary, reduce, reduce_boundary) = composite_members(factory.as_ref());
 
     map_boundary
         .around_repeatable_effect(
             &identity_at(1),
             &data_event(),
             RepeatableEffectOperation::new(|| async {
-                Err(EffectError::Timeout("open the shared unit".to_string()))
+                Err(EffectError::Timeout("open the composite unit".to_string()))
             }),
         )
         .await;
@@ -1730,11 +1724,16 @@ async fn half_open_admits_one_probe_across_composite_members() {
         EffectBoundaryOutcome::Executed(Ok(_))
     ));
     assert_eq!(
-        effect_limiter_events(control.as_ref(), map),
+        effect_limiter_events(&records, reduce),
         2,
         "one bucket paces both members"
     );
-    assert!(control.effect_rate_limiter_snapshotters(&reduce).is_empty());
+    assert_eq!(
+        records.limiter(map).map(|measurements| measurements.unit),
+        records
+            .limiter(reduce)
+            .map(|measurements| measurements.unit),
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -1750,7 +1749,7 @@ async fn limiter_wait_is_not_a_slow_dependency_sample() {
     .rate_limit_each_attempt(crate::middleware::control::rate_limit(1.0).burst_capacity(1.0))
     .build()
     .expect("rate-limited resilience aggregate");
-    let (attachment, control, stage_id) = materialized_resilience(factory);
+    let (attachment, records, stage_id) = materialized_resilience(factory);
     let boundary = boundary_with_chain(vec![attachment]);
     let calls = Arc::new(AtomicUsize::new(0));
     let started = tokio::time::Instant::now();
@@ -1798,14 +1797,13 @@ async fn limiter_wait_is_not_a_slow_dependency_sample() {
         EffectBoundaryOutcome::Executed(Ok(_))
     ));
 
-    let breaker = control.effect_circuit_breaker_snapshotters(&stage_id);
-    let metrics = breaker[0].1().expect("measurement captured");
+    let metrics = records.breaker(stage_id).expect("measurement captured");
     assert_eq!(metrics.requests_total, 2);
     assert_eq!(metrics.successes_total, 2);
     assert_eq!(metrics.failures_total, 0);
     assert_eq!(metrics.slow_total, 0);
     assert_eq!(metrics.opened_total, 0);
-    assert_eq!(effect_limiter_events(control.as_ref(), stage_id), 2);
+    assert_eq!(effect_limiter_events(&records, stage_id), 2);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1818,7 +1816,7 @@ async fn circuit_opening_cancels_a_queued_limiter_reservation() {
     .rate_limit_each_attempt(crate::middleware::control::rate_limit(1.0).burst_capacity(1.0))
     .build()
     .expect("concurrent resilience aggregate");
-    let (attachment, control, stage_id) = materialized_resilience(factory);
+    let (attachment, records, stage_id) = materialized_resilience(factory);
     let boundary = Arc::new(boundary_with_chain(vec![attachment]));
     let first_started = Arc::new(tokio::sync::Notify::new());
     let release_first = Arc::new(tokio::sync::Notify::new());
@@ -1862,7 +1860,7 @@ async fn circuit_opening_cancels_a_queued_limiter_reservation() {
         })
     };
     tokio::task::yield_now().await;
-    assert_eq!(effect_limiter_events(control.as_ref(), stage_id), 1);
+    assert_eq!(effect_limiter_events(&records, stage_id), 1);
 
     release_first.notify_one();
     let first = first_task.await.unwrap();
@@ -1876,13 +1874,12 @@ async fn circuit_opening_cancels_a_queued_limiter_reservation() {
     assert!(matches!(second.outcome, EffectBoundaryOutcome::Aborted(_)));
     assert_eq!(second_calls.load(Ordering::SeqCst), 0);
     assert_eq!(
-        effect_limiter_events(control.as_ref(), stage_id),
+        effect_limiter_events(&records, stage_id),
         1,
         "the breaker-rejected reservation must not become a committed permit"
     );
 
-    let breaker = control.effect_circuit_breaker_snapshotters(&stage_id);
-    let metrics = breaker[0].1().expect("measurement captured");
+    let metrics = records.breaker(stage_id).expect("measurement captured");
     assert_eq!(metrics.requests_total, 1);
     assert_eq!(metrics.failures_total, 1);
     assert_eq!(metrics.rejections_total, 1);
@@ -1900,7 +1897,7 @@ async fn cancellation_during_limiter_wait_commits_no_permit_or_attempt() {
         .rate_limit_each_attempt(crate::middleware::control::rate_limit(1.0).burst_capacity(1.0))
         .build()
         .expect("rate-limited resilience aggregate");
-        let (attachment, control, stage_id) = materialized_resilience(factory);
+        let (attachment, records, stage_id) = materialized_resilience(factory);
         let boundary = Arc::new(boundary_with_chain(vec![attachment]));
         let calls = Arc::new(AtomicUsize::new(0));
 
@@ -1935,15 +1932,15 @@ async fn cancellation_during_limiter_wait_commits_no_permit_or_attempt() {
         tokio::time::advance(Duration::from_secs(2)).await;
 
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(effect_limiter_events(control.as_ref(), stage_id), 1);
-        let breaker = control.effect_circuit_breaker_snapshotters(&stage_id);
+        assert_eq!(effect_limiter_events(&records, stage_id), 1);
+        let breaker = records.breaker(stage_id);
         if with_breaker {
-            let metrics = breaker[0].1().expect("measurement captured");
+            let metrics = breaker.expect("measurement captured");
             assert_eq!(metrics.requests_total, 1);
             assert_eq!(metrics.successes_total, 1);
             assert_eq!(metrics.failures_total, 0);
         } else {
-            assert!(breaker.is_empty());
+            assert!(breaker.is_none());
         }
     }
 }
@@ -1960,7 +1957,7 @@ async fn cancellation_in_flight_records_an_attempt_without_a_health_sample() {
         .rate_limit_each_attempt(crate::middleware::control::rate_limit(100.0))
         .build()
         .expect("cancellation resilience aggregate");
-        let (attachment, control, stage_id) = materialized_resilience(factory);
+        let (attachment, records, stage_id) = materialized_resilience(factory);
         let boundary = boundary_with_chain(vec![attachment]);
         let started = Arc::new(tokio::sync::Notify::new());
         let task = {
@@ -1985,15 +1982,15 @@ async fn cancellation_in_flight_records_an_attempt_without_a_health_sample() {
         started.notified().await;
         task.abort();
         assert!(matches!(task.await, Err(error) if error.is_cancelled()));
-        assert_eq!(effect_limiter_events(control.as_ref(), stage_id), 1);
-        let breaker = control.effect_circuit_breaker_snapshotters(&stage_id);
+        assert_eq!(effect_limiter_events(&records, stage_id), 1);
+        let breaker = records.breaker(stage_id);
         if with_breaker {
-            let metrics = breaker[0].1().expect("measurement captured");
+            let metrics = breaker.expect("measurement captured");
             assert_eq!(metrics.requests_total, 1);
             assert_eq!(metrics.successes_total, 0);
             assert_eq!(metrics.failures_total, 0);
         } else {
-            assert!(breaker.is_empty());
+            assert!(breaker.is_none());
         }
     }
 }
@@ -2054,7 +2051,7 @@ async fn sink_admission_wait_reports_limiter_delay() {
         )
         .build()
         .unwrap();
-    let (attachment, control, stage) = materialized_resilience(factory);
+    let (attachment, records, stage) = materialized_resilience(factory);
     let boundary = boundary_with_chain(vec![attachment]);
     for seq in 1..=2 {
         let identity = identity_at(seq);
@@ -2087,7 +2084,7 @@ async fn sink_admission_wait_reports_limiter_delay() {
     );
     tokio::time::advance(Duration::from_millis(1500)).await;
     assert_eq!(boundary.sink_admission_wait(effect_type), Duration::ZERO);
-    assert_eq!(effect_limiter_events(&control, stage), 2);
+    assert_eq!(effect_limiter_events(&records, stage), 2);
 }
 
 #[tokio::test(start_paused = true)]
@@ -2099,7 +2096,7 @@ async fn grouped_limiter_charges_each_request() {
     .rate_limit_each_attempt(crate::middleware::control::rate_limit(1000.0).burst_capacity(20.0))
     .build()
     .unwrap();
-    let (attachment, control, stage) = materialized_resilience(factory);
+    let (attachment, records, stage) = materialized_resilience(factory);
     let boundary = boundary_with_chain(vec![attachment]);
     let mut identity = identity_at(1);
     identity.additional = Some(Vec::new());
@@ -2121,7 +2118,7 @@ async fn grouped_limiter_charges_each_request() {
             identity.additional.as_mut().unwrap().push(call.first);
         }
     }
-    assert_eq!(effect_limiter_events(&control, stage), 0);
+    assert_eq!(effect_limiter_events(&records, stage), 0);
     let mut reservations = Some(reservations);
     let operation = RepeatableEffectOperation::new(move || {
         for charge in reservations.take().unwrap() {
@@ -2136,7 +2133,7 @@ async fn grouped_limiter_charges_each_request() {
         report.outcome,
         EffectBoundaryOutcome::Executed(Ok(_))
     ));
-    assert_eq!(effect_limiter_events(&control, stage), 10);
+    assert_eq!(effect_limiter_events(&records, stage), 10);
 }
 
 #[tokio::test(start_paused = true)]
@@ -2188,4 +2185,61 @@ async fn probe_request_closes_group() {
     assert!(
         matches!(boundary.admit_sink_request(&identity_at(3),&parent, obzenflow_runtime::effects::InputHolds::default()).await,SinkAdmission::Admitted(permit) if permit.closes_group)
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn unit_policy_metrics_off_builds_once() {
+    use obzenflow_core::metrics::{ControlSurface, ControlUnit, ControlUnitOwner};
+    let factory = EffectPlanFactory::with_breaker(
+        crate::middleware::control::circuit_breaker()
+            .consecutive_failures(1)
+            .open_for(Duration::from_secs(60))
+            .probes(1),
+    )
+    .rate_limit_each_attempt(crate::middleware::control::rate_limit(1_000.0))
+    .build()
+    .expect("composite breaker and limiter plan");
+    let control = Arc::new(ControlPolicies::new());
+    let owner = ProtectedUnitOwner::Composite(StageKey::from("digest"));
+    let members: Vec<_> = (0..2)
+        .map(|_| {
+            let config = test_stage_config(factory.as_ref());
+            let attachment = materialize_owned_effect_attachment(
+                factory.as_ref(),
+                &config,
+                &control,
+                EffectGuarantee::ExactlyOnceIdempotent,
+                owner.clone(),
+            )
+            .expect("a composite member materializes its handle of the unit");
+            boundary_with_chain(vec![attachment])
+        })
+        .collect();
+    let unit = ControlUnit::new(
+        ControlUnitOwner::Composite(StageKey::from("digest")),
+        ControlSurface::Effect("effect.retry".into()),
+    );
+    assert!(control.breaker(&unit).is_some() && control.limiter(&unit).is_some());
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    members[0]
+        .around_repeatable_effect(
+            &identity_at(1),
+            &data_event(),
+            scripted_operation(calls.clone(), |_| {
+                Err(EffectError::Timeout("map outage".to_string()))
+            }),
+        )
+        .await;
+    let rejected = members[1]
+        .around_repeatable_effect(
+            &identity_at(2),
+            &data_event(),
+            scripted_operation(calls.clone(), |_| Ok(Vec::new())),
+        )
+        .await;
+    assert!(matches!(
+        rejected.outcome,
+        EffectBoundaryOutcome::Aborted(ref reason) if reason.cause.code.as_str() == "circuit_open"
+    ));
 }

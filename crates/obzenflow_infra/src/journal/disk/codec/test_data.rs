@@ -8,8 +8,8 @@ use obzenflow_core::event::context::StageType;
 use obzenflow_core::event::journal_record::JournalRecord;
 use obzenflow_core::event::observability::{
     CaptureReason, CaptureScope, CaptureSeq, CaptureStamp, ExecutionProgress, MeasurementWindow,
-    ObservabilityContext, RateLimiterMeasurements, RuntimeObservability, RuntimeSnapshot,
-    TimingMeasurements,
+    ObservabilityContext, ObservationRecord, RateLimiterMeasurements, RuntimeObservability,
+    RuntimeSnapshot, TimingMeasurements,
 };
 use obzenflow_core::event::payloads::correlation_payload::CorrelationPayload;
 use obzenflow_core::event::provenance::causality_context::{CausalInput, CausalityContext};
@@ -20,6 +20,7 @@ use obzenflow_core::event::provenance::{
 use obzenflow_core::event::status::processing_status::ErrorKind;
 use obzenflow_core::event::vector_clock::VectorClock;
 use obzenflow_core::event::{ChainEventFactory, ChainPayload, CorrelationId};
+use obzenflow_core::metrics::ControlSurface;
 use obzenflow_core::time::MetricsDuration;
 use obzenflow_core::{
     EventId, EventType, FlowId, JournalId, JournalWriterId, ReaderGeneration, StageId, WriterId,
@@ -228,16 +229,29 @@ pub(super) fn record(stage: Stage, index: u64) -> JournalRecord<ChainPayload> {
                 ended_at_ms: event_time,
             },
         }),
-        rate_limiter: (stage == Stage::Source).then_some(RateLimiterMeasurements {
-            events_total: emitted,
-            delayed_total: 0,
-            tokens_consumed_total: emitted as f64,
-            delay_seconds_total: 0.0,
-            bucket_tokens: 999.162083 - index as f64 * 0.875,
-            bucket_capacity: 1000.0,
-        }),
-        ..RuntimeObservability::default()
     });
+    if stage == Stage::Source {
+        let bucket_tokens = 999.162083 - index as f64 * 0.875;
+        observations
+            .records
+            .push(ObservationRecord::RateLimiterMeasurements(
+                RateLimiterMeasurements {
+                    unit: stage.descriptor().0.into(),
+                    surface: ControlSurface::SourcePoll,
+                    capture: Some(CaptureStamp {
+                        capture_seq: CaptureSeq(capture.capture_seq.0.saturating_sub(1)),
+                        ..capture
+                    }),
+                    events_total: emitted,
+                    delayed_total: 0,
+                    tokens_consumed_total: emitted as f64,
+                    delay_seconds_total: 0.0,
+                    bucket_tokens,
+                    bucket_capacity: 1000.0,
+                    utilization: 1.0 - bucket_tokens / 1000.0,
+                },
+            ));
+    }
     observations.runtime_snapshot = Some(RuntimeSnapshot {
         capture: CaptureStamp {
             capture_seq: CaptureSeq(capture.capture_seq.0 + 1),

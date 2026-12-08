@@ -26,6 +26,7 @@ fn empty_extras() -> FlowHandleExtras {
         },
         ingress_evidence: None,
         source_phases: None,
+        execution: None,
         observations: Arc::new(ObservationRegistry::default()),
         host_observations: Arc::new(NoObservations),
         stage_cleanup: Vec::new(),
@@ -208,7 +209,7 @@ async fn cancelled_pipeline_preserves_acknowledged_resource_failures() {
             } else if owner == "publication" {
                 extras
                     .operational_failure
-                    .set(crate::supervised_base::publication::SharedError::from(
+                    .set(crate::supervised_base::publication::RetainedError::from(
                         Box::new(std::io::Error::other("acknowledged child failure"))
                             as Box<dyn Error + Send + Sync>,
                     ))

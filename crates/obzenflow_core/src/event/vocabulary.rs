@@ -6,7 +6,8 @@
 //! these constants confer no routing, publication or supervision authority.
 //!
 //! Literal fragments, never Rust identifier names, define the journal contract.
-//! Fixed names are static; named supervisors use the shared escaping constructor.
+//! Fixed names are static constants. Each named supervisor uses the escaping constructor
+//! `supervisor_event_prefix`.
 
 macro_rules! event_names {
     (@names; $($name:ident => $suffix:literal),+ $(,)?) => {
@@ -101,7 +102,8 @@ event_names! {
     },
 }
 
-/// Supervisor grammar, canonical built-in names and shared occurrence suffixes.
+/// The `supervisor` module contains the supervisor grammar, the canonical built-in names and the
+/// occurrence suffixes of all supervisors.
 /// The supervisor descriptor supplies the instance's name and supervision mode.
 pub mod supervisor {
     pub(crate) const ROOT: &str = "supervisor";

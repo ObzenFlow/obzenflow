@@ -56,7 +56,7 @@ pub struct MetricsAggregatorBuilder {
 
     export_interval: std::time::Duration,
     pipeline_writer: Option<obzenflow_core::event::WriterId>,
-    retry_stages: Vec<StageId>,
+    control_units: super::control_fold::SeededUnits,
     composite_members: HashMap<StageId, StageKey>,
 }
 
@@ -79,7 +79,7 @@ impl MetricsAggregatorBuilder {
             export_interval: std::time::Duration::from_millis(
                 crate::runtime_config::schema::DEFAULT_OBSERVATION_EXPORT_INTERVAL_MS,
             ),
-            retry_stages: Vec::new(),
+            control_units: Default::default(),
             composite_members: HashMap::new(),
         }
     }
@@ -89,8 +89,8 @@ impl MetricsAggregatorBuilder {
         self
     }
 
-    pub(crate) fn with_retry_stages(mut self, stages: Vec<StageId>) -> Self {
-        self.retry_stages = stages;
+    pub(crate) fn with_control_units(mut self, units: super::control_fold::SeededUnits) -> Self {
+        self.control_units = units;
         self
     }
 
@@ -160,7 +160,7 @@ impl MetricsAggregatorBuilder {
         metrics_context.pipeline_writer = self.pipeline_writer;
         metrics_context
             .metrics_store
-            .seed_retry_stages(self.retry_stages);
+            .seed_control_units(self.control_units);
         metrics_context.metrics_store.composite_members = self.composite_members;
 
         Ok(PreparedMetricsAggregator {
@@ -185,7 +185,6 @@ impl PreparedMetricsAggregator {
             system_id,
         } = self;
 
-        // Lifecycle control and explicit export requests share the owned supervisor.
         let (event_sender, event_receiver, state_watcher) =
             ChannelBuilder::<MetricsAggregatorEvent, MetricsAggregatorState>::new()
                 .with_event_buffer(10) // Small buffer, rarely used

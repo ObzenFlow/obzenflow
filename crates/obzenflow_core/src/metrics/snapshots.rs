@@ -12,17 +12,19 @@ use crate::event::observability::{
     EdgeLivenessState, HttpPullMeasurements, HttpSurfaceRouteMetricsSnapshot, MeasurementWindow,
     StageActivity, StageActivitySeconds,
 };
+use crate::event::payloads::execution_payload::{CircuitState, RateLimiterMode};
 use crate::event::payloads::system_payload::{
     ContractName, ContractResultStatusLabel, SystemFeedRole,
 };
 use crate::event::provenance::RetryAccounting;
 use crate::event::status::processing_status::ErrorKind;
-use crate::id::{FlowId, JournalId, StageId, StageKey};
+use crate::id::{FlowId, JournalId, StageId};
 use crate::journal::read::RunJournal;
 use crate::metrics::composite::{
     CompositeContract, CompositeDurationHistogram, CompositeDurationInvalid, CompositeMemberHealth,
     CompositePortTraffic,
 };
+use crate::metrics::control_unit::ControlUnit;
 use crate::metrics::Percentile;
 use crate::time::MetricsDuration;
 use serde::{Deserialize, Serialize};
@@ -87,66 +89,30 @@ pub struct AppMetricsSnapshot {
     /// Dropped events by flow name
     pub dropped_events: HashMap<StageId, f64>,
 
-    /// Circuit breaker state by protected unit (0=closed, 0.5=half_open, 1=open)
-    pub circuit_breaker_state: HashMap<ControlUnit, f64>,
-
-    /// Circuit breaker rejection rate by protected unit (0.0-1.0)
+    pub circuit_breaker_state: HashMap<ControlUnit, CircuitState>,
     pub circuit_breaker_rejection_rate: HashMap<ControlUnit, f64>,
-
-    /// Circuit breaker consecutive failures by protected unit
-    pub circuit_breaker_consecutive_failures: HashMap<ControlUnit, f64>,
-
-    /// Circuit breaker requests processed total by stage (monotonic counter)
-    pub circuit_breaker_requests_total: HashMap<StageId, u64>,
-
-    /// Circuit breaker requests rejected total by stage (monotonic counter)
-    pub circuit_breaker_rejections_total: HashMap<StageId, u64>,
-
-    /// Circuit breaker times entered Open by protected unit (monotonic counter).
+    pub circuit_breaker_consecutive_failures: HashMap<ControlUnit, u64>,
+    pub circuit_breaker_requests_total: HashMap<ControlUnit, u64>,
+    pub circuit_breaker_rejections_total: HashMap<ControlUnit, u64>,
     pub circuit_breaker_opened_total: HashMap<ControlUnit, u64>,
-
-    /// Circuit breaker allowed calls classified as non-failures by protected unit (monotonic counter).
-    ///
-    /// This is "success" from the breaker’s perspective (i.e., it did not count as an
-    /// infra failure toward opening), not necessarily domain-level success.
     pub circuit_breaker_successes_total: HashMap<ControlUnit, u64>,
-
-    /// Circuit breaker allowed calls classified as failures by protected unit (monotonic counter).
-    ///
-    /// These are calls that counted toward breaker opening (e.g. Timeout/Remote failures).
     pub circuit_breaker_failures_total: HashMap<ControlUnit, u64>,
-
-    /// Circuit breaker slow physical calls by stage (monotonic counter).
-    pub circuit_breaker_slow_total: HashMap<StageId, u64>,
-
-    /// Circuit breaker time spent in each state by protected unit (monotonic counter, seconds).
-    /// Maps (unit, state) -> seconds_total, where state is one of: "closed", "half_open", "open".
-    pub circuit_breaker_time_in_state_seconds_total: HashMap<(ControlUnit, String), f64>,
+    pub circuit_breaker_slow_total: HashMap<ControlUnit, u64>,
+    pub circuit_breaker_time_in_state_seconds_total: HashMap<(ControlUnit, CircuitState), f64>,
 
     /// Circuit breaker state transitions by stage (monotonic counter).
     /// Maps (StageId, from_state, to_state) -> transitions_total.
     pub circuit_breaker_state_transitions_total: HashMap<(StageId, String, String), u64>,
 
-    /// Rate limiter utilization by protected unit (0.0-1.0)
     pub rate_limiter_utilization: HashMap<ControlUnit, f64>,
-
-    /// Rate limiter events processed total by stage (monotonic counter)
-    pub rate_limiter_events_total: HashMap<StageId, u64>,
-
-    /// Rate limiter delayed events total by stage (monotonic counter)
-    pub rate_limiter_delayed_total: HashMap<StageId, u64>,
-
-    /// Rate limiter tokens consumed total by stage (monotonic counter).
-    pub rate_limiter_tokens_consumed_total: HashMap<StageId, f64>,
-
-    /// Rate limiter total time spent blocked waiting for tokens (seconds, monotonic counter).
-    pub rate_limiter_delay_seconds_total: HashMap<StageId, f64>,
-
-    /// Rate limiter current bucket tokens by stage (FLOWIP-059a-3 Issue 3).
-    pub rate_limiter_bucket_tokens: HashMap<StageId, f64>,
-
-    /// Rate limiter bucket capacity by stage (FLOWIP-059a-3 Issue 3).
-    pub rate_limiter_bucket_capacity: HashMap<StageId, f64>,
+    pub rate_limiter_window_utilization: HashMap<ControlUnit, f64>,
+    pub rate_limiter_mode: HashMap<ControlUnit, RateLimiterMode>,
+    pub rate_limiter_events_total: HashMap<ControlUnit, u64>,
+    pub rate_limiter_delayed_total: HashMap<ControlUnit, u64>,
+    pub rate_limiter_tokens_consumed_total: HashMap<ControlUnit, f64>,
+    pub rate_limiter_delay_seconds_total: HashMap<ControlUnit, f64>,
+    pub rate_limiter_bucket_tokens: HashMap<ControlUnit, f64>,
+    pub rate_limiter_bucket_capacity: HashMap<ControlUnit, f64>,
 
     /// Backpressure window per edge (upstream, downstream) (FLOWIP-086k).
     pub backpressure_window: HashMap<(StageId, StageId), u64>,
@@ -559,15 +525,6 @@ pub struct StageInfraMetrics {
     pub in_flight: u64,
 }
 
-/// The protected unit whose control state a series reports.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum ControlUnit {
-    /// A policy owned by one stage.
-    Stage(StageId),
-    /// A policy shared by the generated members of an authored composite.
-    Composite(StageKey),
-}
-
 /// Stage metadata for display and categorization
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StageMetadata {
@@ -626,6 +583,8 @@ impl Default for AppMetricsSnapshot {
             circuit_breaker_time_in_state_seconds_total: HashMap::new(),
             circuit_breaker_state_transitions_total: HashMap::new(),
             rate_limiter_utilization: HashMap::new(),
+            rate_limiter_window_utilization: HashMap::new(),
+            rate_limiter_mode: HashMap::new(),
             rate_limiter_events_total: HashMap::new(),
             rate_limiter_delayed_total: HashMap::new(),
             rate_limiter_tokens_consumed_total: HashMap::new(),

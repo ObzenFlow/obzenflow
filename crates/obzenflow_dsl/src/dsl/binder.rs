@@ -9,7 +9,7 @@
 //! the adapter-owned checked materialisation gateway and hands only neutral
 //! seams inward (a composed source boundary, a completion gate).
 
-use obzenflow_adapters::middleware::control::ControlMiddlewareAggregator;
+use obzenflow_adapters::middleware::control::ControlPolicies;
 use obzenflow_adapters::middleware::{
     materialize_factory_checked, materialize_factory_checked_with_declaration,
     CheckedMiddlewareSurfaceAttachment, EffectPolicyAttachment, EffectSurface, EffectTypeKey,
@@ -233,7 +233,7 @@ pub(crate) fn materialize_source_poll(
     factory: &dyn MiddlewareFactory,
     config: &StageConfig,
     stage_type: StageType,
-    control_middleware: &Arc<ControlMiddlewareAggregator>,
+    control_middleware: &Arc<ControlPolicies>,
     authored_site: MiddlewareAttachmentSite,
 ) -> Result<SourcePollBinding, String> {
     let surface = MiddlewareSurface::SourcePoll(SourcePollSurface {
@@ -273,7 +273,7 @@ pub(crate) fn bind_effect_policy(
     declared_factory: DeclaredMiddlewareFactory<'_>,
     config: &StageConfig,
     stage_type: StageType,
-    control_middleware: &Arc<ControlMiddlewareAggregator>,
+    control_middleware: &Arc<ControlPolicies>,
     effect: &EffectDeclaration,
     authored_site: MiddlewareAttachmentSite,
     owner: &ProtectedUnitOwner,
@@ -322,7 +322,7 @@ pub(crate) fn materialize_effect_observer(
     factory: &dyn MiddlewareFactory,
     config: &StageConfig,
     stage_type: StageType,
-    control_middleware: &Arc<ControlMiddlewareAggregator>,
+    control_middleware: &Arc<ControlPolicies>,
     effect: &EffectDeclaration,
     authored_site: MiddlewareAttachmentSite,
 ) -> Result<CheckedMiddlewareSurfaceAttachment, String> {
@@ -353,7 +353,7 @@ pub(crate) fn materialize_observer(
     factory: &dyn MiddlewareFactory,
     config: &StageConfig,
     stage_type: StageType,
-    control_middleware: &Arc<ControlMiddlewareAggregator>,
+    control_middleware: &Arc<ControlPolicies>,
     surface_kind: MiddlewareSurfaceKind,
     authored_site: MiddlewareAttachmentSite,
 ) -> Result<CheckedMiddlewareSurfaceAttachment, String> {
@@ -413,7 +413,7 @@ pub(crate) fn materialize_ingress(
     factory: &dyn MiddlewareFactory,
     config: &StageConfig,
     stage_type: StageType,
-    control_middleware: &Arc<ControlMiddlewareAggregator>,
+    control_middleware: &Arc<ControlPolicies>,
     ingress_key: &IngressKey,
     authored_site: MiddlewareAttachmentSite,
 ) -> Result<Arc<dyn IngressBoundaryMiddleware>, String> {

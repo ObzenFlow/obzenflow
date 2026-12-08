@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! Errors shared by application handlers.
+//! `obzenflow::error` re-exports the error types that application handlers return.
 
 pub use obzenflow_core::event::status::processing_status::ErrorKind;
 pub use obzenflow_core::event::{StageFatalCode, StageFatalReason};

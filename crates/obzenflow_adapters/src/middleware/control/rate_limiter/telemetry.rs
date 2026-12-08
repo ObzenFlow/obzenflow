@@ -3,14 +3,10 @@
 // https://obzenflow.dev
 
 //! FLOWIP-115d: rate-limiter lifecycle event construction.
-//!
-//! The admission core ([`super::admission_core`]) is `ChainEvent`-free, so these
-//! helpers live in the shell and turn the core's plain-data outputs into durable
-//! observability `ChainEvent` facts. The shared inherent helpers on
-//! `RateLimiterMiddleware` and the surface adapters call into here.
 
 use obzenflow_core::event::chain_event::{ChainEvent, ChainEventFactory};
 use obzenflow_core::event::payloads::execution_payload::{ExecutionPayload, RateLimiterFact};
+use obzenflow_core::metrics::ControlSurface;
 use obzenflow_core::{StageKey, WriterId};
 
 use super::admission_core::RateLimitDelayEvent;
@@ -26,12 +22,14 @@ pub(super) fn rate_limiter_event(writer_id: WriterId, event: RateLimiterFact) ->
 pub(super) fn delayed_event(
     writer_id: WriterId,
     unit: &StageKey,
+    surface: &ControlSurface,
     info: RateLimitDelayEvent,
 ) -> ChainEvent {
     rate_limiter_event(
         writer_id,
         RateLimiterFact::Delayed {
             unit: unit.clone(),
+            surface: surface.clone(),
             delay_ms: info.delay_ms,
             current_rate: info.current_rate,
             limit_rate: info.limit_rate,

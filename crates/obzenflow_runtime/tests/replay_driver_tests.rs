@@ -466,14 +466,14 @@ async fn the_member_ending_the_merged_records_supplies_the_eof() {
 #[tokio::test]
 async fn a_lineage_that_disagrees_by_recorded_identity_refuses() {
     let writer = WriterId::from(StageId::new());
-    let shared = row(writer);
-    let head = member(&[shared.clone(), row(writer)], "torn");
-    let ancestor = member(&[shared, row(writer)], "parent");
+    let first_row = row(writer);
+    let head = member(&[first_row.clone(), row(writer)], "torn");
+    let ancestor = member(&[first_row, row(writer)], "parent");
     let mut driver = ReplayDriver::merged(head, vec![ancestor]);
     driver
         .next_replayed_event(flow_context())
         .await
-        .expect("the shared record agrees");
+        .expect("the first record of both members agrees");
     let disagreement = driver
         .next_replayed_event(flow_context())
         .await

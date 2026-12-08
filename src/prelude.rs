@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! The small vocabulary shared by ordinary flow applications.
+//! `obzenflow::prelude` re-exports the small set of items that ordinary flow applications import.
 //!
 //! Import specialised capabilities explicitly from their owning facade module.
 

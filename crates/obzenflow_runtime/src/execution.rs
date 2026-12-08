@@ -259,6 +259,11 @@ pub trait ExecutionStrategy: std::fmt::Debug + Send + Sync {
     fn source_phase_for(&self, stage: StageId) -> SourceExecutionPhase;
     /// Whether a stage's heartbeat task should run.
     fn heartbeat_policy_for(&self, stage: StageId) -> HeartbeatExecutionPolicy;
+    /// `reproduces_recording` tells whether the run reproduces a recording to its end, as in a
+    /// replay or a rebuild.
+    fn reproduces_recording(&self) -> bool {
+        false
+    }
 }
 
 /// Live execution: reconstruct nothing.
@@ -363,6 +368,9 @@ impl ExecutionStrategy for Replay {
     fn effect_port_registration_policy(&self) -> EffectPortRegistrationPolicy {
         EffectPortRegistrationPolicy::OptionalStrictReplay
     }
+    fn reproduces_recording(&self) -> bool {
+        true
+    }
     fn source_phase_for(&self, _stage: StageId) -> SourceExecutionPhase {
         SourceExecutionPhase::Replaying
     }
@@ -419,6 +427,9 @@ impl ExecutionStrategy for Rebuild {
     fn effect_port_registration_policy(&self) -> EffectPortRegistrationPolicy {
         EffectPortRegistrationPolicy::Required
     }
+    fn reproduces_recording(&self) -> bool {
+        true
+    }
     fn source_phase_for(&self, _stage: StageId) -> SourceExecutionPhase {
         SourceExecutionPhase::Replaying
     }
@@ -427,9 +438,8 @@ impl ExecutionStrategy for Rebuild {
     }
 }
 
-/// Shared state of a resume run (FLOWIP-120n). Owned jointly by the `Resume`
-/// strategy (reads) and the [`ResumeControl`] handle (writes), so the
-/// read-only [`ExecutionStrategy`] trait stays read-only.
+/// `ResumeState` is the state of a resume run. The `Resume` strategy reads it, and the
+/// [`ResumeControl`] handle writes it.
 ///
 /// The per-stage frontier generation starts at 0 (recorded) and advances to
 /// the announced value when the stage's catch-up watermark is delivered; a
@@ -697,6 +707,10 @@ impl RuntimeExecution {
             observations: Arc::new(ObservationRegistry::default()),
             resume: Some(ResumeControl(state)),
         }
+    }
+
+    pub(crate) fn reproduces_recording(&self) -> bool {
+        self.strategy.reproduces_recording()
     }
 
     /// The resume write handle; `None` outside `RuntimeMode::Resume`.

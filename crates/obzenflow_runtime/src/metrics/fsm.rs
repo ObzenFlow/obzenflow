@@ -13,15 +13,15 @@ use obzenflow_core::event::context::StageType;
 use obzenflow_core::event::observability::{HttpPullMeasurements, HttpSurfaceRouteMetricsSnapshot};
 use obzenflow_core::event::observability::{MeasurementWindow, RuntimeObservability};
 use obzenflow_core::event::payloads::execution_payload::{
-    CircuitBreakerFact, CircuitState, ExecutionPayload,
+    CircuitBreakerFact, CircuitState, ExecutionPayload, RateLimiterFact,
 };
-use obzenflow_core::event::provenance::{RetryAccounting, RuntimeProvenance};
+use obzenflow_core::event::provenance::{ControlAccounting, RetryAccounting, RuntimeProvenance};
 use obzenflow_core::event::status::processing_status::ErrorKind;
-use obzenflow_core::event::{CausalCoordinate, SystemPayload, WriterId};
+use obzenflow_core::event::{SystemPayload, WriterId};
 use obzenflow_core::id::{FlowId, StageId, SystemId};
 use obzenflow_core::metrics::{
-    BoundaryMetricsView, ContractMetricEdgeKey, ContractMetricsSnapshot, ControlUnit, Percentile,
-    StageMetadata,
+    BoundaryMetricsView, ContractMetricEdgeKey, ContractMetricsSnapshot, ControlSurface,
+    ControlUnit, ControlUnitOwner, Percentile, StageMetadata,
 };
 use obzenflow_core::time::MetricsDuration;
 use obzenflow_core::web::HttpMethod;
@@ -163,46 +163,50 @@ impl std::ops::DerefMut for MetricsAggregatorContext {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-#[doc(hidden)]
-pub struct ObservedCircuitState {
-    pub value: f64,
-    pub event_time: u64,
-    pub writer: CausalCoordinate,
-    pub sequence: u64,
-}
-
-impl ObservedCircuitState {
-    fn supersedes(&self, current: &Self) -> bool {
-        if self.writer == current.writer {
-            self.sequence > current.sequence
-        } else {
-            self.event_time > current.event_time
+fn fold_control_state(
+    store: &mut MetricsStore,
+    stage_id: StageId,
+    envelope: &JournalRecord<ChainPayload>,
+) {
+    use super::control_fold::ObservedState;
+    fn observed<S>(envelope: &JournalRecord<ChainPayload>, state: S) -> ObservedState<S> {
+        ObservedState {
+            state,
+            event_time: envelope.envelope.provenance.event.processing.event_time,
+            writer: envelope.causal_coordinate(),
+            sequence: envelope.local_sequence(),
         }
     }
-}
-
-fn control_unit(stage_id: StageId, stage_name: Option<&str>, unit: &StageKey) -> ControlUnit {
-    if stage_name.is_none_or(|name| name == unit.as_str()) {
-        ControlUnit::Stage(stage_id)
-    } else {
-        ControlUnit::Composite(unit.clone())
+    let event = &envelope.envelope.provenance.event;
+    let stage_name = Some(event.flow_context.stage_name.as_str());
+    match &envelope.payload {
+        ChainPayload::Execution(ExecutionPayload::CircuitBreaker(fact)) => {
+            let state = match fact {
+                CircuitBreakerFact::Opened { .. } => Some(CircuitState::Open),
+                CircuitBreakerFact::Closed { .. } => Some(CircuitState::Closed),
+                CircuitBreakerFact::HalfOpen { .. } => Some(CircuitState::HalfOpen),
+                CircuitBreakerFact::StateChanged { to_state, .. } => Some(*to_state),
+                CircuitBreakerFact::Rejected { .. } | CircuitBreakerFact::AttemptSettled { .. } => {
+                    None
+                }
+            };
+            if let Some(state) = state {
+                let unit = ControlUnit::of_fact(stage_id, stage_name, fact.unit(), fact.surface());
+                store
+                    .control
+                    .observe_transition(unit, observed(envelope, state));
+            }
+        }
+        ChainPayload::Execution(ExecutionPayload::RateLimiter(
+            fact @ RateLimiterFact::ModeChange { mode_to, .. },
+        )) => {
+            let unit = ControlUnit::of_fact(stage_id, stage_name, fact.unit(), fact.surface());
+            store
+                .control
+                .observe_mode(unit, observed(envelope, *mode_to));
+        }
+        _ => {}
     }
-}
-
-fn observed_latest(
-    observed: &mut HashMap<ControlUnit, u64>,
-    unit: &ControlUnit,
-    observed_at_ms: u64,
-) -> bool {
-    if observed
-        .get(unit)
-        .is_some_and(|latest| *latest > observed_at_ms)
-    {
-        return false;
-    }
-    observed.insert(unit.clone(), observed_at_ms);
-    true
 }
 
 /// Simple metrics storage
@@ -237,33 +241,9 @@ pub struct MetricsStore {
     /// freshness with system-journal stage lifecycle events (separate clock domains).
     pub system_vector_clocks: HashMap<SystemId, u64>,
 
-    // Middleware observability accumulation (FLOWIP-059a)
-    pub circuit_breaker_state: HashMap<ControlUnit, ObservedCircuitState>,
-    pub circuit_breaker_summary_observed_at_ms: HashMap<ControlUnit, u64>,
-    pub circuit_breaker_rejection_rate: HashMap<ControlUnit, f64>,
-    pub circuit_breaker_consecutive_failures: HashMap<ControlUnit, f64>,
-    pub circuit_breaker_requests_total: HashMap<StageId, u64>,
-    pub circuit_breaker_rejections_total: HashMap<StageId, u64>,
-    pub circuit_breaker_opened_total: HashMap<ControlUnit, u64>,
-    pub circuit_breaker_successes_total: HashMap<ControlUnit, u64>,
-    pub circuit_breaker_failures_total: HashMap<ControlUnit, u64>,
-    pub circuit_breaker_slow_total: HashMap<StageId, u64>,
-    pub circuit_breaker_time_in_state_seconds_total: HashMap<(ControlUnit, String), f64>,
+    pub(crate) control: super::control_fold::ControlFold,
+    pub(crate) reproduces_recording: bool,
     pub circuit_breaker_state_transitions_total: HashMap<(StageId, String, String), u64>,
-
-    /// Counts rate-limiter admissions, not guaranteed downstream commits (a later middleware
-    /// returning `Skip`/`Abort` does not refund — FLOWIP-114m known limitation).
-    pub rate_limiter_utilization: HashMap<ControlUnit, f64>,
-    pub rate_limiter_utilization_observed_at_ms: HashMap<ControlUnit, u64>,
-    pub rate_limiter_events_total: HashMap<StageId, u64>,
-    pub rate_limiter_delayed_total: HashMap<StageId, u64>,
-    /// Counts rate-limiter token consumption, not guaranteed downstream commits (a later middleware
-    /// returning `Skip`/`Abort` does not refund — FLOWIP-114m known limitation).
-    pub rate_limiter_tokens_consumed_total: HashMap<StageId, f64>,
-    pub rate_limiter_delay_seconds_total: HashMap<StageId, f64>,
-    // Bucket state for gauge metrics (FLOWIP-059a-3 Issue 3)
-    pub rate_limiter_bucket_tokens: HashMap<StageId, f64>,
-    pub rate_limiter_bucket_capacity: HashMap<StageId, f64>,
 
     // Contract metrics accumulation (FLOWIP-059a)
     pub contract_metrics: ContractMetricsSnapshot,
@@ -293,8 +273,7 @@ pub struct MetricsStore {
 #[derive(Clone, Default)]
 pub struct StageMetrics {
     pub errors_by_kind: HashMap<ErrorKind, u64>,
-    /// Present for a stage the topology gives a retry, or one that committed a retry fact.
-    pub retry: Option<RetryAccounting>,
+    pub control_by_unit: HashMap<ControlSurface, ControlAccounting>,
     // Runtime context metrics (FLOWIP-056c / FLOWIP-059 Phase 6)
     pub last_in_flight: Option<u32>,
     pub last_failures_total: Option<u64>,
@@ -394,16 +373,12 @@ impl StageMetrics {
             let current = self.errors_by_kind.entry(kind.clone()).or_insert(0);
             *current = (*current).max(*count);
         }
-        if self.retry.is_some() || !accounting.retry.is_empty() {
-            let retry = self.retry.get_or_insert_with(RetryAccounting::default);
-            retry.scheduled_total = retry.scheduled_total.max(accounting.retry.scheduled_total);
-            retry.backoff_ms_total = retry
-                .backoff_ms_total
-                .max(accounting.retry.backoff_ms_total);
-            for (outcome, total) in &accounting.retry.calls_by_outcome {
-                let current = retry.calls_by_outcome.entry(*outcome).or_insert(0);
-                *current = (*current).max(*total);
-            }
+        for counts in &accounting.control_by_unit {
+            let retained = self
+                .control_by_unit
+                .entry(counts.surface.clone())
+                .or_insert_with(|| ControlAccounting::new(counts.surface.clone()));
+            merge_control_maxima(retained, counts);
         }
         for count in &accounting.data_outputs_by_event_type {
             let current = self
@@ -431,6 +406,30 @@ impl StageMetrics {
             *current = (*current).max(count.total);
         }
     }
+}
+
+fn merge_control_maxima(retained: &mut ControlAccounting, counts: &ControlAccounting) {
+    let retry = &mut retained.retry;
+    retry.scheduled_total = retry.scheduled_total.max(counts.retry.scheduled_total);
+    retry.backoff_ms_total = retry.backoff_ms_total.max(counts.retry.backoff_ms_total);
+    for (outcome, total) in &counts.retry.calls_by_outcome {
+        let current = retry.calls_by_outcome.entry(*outcome).or_insert(0);
+        *current = (*current).max(*total);
+    }
+    let breaker = &mut retained.circuit_breaker;
+    breaker.opened_total = breaker
+        .opened_total
+        .max(counts.circuit_breaker.opened_total);
+    breaker.slow_total = breaker.slow_total.max(counts.circuit_breaker.slow_total);
+    for (health, total) in &counts.circuit_breaker.calls_by_health {
+        let current = breaker.calls_by_health.entry(*health).or_insert(0);
+        *current = (*current).max(*total);
+    }
+    let limiter = &mut retained.rate_limiter;
+    limiter.delayed_total = limiter.delayed_total.max(counts.rate_limiter.delayed_total);
+    limiter.delay_ms_total = limiter
+        .delay_ms_total
+        .max(counts.rate_limiter.delay_ms_total);
 }
 
 impl BoundaryMetricsView for MetricsStore {
@@ -494,6 +493,10 @@ impl MetricsAggregatorContext {
                     )
                 },
             )),
+            reproduces_recording: inputs
+                .execution
+                .as_ref()
+                .is_some_and(|(_, execution)| execution.reproduces_recording()),
             ..MetricsStore::default()
         };
         // Build maps of journals for tail-read helpers used during export.
@@ -612,7 +615,7 @@ impl MetricsAggregatorResources {
     /// This logic was originally inlined in the `ExportMetrics` action and has
     /// been refactored for reuse. It assumes that any tail-read refresh has
     /// already been applied to `metrics_store`.
-    fn build_app_metrics_snapshot(&self) -> obzenflow_core::metrics::AppMetricsSnapshot {
+    pub(crate) fn build_app_metrics_snapshot(&self) -> obzenflow_core::metrics::AppMetricsSnapshot {
         let store = &self.metrics_store;
         let mut snapshot = obzenflow_core::metrics::AppMetricsSnapshot::default();
 
@@ -628,8 +631,6 @@ impl MetricsAggregatorResources {
         let mut total_events_processed_snapshot: u64 = 0;
         let mut total_event_loops = Some(0u64);
         let mut total_event_loops_with_work = Some(0u64);
-
-        snapshot.retry_metrics = store.retry_by_unit();
 
         // Convert stage metrics to snapshot format
         for (stage_id, metrics) in &store.stage_metrics {
@@ -789,34 +790,11 @@ impl MetricsAggregatorResources {
         snapshot.throughput = store.throughput.latest.clone();
         snapshot.observation_export_interval = Some(self.export_interval);
 
-        // FLOWIP-059a: Middleware metrics
-        snapshot.circuit_breaker_state = store
-            .circuit_breaker_state
-            .iter()
-            .map(|(unit, observed)| (unit.clone(), observed.value))
-            .collect();
-        snapshot.circuit_breaker_rejection_rate = store.circuit_breaker_rejection_rate.clone();
-        snapshot.circuit_breaker_consecutive_failures =
-            store.circuit_breaker_consecutive_failures.clone();
-        snapshot.circuit_breaker_requests_total = store.circuit_breaker_requests_total.clone();
-        snapshot.circuit_breaker_rejections_total = store.circuit_breaker_rejections_total.clone();
-        snapshot.circuit_breaker_opened_total = store.circuit_breaker_opened_total.clone();
-        snapshot.circuit_breaker_successes_total = store.circuit_breaker_successes_total.clone();
-        snapshot.circuit_breaker_failures_total = store.circuit_breaker_failures_total.clone();
-        snapshot.circuit_breaker_slow_total = store.circuit_breaker_slow_total.clone();
-        snapshot.circuit_breaker_time_in_state_seconds_total =
-            store.circuit_breaker_time_in_state_seconds_total.clone();
+        let control_counts = store.control_counts_by_unit();
+        store.control.publish(&control_counts, &mut snapshot);
+        snapshot.retry_metrics = store.retry_by_unit(&control_counts);
         snapshot.circuit_breaker_state_transitions_total =
             store.circuit_breaker_state_transitions_total.clone();
-
-        snapshot.rate_limiter_utilization = store.rate_limiter_utilization.clone();
-        snapshot.rate_limiter_events_total = store.rate_limiter_events_total.clone();
-        snapshot.rate_limiter_delayed_total = store.rate_limiter_delayed_total.clone();
-        snapshot.rate_limiter_tokens_consumed_total =
-            store.rate_limiter_tokens_consumed_total.clone();
-        snapshot.rate_limiter_delay_seconds_total = store.rate_limiter_delay_seconds_total.clone();
-        snapshot.rate_limiter_bucket_tokens = store.rate_limiter_bucket_tokens.clone();
-        snapshot.rate_limiter_bucket_capacity = store.rate_limiter_bucket_capacity.clone();
 
         // FLOWIP-086k: Backpressure metrics (registry snapshot, not event-derived).
         snapshot.backpressure_bypass_enabled =
@@ -969,31 +947,46 @@ impl MetricsAggregatorResources {
 }
 
 impl MetricsStore {
-    pub(crate) fn seed_retry_stages(&mut self, stages: impl IntoIterator<Item = StageId>) {
-        for stage in stages {
-            self.stage_metrics
-                .entry(stage)
-                .or_default()
-                .retry
-                .get_or_insert_with(RetryAccounting::default);
-        }
+    pub(crate) fn seed_control_units(&mut self, units: super::control_fold::SeededUnits) {
+        self.control.seed(units);
     }
 
-    pub(crate) fn retry_by_unit(&self) -> HashMap<ControlUnit, RetryAccounting> {
-        let mut units: HashMap<ControlUnit, RetryAccounting> = HashMap::new();
+    pub(crate) fn control_counts_by_unit(
+        &self,
+    ) -> HashMap<ControlUnit, super::control_fold::UnitCounts> {
+        let mut units: HashMap<ControlUnit, super::control_fold::UnitCounts> = HashMap::new();
         for (stage, metrics) in &self.stage_metrics {
-            let Some(retry) = &metrics.retry else {
-                continue;
-            };
-            let unit = self
+            let owner = self
                 .composite_members
                 .get(stage)
-                .map_or(ControlUnit::Stage(*stage), |composite| {
-                    ControlUnit::Composite(composite.clone())
+                .map_or(ControlUnitOwner::Stage(*stage), |composite| {
+                    ControlUnitOwner::Composite(composite.clone())
                 });
-            units.entry(unit).or_default().add_counts(retry);
+            for (surface, counts) in &metrics.control_by_unit {
+                let unit = units
+                    .entry(ControlUnit::new(owner.clone(), surface.clone()))
+                    .or_default();
+                unit.retry.add_counts(&counts.retry);
+                unit.circuit_breaker.add_counts(&counts.circuit_breaker);
+                unit.rate_limiter.add_counts(&counts.rate_limiter);
+            }
         }
         units
+    }
+
+    pub(crate) fn retry_by_unit(
+        &self,
+        counts: &HashMap<ControlUnit, super::control_fold::UnitCounts>,
+    ) -> HashMap<ControlUnit, RetryAccounting> {
+        let mut retry: HashMap<ControlUnit, RetryAccounting> = counts
+            .iter()
+            .filter(|(_, counts)| !counts.retry.is_empty())
+            .map(|(unit, counts)| (unit.clone(), counts.retry.clone()))
+            .collect();
+        for unit in self.control.seeded_retries() {
+            retry.entry(unit.clone()).or_default();
+        }
+        retry
     }
 
     fn retain_accounting(
@@ -1091,54 +1084,9 @@ impl MetricsStore {
         )
     }
 
-    fn update_control_measurements(&mut self, stage_id: StageId, runtime: &RuntimeObservability) {
-        let unit = ControlUnit::Stage(stage_id);
-        if let Some(cb) = &runtime.circuit_breaker {
-            self.circuit_breaker_requests_total
-                .insert(stage_id, cb.requests_total);
-            self.circuit_breaker_rejections_total
-                .insert(stage_id, cb.rejections_total);
-            self.circuit_breaker_opened_total
-                .insert(unit.clone(), cb.opened_total);
-            self.circuit_breaker_successes_total
-                .insert(unit.clone(), cb.successes_total);
-            self.circuit_breaker_failures_total
-                .insert(unit.clone(), cb.failures_total);
-            self.circuit_breaker_slow_total
-                .insert(stage_id, cb.slow_total);
-            for (state, seconds) in [
-                ("closed", cb.time_closed_seconds),
-                ("open", cb.time_open_seconds),
-                ("half_open", cb.time_half_open_seconds),
-            ] {
-                self.circuit_breaker_time_in_state_seconds_total
-                    .insert((unit.clone(), state.to_string()), seconds);
-            }
-        }
-        if let Some(rl) = &runtime.rate_limiter {
-            self.rate_limiter_events_total
-                .insert(stage_id, rl.events_total);
-            self.rate_limiter_delayed_total
-                .insert(stage_id, rl.delayed_total);
-            self.rate_limiter_tokens_consumed_total
-                .insert(stage_id, rl.tokens_consumed_total);
-            self.rate_limiter_delay_seconds_total
-                .insert(stage_id, rl.delay_seconds_total);
-            self.rate_limiter_bucket_tokens
-                .insert(stage_id, rl.bucket_tokens);
-            self.rate_limiter_bucket_capacity
-                .insert(stage_id, rl.bucket_capacity);
-            if rl.bucket_capacity > 0.0 {
-                self.rate_limiter_utilization.insert(
-                    unit,
-                    (1.0 - rl.bucket_tokens / rl.bucket_capacity).clamp(0.0, 1.0),
-                );
-            }
-        }
-    }
-
     fn refresh_measurements(&mut self, stage_metadata: &HashMap<StageId, StageMetadata>) {
         use obzenflow_core::event::observability::{ObservationRecord, ObservationSource};
+        let active_scope = self.observations.active_scope();
         for packet in self.observations.snapshot() {
             for record in &packet.records {
                 if let ObservationRecord::HttpSurface { snapshot } = record {
@@ -1161,7 +1109,6 @@ impl MetricsStore {
                     .entry(stage_id)
                     .or_default()
                     .merge_runtime_measurements(runtime);
-                self.update_control_measurements(stage_id, runtime);
             }
             let stage_name = stage_metadata
                 .get(&stage_id)
@@ -1169,60 +1116,64 @@ impl MetricsStore {
             let observed_at_ms = packet.capture.observed_at_ms;
             for record in packet.records {
                 match record {
+                    ObservationRecord::CircuitBreakerMeasurements(measurements) => {
+                        if active_scope == Some(packet.capture.capture_scope) {
+                            let unit = ControlUnit::of_fact(
+                                stage_id,
+                                stage_name,
+                                &measurements.unit,
+                                &measurements.surface,
+                            );
+                            self.control.observe_breaker_measurements(
+                                unit,
+                                observed_at_ms,
+                                measurements,
+                            );
+                        }
+                    }
+                    ObservationRecord::RateLimiterMeasurements(measurements) => {
+                        if active_scope == Some(packet.capture.capture_scope) {
+                            let unit = ControlUnit::of_fact(
+                                stage_id,
+                                stage_name,
+                                &measurements.unit,
+                                &measurements.surface,
+                            );
+                            self.control.observe_limiter_measurements(
+                                unit,
+                                observed_at_ms,
+                                measurements,
+                            );
+                        }
+                    }
                     ObservationRecord::CircuitBreakerSummary {
                         unit,
-                        effect_type: None,
-                        consecutive_failures,
+                        surface,
                         rejection_rate,
-                        successes_total,
-                        failures_total,
-                        opened_total,
-                        time_in_closed_seconds,
-                        time_in_open_seconds,
-                        time_in_half_open_seconds,
                         ..
                     } => {
-                        let unit = control_unit(stage_id, stage_name, &unit);
-                        if !observed_latest(
-                            &mut self.circuit_breaker_summary_observed_at_ms,
-                            &unit,
-                            observed_at_ms,
-                        ) {
-                            continue;
-                        }
-                        self.circuit_breaker_consecutive_failures
-                            .insert(unit.clone(), consecutive_failures as f64);
-                        self.circuit_breaker_rejection_rate
-                            .insert(unit.clone(), rejection_rate);
-                        self.circuit_breaker_successes_total
-                            .insert(unit.clone(), successes_total);
-                        self.circuit_breaker_failures_total
-                            .insert(unit.clone(), failures_total);
-                        self.circuit_breaker_opened_total
-                            .insert(unit.clone(), opened_total);
-                        for (state, seconds) in [
-                            ("closed", time_in_closed_seconds),
-                            ("open", time_in_open_seconds),
-                            ("half_open", time_in_half_open_seconds),
-                        ] {
-                            self.circuit_breaker_time_in_state_seconds_total
-                                .insert((unit.clone(), state.to_string()), seconds);
+                        if active_scope == Some(packet.capture.capture_scope) {
+                            let unit = ControlUnit::of_fact(stage_id, stage_name, &unit, &surface);
+                            self.control.observe_rejection_rate(
+                                unit,
+                                observed_at_ms,
+                                rejection_rate,
+                            );
                         }
                     }
                     ObservationRecord::RateLimiterUtilisation {
                         unit,
-                        effect_type: None,
+                        surface,
                         utilization_percent,
                         ..
                     } => {
-                        let unit = control_unit(stage_id, stage_name, &unit);
-                        if observed_latest(
-                            &mut self.rate_limiter_utilization_observed_at_ms,
-                            &unit,
-                            observed_at_ms,
-                        ) {
-                            self.rate_limiter_utilization
-                                .insert(unit, utilization_percent / 100.0);
+                        if active_scope == Some(packet.capture.capture_scope) {
+                            let unit = ControlUnit::of_fact(stage_id, stage_name, &unit, &surface);
+                            self.control.observe_window_utilization(
+                                unit,
+                                observed_at_ms,
+                                utilization_percent / 100.0,
+                            );
                         }
                     }
                     ObservationRecord::HttpPull(measurements) => {
@@ -1489,9 +1440,12 @@ impl MetricsAggregatorAction {
                                 }
                                 true
                             }
-                            ChainPayload::Execution(ExecutionPayload::CircuitBreaker(_)) => {
-                                *journal_kind == MetricsJournalKind::Data
-                            }
+                            ChainPayload::Execution(
+                                ExecutionPayload::CircuitBreaker(_)
+                                | ExecutionPayload::RateLimiter(RateLimiterFact::ModeChange {
+                                    ..
+                                }),
+                            ) => *journal_kind == MetricsJournalKind::Data,
                             _ => false,
                         };
                         // Runtime accounting is a separate factual fold; a business
@@ -1590,44 +1544,8 @@ impl MetricsAggregatorAction {
                                 .or_insert(seq);
                             let current = store.stage_vector_clocks.entry(stage_id).or_default();
                             *current = (*current).max(seq);
-                            if let ChainPayload::Execution(ExecutionPayload::CircuitBreaker(fact)) =
-                                &envelope.payload
-                            {
-                                let state = match fact {
-                                    CircuitBreakerFact::Opened { .. } => Some(1.0),
-                                    CircuitBreakerFact::Closed { .. } => Some(0.0),
-                                    CircuitBreakerFact::HalfOpen { .. } => Some(0.5),
-                                    CircuitBreakerFact::StateChanged { to_state, .. } => {
-                                        Some(match to_state {
-                                            CircuitState::Closed => 0.0,
-                                            CircuitState::Open => 1.0,
-                                            CircuitState::HalfOpen => 0.5,
-                                        })
-                                    }
-                                    _ => None,
-                                };
-                                if let Some(value) = state {
-                                    let unit = control_unit(
-                                        stage_id,
-                                        Some(&event.flow_context.stage_name),
-                                        fact.unit(),
-                                    );
-                                    let observed = ObservedCircuitState {
-                                        value,
-                                        event_time: event.processing.event_time,
-                                        writer: envelope.causal_coordinate(),
-                                        sequence: seq,
-                                    };
-                                    store
-                                        .circuit_breaker_state
-                                        .entry(unit)
-                                        .and_modify(|current| {
-                                            if observed.supersedes(current) {
-                                                *current = observed;
-                                            }
-                                        })
-                                        .or_insert(observed);
-                                }
+                            if event.replay_context.is_none() || store.reproduces_recording {
+                                fold_control_state(store, stage_id, envelope);
                             }
                         }
                         if let Some(meta) = ctx.stage_metadata.get_mut(&stage_id) {
@@ -1858,7 +1776,7 @@ mod tests {
             events_processed_total: 3,
             ..Default::default()
         });
-        assert!(metrics.retry.is_none());
+        assert!(metrics.control_by_unit.is_empty());
     }
 
     #[test]
@@ -1876,14 +1794,20 @@ mod tests {
             calls_by_outcome: [(gave_up, 1)].into(),
             backoff_ms_total: 500,
         };
+        let surface = ControlSurface::Effect("payment.authorize".into());
         let mut metrics = StageMetrics::default();
         for retry in [newer.clone(), older] {
-            metrics.merge_accounting(&ExecutionAccounting {
-                retry,
-                ..Default::default()
-            });
+            let mut accounting = ExecutionAccounting::default();
+            accounting.unit_mut(&surface).retry = retry;
+            metrics.merge_accounting(&accounting);
         }
-        assert_eq!(metrics.retry, Some(newer));
+        assert_eq!(
+            metrics
+                .control_by_unit
+                .get(&surface)
+                .map(|counts| &counts.retry),
+            Some(&newer)
+        );
     }
 
     #[test]

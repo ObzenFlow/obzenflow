@@ -14,14 +14,11 @@
 # The graph table configures how the dependency graph is constructed and thus
 # which crates the checks are performed against
 [graph]
-# If 1 or more target triples (and optionally, target_features) are specified,
-# only the specified targets will be checked when running `cargo deny check`.
-# This means, if a particular package is only ever used as a target specific
-# dependency, such as, for example, the `nix` crate only being used via the
-# `target_family = "unix"` configuration, that only having windows targets in
-# this list would mean the nix crate, as well as any of its exclusive
-# dependencies not shared by any other crates, would be ignored, as the target
-# list here is effectively saying which targets you are building for.
+# This list identifies the targets that you build for. If the list contains one
+# or more targets, cargo-deny checks only these targets. It also ignores each
+# dependency that only targets outside the list use. For example, if the list
+# contains only Windows targets, cargo-deny ignores a `nix` dependency that
+# only Unix targets use.
 targets = [
     # The triple can be any string, but only the target triples built in to
     # rustc (as of 1.40) can be checked against actual config expressions

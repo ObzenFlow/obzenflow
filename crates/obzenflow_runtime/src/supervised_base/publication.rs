@@ -4,13 +4,6 @@
 
 //! Execution-owned publication lifetime. This scope retains work, never
 //! lifecycle facts or permission to invoke a handler.
-//!
-//! SupervisorTaskBuilder installs the owner around each shared runner. New
-//! tasks must explicitly enter a captured scope or use `commit_in` with that
-//! owner; Tokio does not inherit the task-local binding when spawning a task.
-//! With neither a bound nor an explicit owner, standalone callers execute
-//! inline and cancellation follows the caller's future. Retained publication
-//! guarantees require an owner.
 
 use futures::future::{BoxFuture, Shared};
 use futures::FutureExt;
@@ -47,21 +40,21 @@ pub(crate) fn is_admission_closed(mut error: &(dyn Error + 'static)) -> bool {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct SharedError(Arc<dyn Error + Send + Sync>);
+pub(crate) struct RetainedError(Arc<dyn Error + Send + Sync>);
 
-impl std::fmt::Display for SharedError {
+impl std::fmt::Display for RetainedError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.0.fmt(f)
     }
 }
 
-impl Error for SharedError {
+impl Error for RetainedError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         Some(self.0.as_ref())
     }
 }
 
-impl From<BoxError> for SharedError {
+impl From<BoxError> for RetainedError {
     fn from(error: BoxError) -> Self {
         Self(Arc::from(error))
     }
@@ -95,12 +88,12 @@ pub(crate) fn accounting_failed(error: BoxError) -> BoxError {
     error
 }
 
-type Completion = Shared<BoxFuture<'static, Result<(), SharedError>>>;
+type Completion = Shared<BoxFuture<'static, Result<(), RetainedError>>>;
 
 /// An observation of the publications accepted at capture time. It neither
 /// closes admission nor owns a new task. Every captured join is observed.
 #[cfg(test)]
-pub(crate) type PublicationSettlement = Shared<BoxFuture<'static, Result<(), SharedError>>>;
+pub(crate) type PublicationSettlement = Shared<BoxFuture<'static, Result<(), RetainedError>>>;
 
 struct Operation {
     task: tokio::task::AbortHandle,
@@ -121,7 +114,7 @@ struct State {
     operations: BTreeMap<u64, Operation>,
     tail: Option<Shared<BoxFuture<'static, CausalFrontier>>>,
     inputs: CausalFrontier,
-    failure: Option<SharedError>,
+    failure: Option<RetainedError>,
 }
 
 /// One scope per supervisor, retained by its standard handle through joining.
@@ -304,13 +297,13 @@ impl PublicationScope {
         }
     }
 
-    pub(crate) fn first_failure(&self) -> Option<SharedError> {
+    pub(crate) fn first_failure(&self) -> Option<RetainedError> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         Self::reap(&mut state);
         state.failure.clone()
     }
 
-    pub(crate) async fn wait_for_failure(&self) -> SharedError {
+    pub(crate) async fn wait_for_failure(&self) -> RetainedError {
         loop {
             let changed = self.failure_changed.notified();
             tokio::pin!(changed);
@@ -344,7 +337,7 @@ impl PublicationScope {
     }
 
     fn retain_error(&self, error: BoxError) -> BoxError {
-        let error = SharedError::from(error);
+        let error = RetainedError::from(error);
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if is_indeterminate(&error) {
             state.admission = Admission::Poisoned;
@@ -407,9 +400,6 @@ impl PublicationScope {
         .boxed()
     }
 
-    /// Host commands share the publication owner and writer tail, with their
-    /// own bounded admission pool. They cannot consume the FSM's output
-    /// headroom between its admission check and transition actions.
     pub(crate) fn accept_host<T: Send + 'static>(
         self: &Arc<Self>,
         operation: impl Future<Output = Result<T, BoxError>> + Send + 'static,
@@ -455,8 +445,6 @@ impl PublicationScope {
         self.register(slot, operation, self.capture())
     }
 
-    /// Reserved control admission shares the ordinary writer tail. Capacity
-    /// bounds admission only; it cannot overtake an accepted blocked write.
     pub(crate) fn enqueue_control<T: Send + 'static>(
         self: &Arc<Self>,
         operation: impl Future<Output = Result<T, BoxError>> + Send + 'static,
@@ -524,7 +512,7 @@ impl PublicationScope {
                     .admission
                     == Admission::Poisoned;
                 let result = if poisoned {
-                    Err(SharedError::from(Box::new(std::io::Error::other(
+                    Err(RetainedError::from(Box::new(std::io::Error::other(
                         "publication writer is poisoned",
                     )) as BoxError))
                 } else {
@@ -539,14 +527,14 @@ impl PublicationScope {
                         )
                         .await
                     {
-                        Ok(result) => result.map_err(SharedError::from),
+                        Ok(result) => result.map_err(RetainedError::from),
                         Err(_) => {
                             scope
                                 .state
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .admission = Admission::Poisoned;
-                            Err(SharedError::from(Box::new(std::io::Error::other(
+                            Err(RetainedError::from(Box::new(std::io::Error::other(
                                 "publication accounting panicked",
                             ))
                                 as BoxError))
@@ -576,7 +564,7 @@ impl PublicationScope {
             let abort = task.abort_handle();
             let completion = async move {
                 task.await
-                    .unwrap_or_else(|error| Err(SharedError::from(Box::new(error) as BoxError)))
+                    .unwrap_or_else(|error| Err(RetainedError::from(Box::new(error) as BoxError)))
             }
             .boxed()
             .shared();
@@ -599,7 +587,7 @@ impl PublicationScope {
 
     /// Every waiter uses retained completion clones. Cancelling a join cannot
     /// consume another waiter's capability or release accepted work.
-    pub(crate) async fn join(&self) -> Result<(), SharedError> {
+    pub(crate) async fn join(&self) -> Result<(), RetainedError> {
         self.close();
         loop {
             let next = {

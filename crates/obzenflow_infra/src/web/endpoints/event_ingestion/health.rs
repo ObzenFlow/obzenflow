@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-use super::shared::join_path;
+use super::admission::join_path;
 use super::IngestionState;
 use async_trait::async_trait;
 use obzenflow_core::web::{
