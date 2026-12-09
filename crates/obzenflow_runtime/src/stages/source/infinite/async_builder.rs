@@ -92,6 +92,13 @@ impl<H: UnifiedAsyncInfiniteSourceHandler + Send + Sync + 'static> SupervisorBui
         if let Some(boundary) = &self.config.source_boundary {
             boundary.install_observation_recorder(instrumentation.observation_recorder());
         }
+        if let Some(boundary) = self
+            .source
+            .hosted_ingress_slot()
+            .and_then(|slot| slot.filled().and_then(|filled| filled.boundary.clone()))
+        {
+            boundary.install_observation_recorder(instrumentation.observation_recorder());
+        }
         let publications = crate::supervised_base::publication::PublicationScope::new();
         let heartbeat_config = HeartbeatConfig::default();
         let heartbeat = if self

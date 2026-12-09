@@ -10,7 +10,6 @@
 //! (FLOWIP-115d AC20). It returns plain data; the adapters turn that data into
 //! lifecycle/control facts.
 
-use obzenflow_core::event::observability::CaptureReason;
 use obzenflow_core::event::payloads::execution_payload::RateLimiterMode as RecordedRateLimiterMode;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -182,30 +181,17 @@ pub(crate) enum AdmissionDecision {
     WouldWait { retry_after: Duration },
 }
 
-/// Private affine reservation used by `EffectResilience`.
 #[must_use = "an uncommitted rate-limit reservation is cancelled on drop"]
-pub(in crate::middleware::control) struct RateLimitReservation {
+pub(super) struct RateLimitReservation {
     core: Arc<RateLimiterCore>,
     cost: f64,
     committed: bool,
-    measurements: Option<Arc<super::UnitMeasurements>>,
 }
 
 impl RateLimitReservation {
-    pub(super) fn offering_after_commit(
-        mut self,
-        measurements: Arc<super::UnitMeasurements>,
-    ) -> Self {
-        self.measurements = Some(measurements);
-        self
-    }
-
-    pub(in crate::middleware::control) fn commit(mut self) {
+    pub(super) fn commit(mut self) {
         self.core.record_admitted(self.cost);
         self.committed = true;
-        if let Some(measurements) = &self.measurements {
-            measurements.offer(CaptureReason::Record);
-        }
     }
 }
 
@@ -326,7 +312,6 @@ impl RateLimiterCore {
                 core: self.clone(),
                 cost,
                 committed: false,
-                measurements: None,
             }),
             AdmissionDecision::WouldWait { retry_after } => Err(retry_after),
         }
@@ -566,7 +551,7 @@ where
 /// Acquire cancellable capacity without accounting it as an admitted call.
 /// The returned affine handle must be committed immediately before the
 /// physical call; cancellation or breaker rejection simply drops it.
-pub(in crate::middleware::control) async fn acquire_reservation<F>(
+pub(super) async fn acquire_reservation<F>(
     core: &Arc<RateLimiterCore>,
     mut on_first_delay: F,
 ) -> RateLimitReservation

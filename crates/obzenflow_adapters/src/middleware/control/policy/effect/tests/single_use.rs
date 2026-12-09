@@ -497,7 +497,7 @@ async fn effect_resilience_guards_transactional_calls_without_retrying_them() {
     )
     .expect("breaker-only transactional resilience should materialize");
     let records = UnitRecords::new();
-    records.install(&resilience, stage_id);
+    resilience.install_observation_recorder(records.recorder(stage_id));
     let boundary = boundary_with_chain(vec![resilience]);
 
     let calls = Arc::new(AtomicUsize::new(0));
@@ -539,7 +539,7 @@ async fn transactional_missing_commit_consumes_attempt_without_health_sample() {
     )
     .expect("transactional resilience should materialize");
     let records = UnitRecords::new();
-    records.install(&resilience, stage_id);
+    resilience.install_observation_recorder(records.recorder(stage_id));
     let boundary = boundary_with_chain(vec![resilience]);
 
     let calls = Arc::new(AtomicUsize::new(0));
@@ -586,7 +586,7 @@ async fn transactional_terminal_group_failure_preserves_physical_success_sample(
     )
     .expect("transactional resilience should materialize");
     let records = UnitRecords::new();
-    records.install(&resilience, stage_id);
+    resilience.install_observation_recorder(records.recorder(stage_id));
     let boundary = boundary_with_chain(vec![resilience]);
 
     let calls = Arc::new(AtomicUsize::new(0));

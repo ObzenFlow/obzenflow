@@ -188,9 +188,7 @@ pub enum ObservationRecord {
 }
 
 impl ObservationRecord {
-    /// `ObservationRecord::capture` returns the stamp that a measurement record keeps when a
-    /// journal record carries it for another capture.
-    pub fn capture(&self) -> Option<CaptureStamp> {
+    pub(crate) fn capture(&self) -> Option<CaptureStamp> {
         match self {
             Self::CircuitBreakerMeasurements(measurements) => measurements.capture,
             Self::RateLimiterMeasurements(measurements) => measurements.capture,

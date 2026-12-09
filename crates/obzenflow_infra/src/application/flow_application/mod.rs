@@ -1048,10 +1048,6 @@ impl FlowApplication {
                             .await;
                         break 'run (result, Some(flow_name.clone()), run_state, None);
                     }
-                    crate::web::endpoints::event_ingestion::install_ingress_recorder(
-                        &slot,
-                        &flow_handle,
-                    );
                 }
                 for endpoint in endpoints {
                     all_extra_endpoints.push(label_endpoint(&surface_name, endpoint));

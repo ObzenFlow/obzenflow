@@ -242,7 +242,7 @@ pub struct MetricsStore {
     pub system_vector_clocks: HashMap<SystemId, u64>,
 
     pub(crate) control: super::control_fold::ControlFold,
-    pub(crate) reproduces_recording: bool,
+    pub(crate) reproduced_transition: crate::execution::ReproducedTransition,
     pub circuit_breaker_state_transitions_total: HashMap<(StageId, String, String), u64>,
 
     // Contract metrics accumulation (FLOWIP-059a)
@@ -493,10 +493,10 @@ impl MetricsAggregatorContext {
                     )
                 },
             )),
-            reproduces_recording: inputs
-                .execution
-                .as_ref()
-                .is_some_and(|(_, execution)| execution.reproduces_recording()),
+            reproduced_transition: inputs.execution.as_ref().map_or(
+                crate::execution::ReproducedTransition::Skip,
+                |(_, execution)| execution.reproduced_transition(),
+            ),
             ..MetricsStore::default()
         };
         // Build maps of journals for tail-read helpers used during export.
@@ -1424,13 +1424,23 @@ impl MetricsAggregatorAction {
                         if event.writer_id != WriterId::from(*journal_stage) {
                             if *journal_kind == MetricsJournalKind::Data
                                 && event.replay_context.is_some()
-                                && store.reproduces_recording
                             {
-                                crate::supervised_base::publication::observe_record(envelope)
-                                    .map_err(|error| {
-                                        obzenflow_fsm::FsmError::HandlerError(error.to_string())
-                                    })?;
-                                fold_control_state(store, *journal_stage, envelope);
+                                match store.reproduced_transition {
+                                    crate::execution::ReproducedTransition::Keep => {
+                                        crate::supervised_base::publication::observe_record(
+                                            envelope,
+                                        )
+                                        .map_err(
+                                            |error| {
+                                                obzenflow_fsm::FsmError::HandlerError(
+                                                    error.to_string(),
+                                                )
+                                            },
+                                        )?;
+                                        fold_control_state(store, *journal_stage, envelope);
+                                    }
+                                    crate::execution::ReproducedTransition::Skip => {}
+                                }
                             }
                             continue;
                         }
@@ -1555,8 +1565,12 @@ impl MetricsAggregatorAction {
                                 .or_insert(seq);
                             let current = store.stage_vector_clocks.entry(stage_id).or_default();
                             *current = (*current).max(seq);
-                            if event.replay_context.is_none() || store.reproduces_recording {
-                                fold_control_state(store, stage_id, envelope);
+                            match (&event.replay_context, store.reproduced_transition) {
+                                (None, _)
+                                | (Some(_), crate::execution::ReproducedTransition::Keep) => {
+                                    fold_control_state(store, stage_id, envelope)
+                                }
+                                (Some(_), crate::execution::ReproducedTransition::Skip) => {}
                             }
                         }
                         if let Some(meta) = ctx.stage_metadata.get_mut(&stage_id) {
@@ -1805,11 +1819,14 @@ mod tests {
             calls_by_outcome: [(gave_up, 1)].into(),
             backoff_ms_total: 500,
         };
-        let surface = ControlSurface::Effect("payment.authorize".into());
+        let surface = ControlSurface::of_call(
+            obzenflow_core::event::context::StageType::Transform,
+            &"payment.authorize".into(),
+        );
         let mut metrics = StageMetrics::default();
         for retry in [newer.clone(), older] {
             let mut accounting = ExecutionAccounting::default();
-            accounting.unit_mut(&surface).retry = retry;
+            ControlAccounting::entry(&mut accounting.control_by_unit, &surface).retry = retry;
             metrics.merge_accounting(&accounting);
         }
         assert_eq!(

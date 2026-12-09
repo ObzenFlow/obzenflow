@@ -1010,11 +1010,6 @@ impl CircuitBreakerMiddleware {
         (true, Some(event))
     }
 
-    /// Context-aware wrapper around [`transition_to_inner`] that writes the
-    /// lifecycle event into the middleware context (the effect and handler
-    /// paths). The FLOWIP-115a source control ports call `transition_to_inner`
-    /// directly and defer the lifecycle event; the metrics snapshotter still
-    /// reflects the transition.
     fn transition_to(&self, new_state: CircuitState, ctx: &mut MiddlewareContext) -> bool {
         let (transitioned, event) = self.transition_to_inner(new_state);
         if let Some(event) = event {
@@ -1892,24 +1887,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
-    use crate::middleware::control::CapturedRecords;
-
-    fn breaker_measurements(records: &CapturedRecords) -> Vec<CircuitBreakerMeasurements> {
-        records
-            .records()
-            .into_iter()
-            .filter_map(|record| match record {
-                ObservationRecord::CircuitBreakerMeasurements(measured) => Some(measured),
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn captured(breaker: &CircuitBreakerMiddleware) -> Arc<CapturedRecords> {
-        let records = Arc::new(CapturedRecords::default());
-        breaker.install_observation_recorder(records.clone());
-        records
-    }
+    use crate::middleware::control::test_support::{OfferedRecords, UnitRecords};
 
     fn assert_monotonic(measured: &[CircuitBreakerMeasurements]) {
         let counts = |m: &CircuitBreakerMeasurements| {
@@ -1955,23 +1933,23 @@ mod tests {
     fn failures_total_rate_limited_call_returns_zero() {
         let mut breaker = CircuitBreakerMiddleware::new(1);
         breaker.rate_limited_counts_as_failure = true;
-        let records = captured(&breaker);
+        let records = Arc::new(OfferedRecords::default());
+        breaker.install_observation_recorder(records.clone());
 
         breaker.settle_classified_call(
             &FailureClassification::RateLimited(Duration::from_millis(5)),
             &mut live_context(),
         );
 
-        let last = breaker_measurements(&records)
-            .pop()
-            .expect("the call offers a record");
+        let last = records.breakers().pop().expect("the call offers a record");
         assert_eq!((last.requests_total, last.failures_total), (1, 0));
     }
 
     #[test]
     fn breaker_observation_mid_transition_returns_monotonic() {
         let breaker = CircuitBreakerMiddleware::new(u32::MAX as usize);
-        let records = captured(&breaker);
+        let records = Arc::new(OfferedRecords::default());
+        breaker.install_observation_recorder(records.clone());
 
         std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -1995,7 +1973,7 @@ mod tests {
             });
         });
 
-        let measured = breaker_measurements(&records);
+        let measured = records.breakers();
         assert_eq!(measured.last().map(|last| last.opened_total), Some(200));
         assert_monotonic(&measured);
     }
@@ -2003,7 +1981,8 @@ mod tests {
     #[test]
     fn observer_concurrent_calls_returns_monotonic() {
         let breaker = CircuitBreakerMiddleware::new(3);
-        let records = captured(&breaker);
+        let records = Arc::new(OfferedRecords::default());
+        breaker.install_observation_recorder(records.clone());
 
         std::thread::scope(|scope| {
             for thread in 0..4 {
@@ -2022,7 +2001,7 @@ mod tests {
             }
         });
 
-        let measured = breaker_measurements(&records);
+        let measured = records.breakers();
         assert!(measured.len() > 1);
         assert_monotonic(&measured);
     }
@@ -2030,8 +2009,9 @@ mod tests {
     #[test]
     fn summary_window_records_keeps_rejection_rate() {
         let breaker = CircuitBreakerMiddleware::new(u32::MAX as usize);
-        let records = captured(&breaker);
-        let window = Arc::new(CapturedRecords::default());
+        let records = Arc::new(OfferedRecords::default());
+        breaker.install_observation_recorder(records.clone());
+        let window = Arc::new(OfferedRecords::default());
         let mut ctx = live_context().with_observation_recorder(window.clone());
 
         for call in 0..1000 {
@@ -2044,7 +2024,7 @@ mod tests {
             }
         }
 
-        assert_eq!(breaker_measurements(&records).len(), 1001);
+        assert_eq!(records.breakers().len(), 1001);
         let rates: Vec<f64> = window
             .records()
             .into_iter()
@@ -2058,70 +2038,44 @@ mod tests {
         assert_eq!(rates, [0.25]);
     }
 
-    fn recorded_execution(
-        breaker: &CircuitBreakerMiddleware,
-    ) -> obzenflow_runtime::execution::RuntimeExecution {
-        let execution = obzenflow_runtime::execution::RuntimeExecution::new(
-            obzenflow_runtime::execution::RuntimeMode::Live,
-            None,
-        );
-        breaker.install_observation_recorder(execution.observation_recorder(
-            obzenflow_core::FlowId::new(),
-            WriterId::from(StageId::new()),
-        ));
-        execution
-    }
-
-    fn latest_capture(
-        execution: &obzenflow_runtime::execution::RuntimeExecution,
-    ) -> (
-        obzenflow_core::event::observability::CaptureStamp,
-        CircuitBreakerMeasurements,
-    ) {
-        use obzenflow_core::event::observability::ObservationSource;
-        execution
-            .observations()
-            .snapshot()
-            .into_iter()
-            .find_map(|packet| {
-                let capture = packet.capture;
-                packet.records.into_iter().find_map(|record| match record {
-                    ObservationRecord::CircuitBreakerMeasurements(measured) => {
-                        Some((capture, measured))
-                    }
-                    _ => None,
-                })
-            })
-            .expect("the breaker offers a record")
-    }
-
     #[test]
     fn breaker_free_stop_returns_final_record() {
         let breaker = CircuitBreakerMiddleware::new(2);
-        let execution = recorded_execution(&breaker);
+        let records = UnitRecords::new();
+        let stage_id = StageId::new();
+        breaker.install_observation_recorder(records.recorder(stage_id));
         breaker.settle_classified_call(&FailureClassification::Success, &mut live_context());
 
         drop(breaker);
 
-        let (capture, measured) = latest_capture(&execution);
+        let measured = records
+            .breaker(stage_id)
+            .expect("the breaker offers a record");
         assert_eq!(
-            (capture.capture_reason, measured.requests_total),
-            (CaptureReason::Final, 1)
+            (
+                measured.capture.map(|capture| capture.capture_reason),
+                measured.requests_total
+            ),
+            (Some(CaptureReason::Final), 1)
         );
     }
 
     #[test]
     fn breaker_busy_stop_keeps_earlier_record() {
         let breaker = CircuitBreakerMiddleware::new(2);
-        let execution = recorded_execution(&breaker);
+        let records = UnitRecords::new();
+        let stage_id = StageId::new();
+        breaker.install_observation_recorder(records.recorder(stage_id));
         breaker.settle_classified_call(&FailureClassification::Success, &mut live_context());
-        let earlier = latest_capture(&execution);
+        let earlier = records
+            .breaker(stage_id)
+            .expect("the breaker offers a record");
         let stats = breaker.stats.clone();
         let busy = stats.lock().unwrap();
 
         drop(breaker);
         drop(busy);
 
-        assert_eq!(latest_capture(&execution), earlier);
+        assert_eq!(records.breaker(stage_id), Some(earlier));
     }
 }

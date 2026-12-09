@@ -59,9 +59,9 @@ mod factory;
 mod hook_adapters;
 mod telemetry;
 
-pub(in crate::middleware::control) use admission_core::RateLimitReservation;
 use admission_core::{
-    acquire_admission, acquire_reservation, AdmissionDecision, RateLimitDelayEvent, RateLimiterCore,
+    acquire_admission, acquire_reservation, AdmissionDecision, RateLimitDelayEvent,
+    RateLimitReservation, RateLimiterCore,
 };
 use config::ValidatedRateLimiterConfig;
 use telemetry::{delayed_event, rate_limiter_event};
@@ -104,47 +104,19 @@ pub struct RateLimiterMiddleware {
     writer_id: WriterId,
     unit: StageKey,
     surface: ControlSurface,
-    measurements: Arc<UnitMeasurements>,
-}
-
-struct UnitMeasurements {
-    core: Arc<RateLimiterCore>,
-    unit: StageKey,
-    surface: ControlSurface,
     recorder: OnceLock<Arc<dyn ObservationRecorder>>,
 }
 
-impl UnitMeasurements {
-    fn new(core: Arc<RateLimiterCore>, unit: StageKey, surface: ControlSurface) -> Arc<Self> {
-        Arc::new(Self {
-            core,
-            unit,
-            surface,
-            recorder: OnceLock::new(),
-        })
-    }
+#[must_use = "an uncommitted rate-limit permit is cancelled on drop"]
+pub(in crate::middleware::control) struct RateLimitPermit {
+    reservation: RateLimitReservation,
+    limiter: Arc<RateLimiterMiddleware>,
+}
 
-    fn offer(&self, reason: CaptureReason) {
-        let Some(recorder) = self.recorder.get() else {
-            return;
-        };
-        self.core.measure(|reading| {
-            recorder.observe_with_reason(
-                ObservationRecord::RateLimiterMeasurements(RateLimiterMeasurements {
-                    unit: self.unit.clone(),
-                    surface: self.surface.clone(),
-                    capture: None,
-                    events_total: reading.events_total,
-                    delayed_total: reading.delayed_total,
-                    tokens_consumed_total: reading.tokens_consumed_total,
-                    delay_seconds_total: reading.delay_seconds_total,
-                    bucket_tokens: reading.bucket_tokens,
-                    bucket_capacity: reading.bucket_capacity,
-                    utilization: reading.utilization,
-                }),
-                reason,
-            );
-        });
+impl RateLimitPermit {
+    pub(in crate::middleware::control) fn commit(self) {
+        self.reservation.commit();
+        self.limiter.offer_measurements(CaptureReason::Record);
     }
 }
 
@@ -159,11 +131,7 @@ impl RateLimiterMiddleware {
             writer_id: WriterId::from(stage_id),
             unit: self.unit.clone(),
             surface: self.surface.clone(),
-            measurements: UnitMeasurements::new(
-                self.core.clone(),
-                self.unit.clone(),
-                self.surface.clone(),
-            ),
+            recorder: OnceLock::new(),
         }
     }
 
@@ -220,13 +188,12 @@ impl RateLimiterMiddleware {
         surface: ControlSurface,
         config: ValidatedRateLimiterConfig,
     ) -> Self {
-        let core = Arc::new(RateLimiterCore::new(config));
         Self {
-            measurements: UnitMeasurements::new(core.clone(), unit.clone(), surface.clone()),
-            core,
+            core: Arc::new(RateLimiterCore::new(config)),
             writer_id: WriterId::from(stage_id),
             unit,
             surface,
+            recorder: OnceLock::new(),
         }
     }
 
@@ -234,9 +201,32 @@ impl RateLimiterMiddleware {
         &self,
         recorder: Arc<dyn ObservationRecorder>,
     ) {
-        if self.measurements.recorder.set(recorder).is_ok() {
-            self.measurements.offer(CaptureReason::Initial);
+        if self.recorder.set(recorder).is_ok() {
+            self.offer_measurements(CaptureReason::Initial);
         }
+    }
+
+    fn offer_measurements(&self, reason: CaptureReason) {
+        let Some(recorder) = self.recorder.get() else {
+            return;
+        };
+        self.core.measure(|reading| {
+            recorder.observe_with_reason(
+                ObservationRecord::RateLimiterMeasurements(RateLimiterMeasurements {
+                    unit: self.unit.clone(),
+                    surface: self.surface.clone(),
+                    capture: None,
+                    events_total: reading.events_total,
+                    delayed_total: reading.delayed_total,
+                    tokens_consumed_total: reading.tokens_consumed_total,
+                    delay_seconds_total: reading.delay_seconds_total,
+                    bucket_tokens: reading.bucket_tokens,
+                    bucket_capacity: reading.bucket_capacity,
+                    utilization: reading.utilization,
+                }),
+                reason,
+            );
+        });
     }
 
     fn limit_rate(&self) -> f64 {
@@ -274,7 +264,7 @@ impl RateLimiterMiddleware {
                         limit_rate: self.limit_rate(),
                     },
                 ));
-                self.measurements.offer(CaptureReason::Record);
+                self.offer_measurements(CaptureReason::Record);
             }
             ctx.observe(ObservationRecord::RateLimiterUtilisation {
                 unit: self.unit.clone(),
@@ -296,13 +286,13 @@ impl RateLimiterMiddleware {
             Some(holds) => holds.wait_for_limiter(admission).await,
             None => admission.await,
         }
-        self.measurements.offer(CaptureReason::Record);
+        self.offer_measurements(CaptureReason::Record);
     }
 
     pub(in crate::middleware::control) async fn reserve_permit_async(
-        &self,
+        self: &Arc<Self>,
         ctx: &mut MiddlewareContext,
-    ) -> RateLimitReservation {
+    ) -> RateLimitPermit {
         let writer_id = self.writer_id;
         let holds = ctx.input_holds().cloned();
         let reservation = acquire_reservation(&self.core, |info: RateLimitDelayEvent| {
@@ -312,7 +302,10 @@ impl RateLimiterMiddleware {
             Some(holds) => holds.wait_for_limiter(reservation).await,
             None => reservation.await,
         };
-        reservation.offering_after_commit(self.measurements.clone())
+        RateLimitPermit {
+            reservation,
+            limiter: Arc::clone(self),
+        }
     }
 
     pub(in crate::middleware::control) fn observe_resilience_attempt(
@@ -340,14 +333,14 @@ impl RateLimiterMiddleware {
             }
             AdmissionDecision::WouldWait { retry_after } => Some(retry_after),
         };
-        self.measurements.offer(CaptureReason::Record);
+        self.offer_measurements(CaptureReason::Record);
         decision
     }
 }
 
 impl Drop for RateLimiterMiddleware {
     fn drop(&mut self) {
-        self.measurements.offer(CaptureReason::Final);
+        self.offer_measurements(CaptureReason::Final);
     }
 }
 
@@ -374,6 +367,7 @@ mod tests {
     use super::admission_core::RateLimiterMode;
     use super::config::validated_rate_limiter_config;
     use super::*;
+    use crate::middleware::control::test_support::{OfferedRecords, UnitRecords};
     use obzenflow_core::event::observability::ObservationRecord;
     use obzenflow_core::{FlowId, MiddlewareExecutionScope};
     use obzenflow_runtime::execution::{RuntimeExecution, RuntimeMode};
@@ -568,7 +562,7 @@ mod tests {
     }
 
     fn mode_changes(
-        recorded: bool,
+        middleware: &RateLimiterMiddleware,
     ) -> Vec<(
         obzenflow_core::event::payloads::execution_payload::RateLimiterMode,
         obzenflow_core::event::payloads::execution_payload::RateLimiterMode,
@@ -576,13 +570,6 @@ mod tests {
         use obzenflow_core::event::payloads::execution_payload::{
             ExecutionPayload, RateLimiterFact,
         };
-        let middleware = test_middleware(StageId::new(), 100.0, Some(1000.0), 1.0);
-        let execution = RuntimeExecution::new(RuntimeMode::Live, None);
-        if recorded {
-            middleware.install_observation_recorder(
-                execution.observation_recorder(FlowId::new(), StageId::new().into()),
-            );
-        }
         let mut changes = Vec::new();
         for events in [1200, 700, 700, 1200, 100, 100] {
             {
@@ -591,7 +578,7 @@ mod tests {
                 stats.tokens_consumed_window = events as f64;
                 stats.last_summary = Instant::now() - Duration::from_secs(10);
             }
-            middleware.measurements.offer(CaptureReason::Record);
+            middleware.offer_measurements(CaptureReason::Record);
             let mut ctx =
                 MiddlewareContext::with_scope(MiddlewareExecutionScope::LiveEffectBoundary);
             middleware.maybe_emit_summary(&mut ctx);
@@ -613,75 +600,59 @@ mod tests {
 
     #[test]
     fn limiter_recorder_installed_returns_same_modes() {
-        let unrecorded = mode_changes(false);
-        assert!(!unrecorded.is_empty());
-        assert_eq!(mode_changes(true), unrecorded);
-    }
-
-    fn recorded_limiter() -> (RateLimiterMiddleware, RuntimeExecution) {
-        let middleware = test_middleware(StageId::new(), 10.0, Some(10.0), 1.0);
-        let execution = RuntimeExecution::new(RuntimeMode::Live, None);
-        middleware.install_observation_recorder(
-            execution.observation_recorder(FlowId::new(), StageId::new().into()),
-        );
-        (middleware, execution)
-    }
-
-    fn latest_capture(
-        execution: &RuntimeExecution,
-    ) -> (
-        obzenflow_core::event::observability::CaptureStamp,
-        obzenflow_core::event::observability::RateLimiterMeasurements,
-    ) {
-        use obzenflow_core::event::observability::ObservationSource;
-        execution
-            .observations()
-            .snapshot()
-            .into_iter()
-            .find_map(|packet| {
-                let capture = packet.capture;
-                packet.records.into_iter().find_map(|record| match record {
-                    ObservationRecord::RateLimiterMeasurements(measured) => {
-                        Some((capture, measured))
-                    }
-                    _ => None,
-                })
-            })
-            .expect("the limiter offers a record")
+        let unrecorded = test_middleware(StageId::new(), 100.0, Some(1000.0), 1.0);
+        let recorded = test_middleware(StageId::new(), 100.0, Some(1000.0), 1.0);
+        recorded.install_observation_recorder(Arc::new(OfferedRecords::default()));
+        let expected = mode_changes(&unrecorded);
+        assert!(!expected.is_empty());
+        assert_eq!(mode_changes(&recorded), expected);
     }
 
     #[test]
     fn limiter_free_stop_returns_final_record() {
-        let (middleware, execution) = recorded_limiter();
+        let stage_id = StageId::new();
+        let middleware = test_middleware(stage_id, 10.0, Some(10.0), 1.0);
+        let records = UnitRecords::new();
+        middleware.install_observation_recorder(records.recorder(stage_id));
         assert_eq!(middleware.try_admit_ingress(1), None);
 
         drop(middleware);
 
-        let (capture, measured) = latest_capture(&execution);
+        let measured = records
+            .limiter(stage_id)
+            .expect("the limiter offers a record");
         assert_eq!(
-            (capture.capture_reason, measured.events_total),
-            (CaptureReason::Final, 1)
+            (
+                measured.capture.map(|capture| capture.capture_reason),
+                measured.events_total
+            ),
+            (Some(CaptureReason::Final), 1)
         );
     }
 
     #[test]
     fn limiter_busy_stop_keeps_earlier_record() {
-        let (middleware, execution) = recorded_limiter();
+        let stage_id = StageId::new();
+        let middleware = test_middleware(stage_id, 10.0, Some(10.0), 1.0);
+        let records = UnitRecords::new();
+        middleware.install_observation_recorder(records.recorder(stage_id));
         assert_eq!(middleware.try_admit_ingress(1), None);
-        let earlier = latest_capture(&execution);
+        let earlier = records
+            .limiter(stage_id)
+            .expect("the limiter offers a record");
         let core = middleware.core.clone();
         let busy = core.stats_for_test().lock().unwrap();
 
         drop(middleware);
         drop(busy);
 
-        assert_eq!(latest_capture(&execution), earlier);
+        assert_eq!(records.limiter(stage_id), Some(earlier));
     }
 
     #[test]
     fn limiter_concurrent_calls_returns_monotonic() {
         let middleware = test_middleware(StageId::new(), 1_000_000.0, Some(1_000_000.0), 1.0);
-        let records = Arc::new(crate::middleware::control::CapturedRecords::default());
+        let records = Arc::new(OfferedRecords::default());
         middleware.install_observation_recorder(records.clone());
 
         std::thread::scope(|scope| {
@@ -694,14 +665,7 @@ mod tests {
             }
         });
 
-        let measured: Vec<_> = records
-            .records()
-            .into_iter()
-            .filter_map(|record| match record {
-                ObservationRecord::RateLimiterMeasurements(measured) => Some(measured),
-                _ => None,
-            })
-            .collect();
+        let measured = records.limiters();
         assert!(measured.len() > 1);
         for pair in measured.windows(2) {
             let (earlier, later) = (&pair[0], &pair[1]);

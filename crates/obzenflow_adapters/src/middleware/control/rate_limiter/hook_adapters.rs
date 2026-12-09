@@ -292,20 +292,16 @@ mod tests {
 
     #[tokio::test]
     async fn source_limiter_one_poll_returns_record() {
-        use obzenflow_core::event::observability::{ObservationRecord, ObservationSource};
+        use crate::middleware::control::test_support::UnitRecords;
         use obzenflow_core::metrics::ControlSurface;
-        let writer = WriterId::from(StageId::new());
+        let stage_id = StageId::new();
+        let writer = WriterId::from(stage_id);
         let policy = RateLimiterSourcePolicy::new(
-            Arc::new(test_middleware(StageId::new(), 100.0, Some(5.0), 1.0)),
+            Arc::new(test_middleware(stage_id, 100.0, Some(5.0), 1.0)),
             SourceRateLimitPosition::AfterPoll,
         );
-        let execution = obzenflow_runtime::execution::RuntimeExecution::new(
-            obzenflow_runtime::execution::RuntimeMode::Live,
-            None,
-        );
-        policy.install_observation_recorder(
-            execution.observation_recorder(obzenflow_core::FlowId::new(), writer),
-        );
+        let records = UnitRecords::new();
+        policy.install_observation_recorder(records.recorder(stage_id));
         let batch = vec![ChainEventFactory::data_event(
             writer,
             "test.event",
@@ -319,15 +315,8 @@ mod tests {
             .after_poll(SourceBatchFacts::from_events(&batch), &mut ctx)
             .await;
 
-        let measured = execution
-            .observations()
-            .snapshot()
-            .into_iter()
-            .flat_map(|packet| packet.records)
-            .find_map(|record| match record {
-                ObservationRecord::RateLimiterMeasurements(measured) => Some(measured),
-                _ => None,
-            })
+        let measured = records
+            .limiter(stage_id)
             .expect("the source limiter offers its record");
         assert_eq!(
             (measured.surface, measured.events_total),

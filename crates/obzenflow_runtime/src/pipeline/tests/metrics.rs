@@ -105,7 +105,7 @@ fn retry_attachment_topology_seeds_unit() {
     let unit = |stage: StageId| {
         ControlUnit::new(
             ControlUnitOwner::Stage(stage),
-            ControlSurface::Effect("payment.authorize".into()),
+            ControlSurface::of_call(StageType::Transform, &"payment.authorize".into()),
         )
     };
     let units = control_units(&topology);
@@ -175,8 +175,9 @@ fn composite_member_retries_sum_into_unit() {
         composite_members: composite_members(&topology),
         ..MetricsStore::default()
     };
-    let chat = ControlSurface::Effect("obzenflow.ai.chat_completion".into());
-    let payment = ControlSurface::Effect("payment.authorize".into());
+    let chat =
+        ControlSurface::of_call(StageType::Transform, &"obzenflow.ai.chat_completion".into());
+    let payment = ControlSurface::of_call(StageType::Transform, &"payment.authorize".into());
     for (stage, surface, accounting) in [
         (map, &chat, retry(2, gave_up, 500)),
         (reduce, &chat, retry(1, RetryCallOutcome::Succeeded, 250)),

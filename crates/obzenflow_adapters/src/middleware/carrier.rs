@@ -276,12 +276,7 @@ pub enum ProtectedUnit {
     StageLifecycle,
 }
 
-/// Identity of one protected unit: the cross-attempt accounting key.
-///
-/// Keyed by `stage_id` (unique within the flow-scoped binding, the same key the
-/// control aggregator uses) plus the unit. There is no separate `flow_id`: the
-/// binding site carries only the stage id, and the stage id already identifies
-/// the unit within the flow-scoped aggregator.
+/// `ProtectedUnitId` identifies the protected unit of one middleware attachment.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ProtectedUnitId {
     pub stage_id: StageId,
@@ -1015,22 +1010,20 @@ impl<'a> MiddlewareMaterializationContext<'a> {
         }
     }
 
-    /// `MiddlewareMaterializationContext::control_surface` returns the control surface of the
-    /// unit that this context materializes. An effect attachment on a sink gets
-    /// `ControlSurface::SinkDelivery`.
-    pub fn control_surface(&self) -> ControlSurface {
-        let effect_type = || {
-            EffectType::new(
-                self.effect_type
-                    .as_ref()
-                    .map_or("", |effect_type| effect_type.as_str()),
-            )
-        };
-        match self.surface {
-            MiddlewareSurfaceKind::SourcePoll => ControlSurface::SourcePoll,
-            MiddlewareSurfaceKind::Ingress => ControlSurface::Ingress,
-            _ if self.stage_type == StageType::Sink => ControlSurface::SinkDelivery(effect_type()),
-            _ => ControlSurface::Effect(effect_type()),
+    pub(crate) fn control_surface(&self) -> ControlSurface {
+        match &self.bound_surface {
+            MiddlewareSurface::SourcePoll(_) => ControlSurface::SourcePoll,
+            MiddlewareSurface::Ingress(_) => ControlSurface::Ingress,
+            MiddlewareSurface::Effect(surface) => ControlSurface::of_call(
+                self.stage_type,
+                &EffectType::new(surface.effect_type.as_str()),
+            ),
+            MiddlewareSurface::Handler { .. }
+            | MiddlewareSurface::Stateful { .. }
+            | MiddlewareSurface::Join { .. }
+            | MiddlewareSurface::StageLifecycle { .. } => {
+                unreachable!("validated control surface")
+            }
         }
     }
 

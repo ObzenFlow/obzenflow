@@ -460,18 +460,24 @@ async fn retry_scheduled_before_wait_carries_unit() {
     call.abort();
     assert!(matches!(call.await, Err(error) if error.is_cancelled()));
 
-    let unit = obzenflow_core::metrics::ControlSurface::Effect("test.counting".into());
+    let unit = obzenflow_core::metrics::ControlSurface::of_call(
+        obzenflow_core::event::context::StageType::Transform,
+        &"test.counting".into(),
+    );
     let scheduled = journal
         .events()
         .into_iter()
         .find(|record| record.event_type() == "runtime.retry.scheduled")
         .expect("the progress group commits before the wait")
         .authored();
-    let carried = scheduled
-        .runtime
-        .as_ref()
-        .and_then(|runtime| runtime.accounting.unit(&unit))
-        .map(|counts| counts.retry.scheduled_total);
+    let carried = scheduled.runtime.as_ref().and_then(|runtime| {
+        runtime
+            .accounting
+            .control_by_unit
+            .iter()
+            .find(|entry| entry.surface == unit)
+            .map(|entry| entry.retry.scheduled_total)
+    });
     assert_eq!(carried, Some(1));
     assert_eq!(retry_counts(&instrumentation), [(unit, 1)]);
 }
@@ -500,11 +506,17 @@ async fn stage_two_retries_separates_counts() {
         retry_counts(&instrumentation),
         [
             (
-                obzenflow_core::metrics::ControlSurface::Effect("test.affine_counting".into()),
+                obzenflow_core::metrics::ControlSurface::of_call(
+                    obzenflow_core::event::context::StageType::Transform,
+                    &"test.affine_counting".into()
+                ),
                 1
             ),
             (
-                obzenflow_core::metrics::ControlSurface::Effect("test.counting".into()),
+                obzenflow_core::metrics::ControlSurface::of_call(
+                    obzenflow_core::event::context::StageType::Transform,
+                    &"test.counting".into()
+                ),
                 1
             ),
         ]

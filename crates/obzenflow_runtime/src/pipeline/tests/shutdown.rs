@@ -148,7 +148,6 @@ pub async fn application_abort_does_not_turn_owned_child_cancellation_into_failu
             contract_attachments: None,
             ingress_evidence: None,
             source_phases: None,
-            execution: None,
             metrics_journals: None,
             stage_journals: vec![],
             system_journals: vec![journal.clone()],

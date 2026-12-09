@@ -931,6 +931,26 @@ impl RowFeed for UnreachableRows {
     }
 }
 
+fn with_stage_type(
+    mut ctx: EffectInvocationContext,
+    stage_type: StageType,
+) -> EffectInvocationContext {
+    let stage_id = ctx.stage.stage_id;
+    stage_mut(&mut ctx).flow_context = Some(
+        crate::stages::common::supervision::flow_context_factory::make_flow_context(
+            "rows_flow",
+            "rows_flow_id",
+            "rows_stage",
+            stage_id,
+            stage_type,
+        ),
+    );
+    stage_mut(&mut ctx).instrumentation = Some(Arc::new(
+        crate::metrics::instrumentation::StageInstrumentation::new(),
+    ));
+    ctx
+}
+
 fn scheduled_retry_units(
     journal: &MemoryJournal<ChainEvent>,
 ) -> Vec<(obzenflow_core::metrics::ControlSurface, u64)> {
@@ -957,22 +977,94 @@ async fn query_retry_committed_returns_source_poll() {
     let port = Port::to(UnreachableRows);
     let declaration = declaration_for::<crate::queries::QueryCall<RowsFrom>, _>(&port);
     let registry = EffectPortRegistry::collect_from_declarations([&declaration]).unwrap();
-    let mut ctx = ledger_context(
-        journal.clone(),
-        stage,
-        registry.into_run_registry(),
-        vec![declaration.runtime_projection()],
-        None,
+    let ctx = with_stage_type(
+        ledger_context(
+            journal.clone(),
+            stage,
+            registry.into_run_registry(),
+            vec![declaration.runtime_projection()],
+            None,
+        ),
+        StageType::FiniteSource,
     );
-    stage_mut(&mut ctx).instrumentation = Some(Arc::new(
-        crate::metrics::instrumentation::StageInstrumentation::new(),
-    ));
     EffectsCore::new(ctx)
         .query(RowsFrom(0), None)
         .await
         .expect_err("the unreachable feed fails the read");
     assert_eq!(
         scheduled_retry_units(&journal),
+        [(obzenflow_core::metrics::ControlSurface::SourcePoll, 1)]
+    );
+}
+
+struct RowsAfterOneFailure {
+    reads: AtomicUsize,
+}
+
+#[async_trait]
+impl RowFeed for RowsAfterOneFailure {
+    async fn read(
+        &self,
+        from: &RowsFrom,
+        ctx: &crate::queries::QueryContext,
+    ) -> Result<crate::queries::FiniteRead<u64, RowsFrom>, crate::queries::QueryError> {
+        if self.reads.fetch_add(1, Ordering::SeqCst) == 0 {
+            return UnreachableRows.read(from, ctx).await;
+        }
+        RowList.read(from, ctx).await
+    }
+}
+
+#[tokio::test]
+async fn query_retry_reproduced_returns_source_poll() {
+    let stage = StageId::new();
+    let journal = Arc::new(MemoryJournal::new(JournalOwner::stage(stage)));
+    let port = Port::to(RowsAfterOneFailure {
+        reads: AtomicUsize::new(0),
+    });
+    let declaration = declaration_for::<crate::queries::QueryCall<RowsFrom>, _>(&port);
+    let registry = EffectPortRegistry::collect_from_declarations([&declaration]).unwrap();
+    let source = |journal: Arc<MemoryJournal<ChainEvent>>, history: Option<Arc<EffectHistory>>| {
+        with_stage_type(
+            ledger_context(
+                journal,
+                stage,
+                registry.clone().into_run_registry(),
+                vec![declaration.runtime_projection()],
+                history,
+            ),
+            StageType::FiniteSource,
+        )
+    };
+    let live = source(journal.clone(), None);
+    EffectsCore::new(live.clone())
+        .query(RowsFrom(0), None)
+        .await
+        .expect_err("the first read fails");
+    EffectsCore::new(live)
+        .query(RowsFrom(0), None)
+        .await
+        .expect("the second read answers");
+    let cursor = effect_records(&journal)[0].cursor.clone();
+    let erased: Arc<dyn Journal<ChainEvent>> = journal.clone();
+    let recorded = super::super::history::current_cursor_history(&erased, &cursor)
+        .await
+        .unwrap();
+    let history = Arc::new(
+        EffectHistory::from_cursor_history_for_test(
+            cursor.recorded_flow_id.clone(),
+            cursor,
+            recorded,
+        )
+        .expect("index the recorded reads"),
+    );
+    let replay = Arc::new(MemoryJournal::new(JournalOwner::stage(stage)));
+    EffectsCore::new(source(replay.clone(), Some(history)))
+        .query(RowsFrom(0), None)
+        .await
+        .expect("the replay reproduces the answer");
+    assert_eq!(
+        scheduled_retry_units(&replay),
         [(obzenflow_core::metrics::ControlSurface::SourcePoll, 1)]
     );
 }
@@ -1048,16 +1140,16 @@ async fn sink_retry_committed_returns_sink_delivery() {
     let registry = EffectPortRegistry::collect_from_declarations([&declaration])
         .unwrap()
         .into_run_registry();
-    let mut ctx = ledger_context(
-        journal.clone(),
-        stage,
-        registry,
-        vec![declaration.runtime_projection()],
-        None,
+    let ctx = with_stage_type(
+        ledger_context(
+            journal.clone(),
+            stage,
+            registry,
+            vec![declaration.runtime_projection()],
+            None,
+        ),
+        StageType::Sink,
     );
-    stage_mut(&mut ctx).instrumentation = Some(Arc::new(
-        crate::metrics::instrumentation::StageInstrumentation::new(),
-    ));
     let role = perform(|row: &LedgerWritten| RefusedWrite { value: row.value }).through(port);
     let mut group = Box::new(super::super::runtime::SinkGroup::new(
         Arc::new(role),
@@ -1069,7 +1161,10 @@ async fn sink_retry_committed_returns_sink_delivery() {
     assert_eq!(
         scheduled_retry_units(&journal),
         [(
-            obzenflow_core::metrics::ControlSurface::SinkDelivery("test.refused_write".into()),
+            obzenflow_core::metrics::ControlSurface::of_call(
+                obzenflow_core::event::context::StageType::Sink,
+                &"test.refused_write".into()
+            ),
             1
         )]
     );

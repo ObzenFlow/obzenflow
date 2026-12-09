@@ -501,15 +501,11 @@ pub(crate) struct EffectsCore {
 
 impl EffectsCore {
     fn recovery_unit(&self, effect_type: &EffectType) -> ControlSurface {
-        let delivery =
-            self.ctx.stage.flow_context.as_ref().is_some_and(|flow| {
-                flow.stage_type == obzenflow_core::event::context::StageType::Sink
-            });
-        if delivery {
-            ControlSurface::SinkDelivery(effect_type.clone())
-        } else {
-            ControlSurface::Effect(effect_type.clone())
-        }
+        let stage_type = self.ctx.stage.flow_context.as_ref().map_or(
+            obzenflow_core::event::context::StageType::Transform,
+            |flow| flow.stage_type,
+        );
+        ControlSurface::of_call(stage_type, effect_type)
     }
 
     pub(crate) fn new(ctx: EffectInvocationContext) -> Self {
@@ -1699,13 +1695,14 @@ impl EffectsCore {
                         (plan, &output_result, records.as_slice())
                     {
                         if self.query_request.is_some() && is_query_failure(error) {
+                            let unit = self.recovery_unit(&EffectType::from(E::EFFECT_TYPE));
                             for (wait, rows) in &selected.progress_batches {
                                 self.commit_replayed_progress_group(
                                     &cursor,
                                     *wait,
                                     rows.clone(),
                                     &selected,
-                                    &self.recovery_unit(&EffectType::from(E::EFFECT_TYPE)),
+                                    &unit,
                                 )
                                 .await?;
                             }
@@ -1727,7 +1724,7 @@ impl EffectsCore {
                                 attempt,
                                 Duration::ZERO,
                                 RowLineage::Reproduced(None),
-                                &ControlSurface::SourcePoll,
+                                &unit,
                             )
                             .await?;
                             return output_result.map(SelectedCall::Reproduced);
@@ -2840,6 +2837,7 @@ impl EffectsCore {
         let attempt = self.record_attempt().ok_or_else(|| {
             EffectError::Execution("a query attempt has no query request".to_string())
         })?;
+        let unit = self.recovery_unit(&descriptor.effect_type);
         let record = EffectRecord {
             observation,
             cursor,
@@ -2857,14 +2855,8 @@ impl EffectsCore {
             request: self.query_request.clone(),
         };
         let delay = err.retry_after().unwrap_or_default();
-        self.commit_query_attempt_group(
-            record,
-            attempt,
-            delay,
-            RowLineage::Live,
-            &ControlSurface::SourcePoll,
-        )
-        .await
+        self.commit_query_attempt_group(record, attempt, delay, RowLineage::Live, &unit)
+            .await
     }
 
     async fn commit_query_attempt_group(

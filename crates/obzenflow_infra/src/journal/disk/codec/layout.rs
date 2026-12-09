@@ -64,8 +64,52 @@ pub(super) enum Kind {
     Enum(&'static [&'static str]),
     Struct(Layout),
     List(&'static Kind),
+    Record,
     Clock,
     Definition(DefinitionKind),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum RecordKind {
+    Dynamic = 0,
+    CircuitBreakerMeasurements = 1,
+    RateLimiterMeasurements = 2,
+}
+
+impl RecordKind {
+    pub(super) fn of_struct(name: &str) -> Self {
+        match name {
+            "CircuitBreakerMeasurements" => Self::CircuitBreakerMeasurements,
+            "RateLimiterMeasurements" => Self::RateLimiterMeasurements,
+            _ => Self::Dynamic,
+        }
+    }
+
+    pub(super) fn from_tag(tag: Option<&str>) -> Self {
+        match tag {
+            Some("circuit_breaker_measurements") => Self::CircuitBreakerMeasurements,
+            Some("rate_limiter_measurements") => Self::RateLimiterMeasurements,
+            _ => Self::Dynamic,
+        }
+    }
+
+    pub(super) fn from_byte(value: u8) -> Option<Self> {
+        Some(match value {
+            0 => Self::Dynamic,
+            1 => Self::CircuitBreakerMeasurements,
+            2 => Self::RateLimiterMeasurements,
+            _ => return None,
+        })
+    }
+
+    pub(super) fn body(self) -> Kind {
+        match self {
+            Self::Dynamic => Kind::Value,
+            Self::CircuitBreakerMeasurements => Kind::Struct(Layout::CircuitBreakerMeasurements),
+            Self::RateLimiterMeasurements => Kind::Struct(Layout::RateLimiterMeasurements),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -115,6 +159,12 @@ pub(super) enum Layout {
     Accounting,
     OutputCount,
     InputCount,
+    ControlAccounting,
+    RetryAccounting,
+    CircuitBreakerAccounting,
+    RateLimiterAccounting,
+    CircuitBreakerMeasurements,
+    RateLimiterMeasurements,
     Observation,
     Capture,
     CaptureScope,
@@ -136,6 +186,12 @@ const EVENT_KINDS: &[&str] = &[
 ];
 const WRITER_KINDS: &[&str] = &["Stage", "System"];
 const CAPTURE_REASONS: &[&str] = &["record", "initial", "periodic", "final"];
+const CONTROL_SURFACES: &[&str] = &["source_poll", "ingress", "effect", "sink_delivery"];
+const EFFECT_TYPE: Field = Field {
+    name: "effect_type",
+    kind: Kind::Definition(DefinitionKind::Descriptor),
+    default: Some(DefaultValue::Text("")),
+};
 
 impl Layout {
     pub(super) fn fields(self) -> &'static [Field] {
@@ -252,7 +308,7 @@ impl Layout {
                             "data_inputs_by_upstream_event_type",
                             K::List(&K::Struct(S::InputCount)),
                         ),
-                        field("control_by_unit", K::List(&K::Value)),
+                        field("control_by_unit", K::List(&K::Struct(S::ControlAccounting))),
                     ]
                 }
             }
@@ -277,6 +333,90 @@ impl Layout {
                     ]
                 }
             }
+            S::ControlAccounting => {
+                const {
+                    &[
+                        field("surface", K::Enum(CONTROL_SURFACES)),
+                        EFFECT_TYPE,
+                        field("retry", K::Struct(S::RetryAccounting)),
+                        field("circuit_breaker", K::Struct(S::CircuitBreakerAccounting)),
+                        field("rate_limiter", K::Struct(S::RateLimiterAccounting)),
+                    ]
+                }
+            }
+            S::RetryAccounting => {
+                const {
+                    &[
+                        field("scheduled_total", K::Unsigned),
+                        field("calls_by_outcome", K::Value),
+                        field("backoff_ms_total", K::Unsigned),
+                    ]
+                }
+            }
+            S::CircuitBreakerAccounting => {
+                const {
+                    &[
+                        field("opened_total", K::Unsigned),
+                        field("calls_by_health", K::Value),
+                        field("slow_total", K::Unsigned),
+                    ]
+                }
+            }
+            S::RateLimiterAccounting => {
+                const {
+                    &[
+                        field("delayed_total", K::Unsigned),
+                        field("delay_ms_total", K::Unsigned),
+                    ]
+                }
+            }
+            S::CircuitBreakerMeasurements => {
+                const {
+                    &[
+                        Field {
+                            name: "observation_type",
+                            kind: K::Text,
+                            default: Some(DefaultValue::Text("circuit_breaker_measurements")),
+                        },
+                        field("unit", K::Definition(D::Descriptor)),
+                        field("surface", K::Enum(CONTROL_SURFACES)),
+                        EFFECT_TYPE,
+                        field("capture", K::SnapshotCapture),
+                        field("requests_total", K::Unsigned),
+                        field("successes_total", K::Unsigned),
+                        field("failures_total", K::Unsigned),
+                        field("slow_total", K::Unsigned),
+                        field("rejections_total", K::Unsigned),
+                        field("opened_total", K::Unsigned),
+                        field("consecutive_failures", K::Unsigned),
+                        field("time_closed_seconds", K::Float),
+                        field("time_open_seconds", K::Float),
+                        field("time_half_open_seconds", K::Float),
+                    ]
+                }
+            }
+            S::RateLimiterMeasurements => {
+                const {
+                    &[
+                        Field {
+                            name: "observation_type",
+                            kind: K::Text,
+                            default: Some(DefaultValue::Text("rate_limiter_measurements")),
+                        },
+                        field("unit", K::Definition(D::Descriptor)),
+                        field("surface", K::Enum(CONTROL_SURFACES)),
+                        EFFECT_TYPE,
+                        field("capture", K::SnapshotCapture),
+                        field("events_total", K::Unsigned),
+                        field("delayed_total", K::Unsigned),
+                        field("tokens_consumed_total", K::Float),
+                        field("delay_seconds_total", K::Float),
+                        field("bucket_tokens", K::Float),
+                        field("bucket_capacity", K::Float),
+                        field("utilization", K::Float),
+                    ]
+                }
+            }
             S::Observation => {
                 const {
                     &[
@@ -286,7 +426,7 @@ impl Layout {
                         field("processing_time", K::Unsigned),
                         field("metrics", K::Struct(S::Metrics)),
                         field("sli", K::Struct(S::Sli)),
-                        field("records", K::List(&K::Value)),
+                        field("records", K::List(&K::Record)),
                     ]
                 }
             }

@@ -11,7 +11,8 @@ use crate::event::payloads::execution_payload::{
 use crate::event::status::processing_status::ErrorKind;
 use crate::metrics::ControlSurface;
 use crate::{EventType, StageId};
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Serialize, Serializer};
 use std::collections::{BTreeMap, HashMap};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -36,33 +37,43 @@ pub struct ExecutionAccounting {
     pub control_by_unit: Vec<ControlAccounting>,
 }
 
-impl ExecutionAccounting {
-    /// `ExecutionAccounting::unit_mut` returns the counts of the unit on `surface`. It adds an
-    /// empty entry when the unit has no entry.
-    pub fn unit_mut(&mut self, surface: &ControlSurface) -> &mut ControlAccounting {
-        ControlAccounting::entry(&mut self.control_by_unit, surface)
-    }
-
-    pub fn unit(&self, surface: &ControlSurface) -> Option<&ControlAccounting> {
-        self.control_by_unit
-            .iter()
-            .find(|entry| &entry.surface == surface)
-    }
-}
-
 /// `ControlAccounting` holds the counts of the committed control facts of one unit of a stage.
 /// It counts each recovery fact, but only the breaker and limiter facts that a run reproduced.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ControlAccounting {
     #[serde(flatten)]
     pub surface: ControlSurface,
-    #[serde(default, skip_serializing_if = "RetryAccounting::is_empty")]
+    #[serde(default)]
     pub retry: RetryAccounting,
-    #[serde(default, skip_serializing_if = "CircuitBreakerAccounting::is_empty")]
+    #[serde(default)]
     pub circuit_breaker: CircuitBreakerAccounting,
-    #[serde(default, skip_serializing_if = "RateLimiterAccounting::is_empty")]
+    #[serde(default)]
     pub rate_limiter: RateLimiterAccounting,
+}
+
+impl Serialize for ControlAccounting {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut fields = serializer.serialize_struct("ControlAccounting", 5)?;
+        fields.serialize_field("surface", self.surface.label())?;
+        fields.serialize_field("effect_type", self.surface.effect_type_label())?;
+        if self.retry.is_empty() {
+            fields.skip_field("retry")?;
+        } else {
+            fields.serialize_field("retry", &self.retry)?;
+        }
+        if self.circuit_breaker.is_empty() {
+            fields.skip_field("circuit_breaker")?;
+        } else {
+            fields.serialize_field("circuit_breaker", &self.circuit_breaker)?;
+        }
+        if self.rate_limiter.is_empty() {
+            fields.skip_field("rate_limiter")?;
+        } else {
+            fields.serialize_field("rate_limiter", &self.rate_limiter)?;
+        }
+        fields.end()
+    }
 }
 
 impl ControlAccounting {
@@ -73,10 +84,6 @@ impl ControlAccounting {
             circuit_breaker: CircuitBreakerAccounting::default(),
             rate_limiter: RateLimiterAccounting::default(),
         }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.retry.is_empty() && self.circuit_breaker.is_empty() && self.rate_limiter.is_empty()
     }
 
     /// `ControlAccounting::entry` returns the entry for `surface` in `units`. It adds an empty

@@ -339,7 +339,10 @@ fn composite_breaker_facts_from_two_members_are_one_row() {
         flow_id: FlowId::new(),
         resume_generation: Default::default(),
     };
-    let chat = ControlSurface::Effect("obzenflow.ai.chat_completion".into());
+    let chat = ControlSurface::of_call(
+        obzenflow_core::event::context::StageType::Transform,
+        &"obzenflow.ai.chat_completion".into(),
+    );
     let summary = |stage: StageId, seq: u64, observed_at_ms: u64, requests: u32| {
         let mut packet = ObservabilityContext::new(CaptureStamp {
             capture_scope,
@@ -1031,7 +1034,10 @@ fn unit_packet(
 fn unit_record_selected_emits_no_frame() {
     use obzenflow_core::event::observability::*;
     let stage = StageId::new();
-    let surface = ControlSurface::Effect("payment.authorize".into());
+    let surface = ControlSurface::of_call(
+        obzenflow_core::event::context::StageType::Transform,
+        &"payment.authorize".into(),
+    );
     let mut projection = StudioProjection::new(vec![], ContractBoundaryAliases::default()).unwrap();
     let frames = projection.project_measurements(unit_packet(
         stage,
@@ -1073,7 +1079,10 @@ fn unit_record_selected_emits_no_frame() {
 fn window_record_projected_emits_no_frame() {
     use obzenflow_core::event::observability::*;
     let stage = StageId::new();
-    let surface = ControlSurface::Effect("payment.authorize".into());
+    let surface = ControlSurface::of_call(
+        obzenflow_core::event::context::StageType::Transform,
+        &"payment.authorize".into(),
+    );
     let mut projection = StudioProjection::new(vec![], ContractBoundaryAliases::default()).unwrap();
     let frames = projection.project_measurements(unit_packet(
         stage,
@@ -1116,7 +1125,10 @@ fn delayed_fact_projected_emits_wait_started() {
         3,
         ExecutionPayload::RateLimiter(RateLimiterFact::Delayed {
             unit: "worker".into(),
-            surface: ControlSurface::Effect("payment.authorize".into()),
+            surface: ControlSurface::of_call(
+                obzenflow_core::event::context::StageType::Transform,
+                &"payment.authorize".into(),
+            ),
             delay_ms: 830,
             current_rate: 1.2,
             limit_rate: 1.0,

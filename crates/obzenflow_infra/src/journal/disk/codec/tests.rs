@@ -796,6 +796,86 @@ fn warm_caches_cannot_hide_missing_or_edited_carriers_and_archives_are_relocatab
     );
 }
 
+fn frame_round_trip(value: Value) -> Vec<u8> {
+    let original: JournalRecord<ChainPayload> = serde_json::from_value(value).unwrap();
+    let bytes = prepare(
+        std::slice::from_ref(&original),
+        None,
+        Path::new("fixture.log"),
+        DefinitionStore::default(),
+    )
+    .unwrap()
+    .bytes;
+    let restored = decode(Path::new("fixture.log"), 0, &bytes).unwrap();
+    assert_eq!(
+        serde_json::to_value(&original).unwrap(),
+        serde_json::to_value(&restored).unwrap()
+    );
+    bytes
+}
+
+fn frame_contains(bytes: &[u8], text: &str) -> bool {
+    bytes
+        .windows(text.len())
+        .any(|window| window == text.as_bytes())
+}
+
+#[test]
+fn control_entry_encoded_omits_field_names() {
+    let mut value = serde_json::to_value(record()).unwrap();
+    value["envelope"]["provenance"]["event"]["runtime"]["accounting"]["control_by_unit"] = json!([
+        {"surface": "source_poll", "effect_type": "",
+            "retry": {"scheduled_total": 3, "calls_by_outcome": {"succeeded": 1}, "backoff_ms_total": 2}},
+        {"surface": "ingress", "effect_type": "",
+            "rate_limiter": {"delayed_total": 1, "delay_ms_total": 2}},
+        {"surface": "effect", "effect_type": "payment.authorize",
+            "retry": {"scheduled_total": 4, "calls_by_outcome": {}, "backoff_ms_total": 0},
+            "circuit_breaker": {"opened_total": 1, "calls_by_health": {"success": 2}, "slow_total": 0}},
+        {"surface": "sink_delivery", "effect_type": "obzenflow.console.output",
+            "retry": {"scheduled_total": 1, "calls_by_outcome": {}, "backoff_ms_total": 5}}
+    ]);
+
+    let bytes = frame_round_trip(value);
+
+    assert!(!frame_contains(&bytes, "scheduled_total"));
+}
+
+#[test]
+fn measurement_record_encoded_omits_field_names() {
+    let mut value = serde_json::to_value(record()).unwrap();
+    let flow_id = obzenflow_core::FlowId::new();
+    let capture = json!({"capture_scope": {"flow_id": flow_id, "resume_generation": 0},
+        "observer": WriterId::from(StageId::new()), "capture_seq": 2, "capture_reason": "record",
+        "observed_at_ms": 2});
+    let mut offered = capture.clone();
+    offered["capture_seq"] = json!(1);
+    offered["observed_at_ms"] = json!(1);
+    value["envelope"]["observability"] = json!({
+        "capture": capture,
+        "records": [
+            {"observation_type": "circuit_breaker_measurements", "unit": "authorize_payment",
+                "surface": "effect", "effect_type": "payment.authorize", "capture": offered,
+                "requests_total": 3, "successes_total": 2, "failures_total": 1, "slow_total": 0,
+                "rejections_total": 0, "opened_total": 0, "consecutive_failures": 1,
+                "time_closed_seconds": 1.5, "time_open_seconds": 0.0, "time_half_open_seconds": 0.0},
+            {"observation_type": "rate_limiter_measurements", "unit": "authorize_payment",
+                "surface": "effect", "effect_type": "payment.authorize", "capture": offered,
+                "events_total": 3, "delayed_total": 1, "tokens_consumed_total": 3.0,
+                "delay_seconds_total": 0.5, "bucket_tokens": 0.25, "bucket_capacity": 1.0,
+                "utilization": 0.75},
+            {"observation_type": "circuit_breaker_summary", "unit": "authorize_payment",
+                "surface": "effect", "effect_type": "payment.authorize", "window_duration_s": 10,
+                "requests_processed": 3, "requests_rejected": 0, "observed_state": "closed",
+                "rejection_rate": 0.0}
+        ]
+    });
+
+    let bytes = frame_round_trip(value);
+
+    assert!(!frame_contains(&bytes, "bucket_capacity"));
+    assert!(!frame_contains(&bytes, &flow_id.to_string()));
+}
+
 #[test]
 #[ignore = "requires fixture files omitted from the published crate; CI runs this explicitly"]
 fn codec_current_schema_reproduces_fixtures() {

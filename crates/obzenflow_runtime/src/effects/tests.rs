@@ -7298,7 +7298,10 @@ impl EffectBoundary for InvariantEvidenceBoundary {
                 CircuitBreakerAttemptSettledEventParams {
                     member_cursors: Vec::new(),
                     unit: "effectful".into(),
-                    surface: obzenflow_core::metrics::ControlSurface::Effect("effectful".into()),
+                    surface: obzenflow_core::metrics::ControlSurface::of_call(
+                        StageType::Transform,
+                        &"effectful".into(),
+                    ),
                     cursor: identity.first.cursor.clone(),
                     attempt,
                     health_classification: CircuitBreakerHealthClassification::Ignored,

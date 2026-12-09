@@ -199,8 +199,8 @@ impl StageInstrumentation {
         }
     }
 
-    /// Capture protected accounting without touching diagnostic snapshot or measurement
-    /// locks, control snapshotters, or the observation handoff.
+    /// `StageInstrumentation::snapshot` returns the protected accounting of the stage. It takes
+    /// none of the locks that `capture_observability` takes, and it offers no observation.
     pub fn snapshot(&self) -> RuntimeProvenance {
         RuntimeProvenance {
             accounting: ExecutionAccounting {
@@ -386,16 +386,16 @@ impl StageInstrumentation {
         self.observation_recorder().observe(record);
     }
 
-    /// Offer and attach the same capture. The handoff is optional and cannot
-    /// affect the journal append, including when the retained view is full.
-    /// The attachment also carries the latest measurements of each unit of the stage. Each
-    /// measurement record keeps the stamp of its own capture.
+    /// `StageInstrumentation::capture_for_record` offers one capture of the stage to the latest
+    /// observation map. It returns that capture with the latest measurement record of each unit
+    /// of the stage, and each measurement record keeps the stamp of its own capture. The offer
+    /// cannot change the journal append.
     pub fn capture_for_record(&self) -> Option<ObservabilityContext> {
-        let owner = self.observation_owner.get()?;
-        let mut packet = owner.capture(CaptureReason::Record)?;
-        owner.attach_unit_measurements(&mut packet);
-        let packet = self.capture_measurements(packet)?;
-        owner.offer(packet.clone());
+        let mut packet = self.capture_observability(CaptureReason::Record)?;
+        if let Some(owner) = self.observation_owner.get() {
+            owner.offer(packet.clone());
+            owner.attach_unit_measurements(&mut packet);
+        }
         Some(packet)
     }
 
@@ -407,10 +407,10 @@ impl StageInstrumentation {
         scope: MiddlewareExecutionScope,
     ) -> Option<ObservabilityContext> {
         let owner = self.observation_owner.get()?;
-        let mut packet = owner.capture_in_scope(CaptureReason::Record, scope)?;
-        owner.attach_unit_measurements(&mut packet);
-        let packet = self.capture_measurements(packet)?;
+        let mut packet =
+            self.capture_measurements(owner.capture_in_scope(CaptureReason::Record, scope)?)?;
         owner.offer(packet.clone());
+        owner.attach_unit_measurements(&mut packet);
         Some(packet)
     }
 

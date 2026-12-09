@@ -7,13 +7,11 @@ pub(super) use crate::middleware::control::policy::effect::{
     PolicyAdmission,
 };
 pub(super) use crate::middleware::control::resilience::FinalAdmissionTestGate;
+pub(super) use crate::middleware::control::test_support::UnitRecords;
 pub(super) use crate::middleware::control::ControlPolicies;
 pub(super) use crate::middleware::{MiddlewareAbortCause, MiddlewareContext};
 pub(super) use async_trait::async_trait;
 pub(super) use obzenflow_core::config::{ConfigAddress, ConfigSource};
-pub(super) use obzenflow_core::event::observability::{
-    CircuitBreakerMeasurements, ObservationRecord, RateLimiterMeasurements,
-};
 pub(super) use obzenflow_core::event::payloads::execution_payload::{
     CircuitBreakerFact, ExecutionPayload, RecoveryFact, RetryStopReason,
 };
@@ -199,62 +197,6 @@ pub(super) fn scripted_operation(
     })
 }
 
-#[derive(Clone)]
-pub(super) struct UnitRecords {
-    execution: obzenflow_runtime::execution::RuntimeExecution,
-    flow_id: obzenflow_core::FlowId,
-}
-
-impl UnitRecords {
-    pub(super) fn new() -> Self {
-        Self {
-            execution: obzenflow_runtime::execution::RuntimeExecution::new(
-                obzenflow_runtime::execution::RuntimeMode::Live,
-                None,
-            ),
-            flow_id: obzenflow_core::FlowId::new(),
-        }
-    }
-
-    pub(super) fn install(&self, attachment: &EffectPolicyAttachment, stage_id: StageId) {
-        attachment.install_observation_recorder(
-            self.execution
-                .observation_recorder(self.flow_id, WriterId::from(stage_id)),
-        );
-    }
-
-    fn latest(&self, stage_id: StageId) -> Vec<ObservationRecord> {
-        use obzenflow_core::event::observability::ObservationSource;
-        self.execution
-            .observations()
-            .snapshot()
-            .into_iter()
-            .filter(|packet| packet.capture.observer == WriterId::from(stage_id))
-            .flat_map(|packet| packet.records)
-            .collect()
-    }
-
-    pub(super) fn breaker(&self, stage_id: StageId) -> Option<CircuitBreakerMeasurements> {
-        self.latest(stage_id)
-            .into_iter()
-            .rev()
-            .find_map(|record| match record {
-                ObservationRecord::CircuitBreakerMeasurements(measurements) => Some(measurements),
-                _ => None,
-            })
-    }
-
-    pub(super) fn limiter(&self, stage_id: StageId) -> Option<RateLimiterMeasurements> {
-        self.latest(stage_id)
-            .into_iter()
-            .rev()
-            .find_map(|record| match record {
-                ObservationRecord::RateLimiterMeasurements(measurements) => Some(measurements),
-                _ => None,
-            })
-    }
-}
-
 pub(super) fn materialized_resilience(
     factory: Box<dyn MiddlewareFactory>,
 ) -> (EffectPolicyAttachment, UnitRecords, StageId) {
@@ -276,7 +218,7 @@ pub(super) fn materialized_resilience_with_snapshot(
     )
     .expect("resilience aggregate should materialize for an idempotent effect");
     let records = UnitRecords::new();
-    records.install(&attachment, stage_id);
+    attachment.install_observation_recorder(records.recorder(stage_id));
     (attachment, records, stage_id)
 }
 
@@ -401,7 +343,7 @@ pub(super) fn composite_members(
             owner.clone(),
         )
         .expect("a composite member materializes its handle of the unit");
-        records.install(&attachment, config.stage_id);
+        attachment.install_observation_recorder(records.recorder(config.stage_id));
         (
             config.stage_id,
             Arc::new(boundary_with_chain(vec![attachment])),

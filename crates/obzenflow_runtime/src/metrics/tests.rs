@@ -9,6 +9,7 @@ use super::fsm::{
     MetricsAggregatorEvent as Event, MetricsAggregatorState as State,
 };
 use super::supervisor::MetricsAggregatorSupervisor;
+use crate::execution::ReproducedTransition;
 use crate::supervised_base::{
     ChannelBuilder, HandleBuilder, StandardHandle, SupervisorHandle, SupervisorTaskBuilder,
 };
@@ -427,7 +428,8 @@ fn unit_measurements(
         capture_reason: CaptureReason::Record,
         observed_at_ms,
     });
-    let surface = ControlSurface::Effect("obzenflow.ai.chat_completion".into());
+    let surface =
+        ControlSurface::of_call(StageType::Transform, &"obzenflow.ai.chat_completion".into());
     packet
         .records
         .push(ObservationRecord::CircuitBreakerMeasurements(
@@ -474,7 +476,8 @@ pub async fn metrics_breaker_state_is_one_series_per_protected_unit(
         CircuitBreakerFact, CircuitBreakerOpenTrigger, CircuitState,
     };
     use obzenflow_core::metrics::{ControlSurface, ControlUnit, ControlUnitOwner};
-    let surface = ControlSurface::Effect("obzenflow.ai.chat_completion".into());
+    let surface =
+        ControlSurface::of_call(StageType::Transform, &"obzenflow.ai.chat_completion".into());
     let opened = |unit: &str| CircuitBreakerFact::Opened {
         unit: unit.into(),
         surface: surface.clone(),
@@ -1462,7 +1465,7 @@ fn record_carrier(
 async fn control_context(
     factory: &mut dyn FlowJournalFactory,
     stages: Vec<(StageId, &str, Arc<ObservedJournal<ChainEvent>>)>,
-    reproduces_recording: bool,
+    reproduced_transition: ReproducedTransition,
     seeded: super::control_fold::SeededUnits,
 ) -> (Context, Arc<Exports>) {
     let data = stages
@@ -1470,7 +1473,7 @@ async fn control_context(
         .map(|(stage, _, journal)| (*stage, journal.clone() as Arc<dyn Journal<ChainEvent>>))
         .collect();
     let (mut ctx, _, exports) = context(factory, data, vec![]).await;
-    ctx.metrics_store.reproduces_recording = reproduces_recording;
+    ctx.metrics_store.reproduced_transition = reproduced_transition;
     ctx.metrics_store.seed_control_units(seeded);
     ctx.metrics_store.observations.activate_scope(test_scope());
     for (stage, name, _) in stages {
@@ -1503,7 +1506,7 @@ pub async fn replay_tail_reproduced_opening_returns_open(mut factory: Box<dyn Fl
     use obzenflow_core::event::payloads::execution_payload::CircuitState;
     use obzenflow_core::metrics::ControlSurface;
     let stage = StageId::new();
-    let surface = ControlSurface::Effect("payment.authorize".into());
+    let surface = ControlSurface::of_call(StageType::Transform, &"payment.authorize".into());
     let journal = stage_journal(&mut *factory, stage, "authorize_payment");
     journal
         .append(
@@ -1519,7 +1522,7 @@ pub async fn replay_tail_reproduced_opening_returns_open(mut factory: Box<dyn Fl
     let (mut ctx, exports) = control_context(
         &mut *factory,
         vec![(stage, "authorize_payment", journal)],
-        true,
+        ReproducedTransition::Keep,
         Default::default(),
     )
     .await;
@@ -1539,7 +1542,7 @@ pub async fn breaker_state_reproduced_opening_returns_closed(
     use obzenflow_core::event::payloads::execution_payload::CircuitState;
     use obzenflow_core::metrics::ControlSurface;
     let stage = StageId::new();
-    let surface = ControlSurface::Effect("payment.authorize".into());
+    let surface = ControlSurface::of_call(StageType::Transform, &"payment.authorize".into());
     let journal = stage_journal(&mut *factory, stage, "authorize_payment");
     journal
         .append(
@@ -1556,7 +1559,7 @@ pub async fn breaker_state_reproduced_opening_returns_closed(
     let (mut ctx, exports) = control_context(
         &mut *factory,
         vec![(stage, "authorize_payment", journal)],
-        false,
+        ReproducedTransition::Skip,
         super::control_fold::SeededUnits {
             breakers: [unit.clone()].into(),
             ..Default::default()
@@ -1580,7 +1583,7 @@ pub async fn source_unit_replay_returns_zero_counts(mut factory: Box<dyn FlowJou
     let (mut ctx, exports) = control_context(
         &mut *factory,
         vec![(stage, "web_orders", journal)],
-        true,
+        ReproducedTransition::Keep,
         super::control_fold::SeededUnits {
             breakers: [poll.clone()].into(),
             limiters: [poll.clone(), ingress.clone()].into(),
@@ -1627,7 +1630,7 @@ pub async fn mode_fact_committed_sets_mode_gauge(mut factory: Box<dyn FlowJourna
     use obzenflow_core::event::payloads::execution_payload::RateLimiterMode;
     use obzenflow_core::metrics::ControlSurface;
     let stage = StageId::new();
-    let surface = ControlSurface::Effect("payment.authorize".into());
+    let surface = ControlSurface::of_call(StageType::Transform, &"payment.authorize".into());
     let journal = stage_journal(&mut *factory, stage, "authorize_payment");
     journal
         .append(
@@ -1645,7 +1648,7 @@ pub async fn mode_fact_committed_sets_mode_gauge(mut factory: Box<dyn FlowJourna
     let (mut ctx, exports) = control_context(
         &mut *factory,
         vec![(stage, "authorize_payment", journal)],
-        false,
+        ReproducedTransition::Skip,
         super::control_fold::SeededUnits {
             limiters: [unit.clone()].into(),
             ..Default::default()
@@ -1663,7 +1666,7 @@ pub async fn mode_fact_reproduced_resume_skipped(mut factory: Box<dyn FlowJourna
     use obzenflow_core::event::payloads::execution_payload::RateLimiterMode;
     use obzenflow_core::metrics::ControlSurface;
     let stage = StageId::new();
-    let surface = ControlSurface::Effect("payment.authorize".into());
+    let surface = ControlSurface::of_call(StageType::Transform, &"payment.authorize".into());
     let journal = stage_journal(&mut *factory, stage, "authorize_payment");
     journal
         .append(
@@ -1677,14 +1680,14 @@ pub async fn mode_fact_reproduced_resume_skipped(mut factory: Box<dyn FlowJourna
         .await
         .unwrap();
     let unit = stage_unit(stage, surface);
-    for (reproduces_recording, mode) in [
-        (true, RateLimiterMode::Limiting),
-        (false, RateLimiterMode::Normal),
+    for (reproduced_transition, mode) in [
+        (ReproducedTransition::Keep, RateLimiterMode::Limiting),
+        (ReproducedTransition::Skip, RateLimiterMode::Normal),
     ] {
         let (mut ctx, exports) = control_context(
             &mut *factory,
             vec![(stage, "authorize_payment", journal.clone())],
-            reproduces_recording,
+            reproduced_transition,
             super::control_fold::SeededUnits {
                 limiters: [unit.clone()].into(),
                 ..Default::default()
@@ -1695,7 +1698,7 @@ pub async fn mode_fact_reproduced_resume_skipped(mut factory: Box<dyn FlowJourna
         assert_eq!(
             snapshot.rate_limiter_mode.get(&unit).copied(),
             Some(mode),
-            "reproduces recording: {reproduces_recording}"
+            "reproduced transition: {reproduced_transition:?}"
         );
     }
 }
@@ -1705,11 +1708,14 @@ pub async fn limiter_start_seeds_normal_mode(mut factory: Box<dyn FlowJournalFac
     use obzenflow_core::metrics::ControlSurface;
     let stage = StageId::new();
     let journal = stage_journal(&mut *factory, stage, "authorize_payment");
-    let unit = stage_unit(stage, ControlSurface::Effect("payment.authorize".into()));
+    let unit = stage_unit(
+        stage,
+        ControlSurface::of_call(StageType::Transform, &"payment.authorize".into()),
+    );
     let (mut ctx, exports) = control_context(
         &mut *factory,
         vec![(stage, "authorize_payment", journal)],
-        false,
+        ReproducedTransition::Skip,
         super::control_fold::SeededUnits {
             limiters: [unit.clone()].into(),
             ..Default::default()
@@ -1729,7 +1735,7 @@ pub async fn utilization_window_record_keeps_bucket_value(
     use obzenflow_core::event::observability::CaptureReason;
     use obzenflow_core::metrics::ControlSurface;
     let stage = StageId::new();
-    let surface = ControlSurface::Effect("payment.authorize".into());
+    let surface = ControlSurface::of_call(StageType::Transform, &"payment.authorize".into());
     let journal = stage_journal(&mut *factory, stage, "authorize_payment");
     for (capture_seq, record) in [
         (
@@ -1754,7 +1760,7 @@ pub async fn utilization_window_record_keeps_bucket_value(
     let (mut ctx, exports) = control_context(
         &mut *factory,
         vec![(stage, "authorize_payment", journal)],
-        false,
+        ReproducedTransition::Skip,
         Default::default(),
     )
     .await;
@@ -1773,7 +1779,7 @@ pub async fn window_record_newer_capture_replaces_gauge(mut factory: Box<dyn Flo
     use obzenflow_core::event::observability::CaptureReason;
     use obzenflow_core::metrics::ControlSurface;
     let stage = StageId::new();
-    let surface = ControlSurface::Effect("payment.authorize".into());
+    let surface = ControlSurface::of_call(StageType::Transform, &"payment.authorize".into());
     let journal = stage_journal(&mut *factory, stage, "authorize_payment");
     for (capture_seq, utilization_percent) in [(1, 25.0), (3, 60.0), (2, 40.0)] {
         journal
@@ -1796,7 +1802,7 @@ pub async fn window_record_newer_capture_replaces_gauge(mut factory: Box<dyn Flo
     let (mut ctx, exports) = control_context(
         &mut *factory,
         vec![(stage, "authorize_payment", journal)],
-        false,
+        ReproducedTransition::Skip,
         Default::default(),
     )
     .await;
@@ -1810,7 +1816,8 @@ pub async fn window_record_newer_capture_replaces_gauge(mut factory: Box<dyn Flo
 pub async fn unit_earlier_final_returns_later_value(mut factory: Box<dyn FlowJournalFactory>) {
     use obzenflow_core::event::observability::CaptureReason;
     use obzenflow_core::metrics::{ControlSurface, ControlUnit, ControlUnitOwner};
-    let surface = ControlSurface::Effect("obzenflow.ai.chat_completion".into());
+    let surface =
+        ControlSurface::of_call(StageType::Transform, &"obzenflow.ai.chat_completion".into());
     let (plan, answer) = (StageId::new(), StageId::new());
     let plan_journal = stage_journal(&mut *factory, plan, "assistant__plan");
     let answer_journal = stage_journal(&mut *factory, answer, "assistant__answer");
@@ -1842,7 +1849,7 @@ pub async fn unit_earlier_final_returns_later_value(mut factory: Box<dyn FlowJou
             (plan, "assistant__plan", plan_journal),
             (answer, "assistant__answer", answer_journal),
         ],
-        false,
+        ReproducedTransition::Skip,
         Default::default(),
     )
     .await;
@@ -1862,8 +1869,8 @@ pub async fn stage_two_effects_separates_series(mut factory: Box<dyn FlowJournal
     use obzenflow_core::event::payloads::execution_payload::{CircuitState, RateLimiterMode};
     use obzenflow_core::metrics::ControlSurface;
     let stage = StageId::new();
-    let email = ControlSurface::Effect("notify.email".into());
-    let sms = ControlSurface::Effect("notify.sms".into());
+    let email = ControlSurface::of_call(StageType::Transform, &"notify.email".into());
+    let sms = ControlSurface::of_call(StageType::Transform, &"notify.sms".into());
     let journal = stage_journal(&mut *factory, stage, "notify_customer");
     let carrier = record_carrier(
         stage,
@@ -1896,7 +1903,7 @@ pub async fn stage_two_effects_separates_series(mut factory: Box<dyn FlowJournal
     let (mut ctx, exports) = control_context(
         &mut *factory,
         vec![(stage, "notify_customer", journal)],
-        false,
+        ReproducedTransition::Skip,
         Default::default(),
     )
     .await;

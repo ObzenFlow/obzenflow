@@ -71,8 +71,4 @@ pub trait EventAwareEffectPolicy: Send + Sync {
         attempt: &EffectAttemptOutcome<'_>,
         ctx: &mut MiddlewareContext,
     );
-
-    /// `EventAwareEffectPolicy::install_observation_recorder` gives the policy the
-    /// observation recorder of its stage.
-    fn install_observation_recorder(&self, _recorder: Arc<dyn ObservationRecorder>) {}
 }

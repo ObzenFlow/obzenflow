@@ -2217,7 +2217,10 @@ async fn unit_policy_metrics_off_builds_once() {
         .collect();
     let unit = ControlUnit::new(
         ControlUnitOwner::Composite(StageKey::from("digest")),
-        ControlSurface::Effect("effect.retry".into()),
+        ControlSurface::of_call(
+            obzenflow_core::event::context::StageType::Transform,
+            &"effect.retry".into(),
+        ),
     );
     assert!(control.breaker(&unit).is_some() && control.limiter(&unit).is_some());
 

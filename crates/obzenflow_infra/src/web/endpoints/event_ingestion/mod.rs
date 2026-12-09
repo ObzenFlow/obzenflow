@@ -205,20 +205,7 @@ impl IngestionState {
         }
         install_evidence_writer(self, flow_handle.ingress_evidence(), "handle")?;
         install_source_phases(self, flow_handle.source_phases(), "handle")?;
-        install_ingress_recorder(&slot, flow_handle);
         Ok(self.watch_pipeline_state(flow_handle.state_receiver()))
-    }
-}
-
-pub(crate) fn install_ingress_recorder(slot: &HostedIngressBindingSlot, flow_handle: &FlowHandle) {
-    let Some(filled) = slot.filled() else {
-        return;
-    };
-    let Some(boundary) = &filled.boundary else {
-        return;
-    };
-    if let Some(recorder) = flow_handle.stage_observation_recorder(filled.stage_id) {
-        boundary.install_observation_recorder(recorder);
     }
 }
 

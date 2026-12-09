@@ -439,7 +439,6 @@ impl CircuitBreakerMiddleware {
             }
         }
 
-        // Check if we should emit a summary
         self.observe_call(ctx);
     }
 }

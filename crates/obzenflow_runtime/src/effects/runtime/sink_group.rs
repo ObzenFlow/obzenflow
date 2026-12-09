@@ -319,12 +319,6 @@ impl<C: SinkRole<In>, In: TypedPayload + Send + Sync + 'static> OpenSinkBatch fo
     }
 }
 
-fn delivery_unit<C: SinkRole<In>, In: TypedPayload + Send + Sync + 'static>() -> ControlSurface {
-    ControlSurface::SinkDelivery(obzenflow_core::event::EffectType::new(
-        C::Request::EFFECT_TYPE,
-    ))
-}
-
 impl<C: SinkRole<In>, In: TypedPayload + Send + Sync + 'static> SinkGroup<C, In> {
     async fn finish_group(
         self,
@@ -362,7 +356,8 @@ impl<C: SinkRole<In>, In: TypedPayload + Send + Sync + 'static> SinkGroup<C, In>
                             .member(sink_attempt(p.live.prior_attempts.len(), 1)?)
                         })
                         .collect::<Result<_, _>>()?;
-                    core.publish_sink_members("sink-starts:v1:", starts, &delivery_unit::<C, In>())
+                    let unit = core.recovery_unit(&EffectType::new(C::Request::EFFECT_TYPE));
+                    core.publish_sink_members("sink-starts:v1:", starts, &unit)
                         .await?;
                 }
                 let physical_size = if group.is_some() { admitted.len() } else { 1 };
@@ -488,12 +483,9 @@ impl<C: SinkRole<In>, In: TypedPayload + Send + Sync + 'static> SinkGroup<C, In>
             }
         }
         if let Some(core) = cores.first() {
+            let unit = core.recovery_unit(&EffectType::new(C::Request::EFFECT_TYPE));
             if let Err(e) = core
-                .publish_sink_members(
-                    super::super::history::SINK_OUTCOME_PREFIX,
-                    members,
-                    &delivery_unit::<C, In>(),
-                )
+                .publish_sink_members(super::super::history::SINK_OUTCOME_PREFIX, members, &unit)
                 .await
             {
                 for (_, cursor) in &guards {
@@ -658,7 +650,7 @@ async fn group_call<R: SinkRequest>(
     let (holds, progress) = first.effect_recovery(
         &identity.first.cursor,
         head.live.effect.committed_waits,
-        ControlSurface::SinkDelivery(obzenflow_core::event::EffectType::new(R::EFFECT_TYPE)),
+        first.recovery_unit(&EffectType::new(R::EFFECT_TYPE)),
     );
     let boundary = first.ctx.effect_boundary.as_ref();
     let parent = first.ctx.parent.view();

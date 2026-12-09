@@ -1570,7 +1570,6 @@ async fn a_hosted_rate_limiter_refuses_through_a_running_flow() {
         source_phases: handle.source_phases(),
     })
     .expect("wire ingress surface");
-    super::install_ingress_recorder(&slot, &handle);
     handle.start().await.expect("start flow");
     wait_until_ready(health.as_ref()).await;
 

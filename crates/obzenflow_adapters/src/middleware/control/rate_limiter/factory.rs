@@ -243,8 +243,6 @@ impl MiddlewareFactory for RateLimiter {
                 })
             }
             MiddlewareSurface::Effect(_) => {
-                // FLOWIP-120c: one limiter instance guards one declared effect,
-                // registered under the per-effect key for metrics.
                 let middleware = RateLimiterMiddleware::new(
                     context.config.stage_id,
                     validated,

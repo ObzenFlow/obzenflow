@@ -4,7 +4,7 @@
 
 //! Feed positional framework structures straight into their Core deserializers.
 
-use super::layout::{Field, Kind};
+use super::layout::{Field, Kind, RecordKind};
 use super::primitives::Cursor;
 use super::values::{self, ReadDefinitions};
 use super::{invalid, Error, Result};
@@ -75,6 +75,16 @@ impl<'de, D: ReadDefinitions> Deserializer<'de> for Decode<'_, '_, D> {
                     input: self.input,
                     definitions: self.definitions,
                 })
+            }
+            Kind::Record => {
+                let record = RecordKind::from_byte(self.input.byte()?)
+                    .ok_or_else(|| invalid("unknown record kind"))?;
+                Decode {
+                    kind: record.body(),
+                    input: self.input,
+                    definitions: self.definitions,
+                }
+                .deserialize_any(visitor)
             }
             Kind::List(kind) => {
                 let remaining = values::bounded_count(self.input)?;

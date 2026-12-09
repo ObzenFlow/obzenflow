@@ -72,9 +72,7 @@ impl EffectPolicyAttachment {
             EffectPolicyAttachmentKind::Neutral(policy) => {
                 policy.install_observation_recorder(recorder)
             }
-            EffectPolicyAttachmentKind::EventAware(policy) => {
-                policy.install_observation_recorder(recorder)
-            }
+            EffectPolicyAttachmentKind::EventAware(_) => {}
             EffectPolicyAttachmentKind::EffectResilience(policy) => {
                 policy.install_observation_recorder(recorder)
             }

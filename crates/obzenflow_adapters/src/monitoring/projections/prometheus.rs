@@ -2944,7 +2944,10 @@ mod tests {
         snapshot.retry_metrics.insert(
             ControlUnit::new(
                 ControlUnitOwner::Stage(stage_id),
-                ControlSurface::Effect("payment.authorize".into()),
+                ControlSurface::of_call(
+                    obzenflow_core::event::context::StageType::Transform,
+                    &"payment.authorize".into(),
+                ),
             ),
             retry,
         );
@@ -3011,7 +3014,10 @@ mod tests {
             snapshot.retry_metrics.insert(
                 ControlUnit::new(
                     ControlUnitOwner::Stage(stage_id),
-                    ControlSurface::Effect(effect_type.into()),
+                    ControlSurface::of_call(
+                        obzenflow_core::event::context::StageType::Transform,
+                        &effect_type.into(),
+                    ),
                 ),
                 obzenflow_core::event::provenance::RetryAccounting {
                     scheduled_total,
@@ -3064,7 +3070,10 @@ mod tests {
         snapshot.rate_limiter_mode.insert(
             ControlUnit::new(
                 ControlUnitOwner::Stage(stage_id),
-                ControlSurface::Effect("payment.authorize".into()),
+                ControlSurface::of_call(
+                    obzenflow_core::event::context::StageType::Transform,
+                    &"payment.authorize".into(),
+                ),
             ),
             RateLimiterMode::Limiting,
         );
@@ -3113,7 +3122,10 @@ mod tests {
         snapshot.retry_metrics.insert(
             ControlUnit::new(
                 ControlUnitOwner::Composite("digest".into()),
-                ControlSurface::Effect("obzenflow.ai.chat_completion".into()),
+                ControlSurface::of_call(
+                    obzenflow_core::event::context::StageType::Transform,
+                    &"obzenflow.ai.chat_completion".into(),
+                ),
             ),
             Default::default(),
         );
@@ -3173,7 +3185,10 @@ mod tests {
                 },
             );
         }
-        let chat = ControlSurface::Effect("obzenflow.ai.chat_completion".into());
+        let chat = ControlSurface::of_call(
+            obzenflow_core::event::context::StageType::Transform,
+            &"obzenflow.ai.chat_completion".into(),
+        );
         let digest = ControlUnit::new(ControlUnitOwner::Composite("digest".into()), chat.clone());
         let other_unit = ControlUnit::new(ControlUnitOwner::Stage(other), chat);
         snapshot

@@ -1287,7 +1287,10 @@ async fn recovery_group_commit_carries_cumulative_counts() {
     use obzenflow_core::event::payloads::execution_payload::RetryStopReason;
     use obzenflow_core::event::provenance::RetryCallOutcome;
 
-    let unit = obzenflow_core::metrics::ControlSurface::Effect("payment.authorize".into());
+    let unit = obzenflow_core::metrics::ControlSurface::of_call(
+        obzenflow_core::event::context::StageType::Transform,
+        &"payment.authorize".into(),
+    );
     for scope in [
         MiddlewareExecutionScope::LiveEffectBoundary,
         MiddlewareExecutionScope::StrictReplayHandler,
@@ -1321,7 +1324,9 @@ async fn recovery_group_commit_carries_cumulative_counts() {
                 .as_ref()
                 .unwrap()
                 .accounting
-                .unit(&unit)
+                .control_by_unit
+                .iter()
+                .find(|entry| entry.surface == unit)
                 .map(|counts| counts.retry.clone())
                 .unwrap_or_default()
         };
@@ -1342,7 +1347,9 @@ async fn recovery_group_commit_carries_cumulative_counts() {
             instrumentation
                 .snapshot()
                 .accounting
-                .unit(&unit)
+                .control_by_unit
+                .iter()
+                .find(|entry| entry.surface == unit)
                 .map(|counts| counts.retry.clone()),
             Some(whole)
         );
@@ -1357,7 +1364,10 @@ async fn failed_recovery_append_counts_nothing() {
     let journal: Arc<dyn Journal<ChainEvent>> =
         Arc::new(NoopJournal::<ChainEvent>::new(JournalOwner::stage(stage)));
     let instrumentation = Arc::new(StageInstrumentation::new());
-    let unit = obzenflow_core::metrics::ControlSurface::Effect("payment.authorize".into());
+    let unit = obzenflow_core::metrics::ControlSurface::of_call(
+        obzenflow_core::event::context::StageType::Transform,
+        &"payment.authorize".into(),
+    );
     let committer = OutputCommitter {
         data_journal: &journal,
         flow_context: None,

@@ -42,7 +42,7 @@ use std::sync::Arc;
 use obzenflow_core::event::context::{MiddlewareExecutionScope, StageType};
 use obzenflow_core::event::payloads::correlation_payload::CorrelationPayload;
 use obzenflow_core::event::payloads::flow_control_payload::FlowControlPayload;
-use obzenflow_core::event::provenance::FlowContext;
+use obzenflow_core::event::provenance::{ControlAccounting, FlowContext};
 
 use obzenflow_core::event::{ChainPayload, CorrelationId, JournalRecord};
 use obzenflow_core::journal::{Journal, JournalCapture};
@@ -861,22 +861,26 @@ impl OutputCommitter<'_> {
             match execution {
                 ExecutionPayload::Recovery(fact) => {
                     if let Some(surface) = self.recovery_unit {
-                        snapshot.accounting.unit_mut(surface).retry.record(fact);
+                        ControlAccounting::entry(&mut snapshot.accounting.control_by_unit, surface)
+                            .retry
+                            .record(fact);
                     }
                 }
                 ExecutionPayload::CircuitBreaker(fact) if event.replay_context.is_some() => {
-                    snapshot
-                        .accounting
-                        .unit_mut(fact.surface())
-                        .circuit_breaker
-                        .record(fact);
+                    ControlAccounting::entry(
+                        &mut snapshot.accounting.control_by_unit,
+                        fact.surface(),
+                    )
+                    .circuit_breaker
+                    .record(fact);
                 }
                 ExecutionPayload::RateLimiter(fact) if event.replay_context.is_some() => {
-                    snapshot
-                        .accounting
-                        .unit_mut(fact.surface())
-                        .rate_limiter
-                        .record(fact);
+                    ControlAccounting::entry(
+                        &mut snapshot.accounting.control_by_unit,
+                        fact.surface(),
+                    )
+                    .rate_limiter
+                    .record(fact);
                 }
                 _ => {}
             }

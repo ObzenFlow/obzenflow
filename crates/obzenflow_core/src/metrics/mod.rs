@@ -28,7 +28,7 @@ pub use composite::{
     BoundaryMetricsView, CompositeBoundary, CompositeBoundaryEdge, CompositeBoundaryPort,
     CompositeDurationAccumulator,
 };
-pub use control_unit::{ControlSurface, ControlSurfaceError, ControlUnit, ControlUnitOwner};
+pub use control_unit::{ControlSurface, ControlUnit, ControlUnitOwner};
 pub use percentile::{Percentile, PercentileExt};
 pub use primitives::{Counter, Gauge, Histogram};
 pub use snapshot_exporter::MetricsSnapshotExporter;

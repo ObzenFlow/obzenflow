@@ -1539,7 +1539,6 @@ where
                 ))
             })?;
 
-        // Flow-scoped control middleware aggregator (FLOWIP-059a-3).
         let control_middleware = std::sync::Arc::new(
             obzenflow_adapters::middleware::control::ControlPolicies::new(),
         );

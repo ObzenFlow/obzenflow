@@ -4401,7 +4401,10 @@ mod payment_demo {
     }
 
     fn authorize_unit() -> ControlSurface {
-        ControlSurface::Effect("payment.authorize".into())
+        ControlSurface::of_call(
+            obzenflow_core::event::context::StageType::Transform,
+            &"payment.authorize".into(),
+        )
     }
 
     fn retry_carried(archive: &Archive) -> RetryAccounting {
@@ -4412,7 +4415,9 @@ mod payment_demo {
                     .runtime
                     .as_ref()?
                     .accounting
-                    .unit(&authorize_unit())
+                    .control_by_unit
+                    .iter()
+                    .find(|entry| entry.surface == authorize_unit())
                     .map(|counts| counts.retry.clone())
             })
             .last()

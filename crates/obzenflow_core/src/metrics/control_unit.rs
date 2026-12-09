@@ -5,6 +5,7 @@
 //! This module contains the identity of one protected unit. The identity has the authored owner
 //! of the policy and the surface that the policy protects.
 
+use crate::event::context::{SimpleStageType, StageType};
 use crate::event::EffectType;
 use crate::{StageId, StageKey};
 use serde::ser::SerializeStruct;
@@ -17,11 +18,24 @@ use serde::{Deserialize, Serialize, Serializer};
 pub enum ControlSurface {
     SourcePoll,
     Ingress,
+    #[non_exhaustive]
     Effect(EffectType),
+    #[non_exhaustive]
     SinkDelivery(EffectType),
 }
 
 impl ControlSurface {
+    /// `ControlSurface::of_call` returns the surface of a call that a stage of the kind
+    /// `stage_type` makes. The call of a source is its poll. The call of a sink is its delivery.
+    /// The call of each other stage is an effect of the type `effect_type`.
+    pub fn of_call(stage_type: StageType, effect_type: &EffectType) -> Self {
+        match stage_type.simple() {
+            SimpleStageType::Source => Self::SourcePoll,
+            SimpleStageType::Transform => Self::Effect(effect_type.clone()),
+            SimpleStageType::Sink => Self::SinkDelivery(effect_type.clone()),
+        }
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             Self::SourcePoll => "source_poll",
@@ -100,9 +114,8 @@ impl TryFrom<RawControlSurface> for ControlSurface {
     }
 }
 
-/// `ControlSurfaceError` is the refusal of a surface and an effect type that do not agree.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum ControlSurfaceError {
+enum ControlSurfaceError {
     #[error("the surface `{surface}` cannot have the effect type `{effect_type}`")]
     EffectTypeGiven {
         surface: &'static str,
@@ -260,6 +273,31 @@ mod tests {
                 surface_of(entry, |entry: ControlAccounting| entry.surface),
             ];
             assert_eq!(read, std::array::from_fn(|_| surface.clone()));
+        }
+    }
+
+    #[test]
+    fn of_call_every_stage_type_decodes() {
+        let effect_type = EffectType::new("payment.authorize");
+        for (stage_type, surface, effect) in [
+            (StageType::FiniteSource, "source_poll", ""),
+            (StageType::InfiniteSource, "source_poll", ""),
+            (StageType::Transform, "effect", "payment.authorize"),
+            (StageType::Stateful, "effect", "payment.authorize"),
+            (StageType::Join, "effect", "payment.authorize"),
+            (StageType::Merge, "effect", "payment.authorize"),
+            (StageType::Sink, "sink_delivery", "payment.authorize"),
+        ] {
+            let built = ControlSurface::of_call(stage_type, &effect_type);
+            let encoded = serde_json::to_value(&built).unwrap();
+            assert_eq!(
+                encoded,
+                json!({ "surface": surface, "effect_type": effect })
+            );
+            assert_eq!(
+                serde_json::from_value::<ControlSurface>(encoded).unwrap(),
+                built
+            );
         }
     }
 

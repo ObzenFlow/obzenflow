@@ -21,7 +21,10 @@ fn subject_event(template: &ChainEvent, subject: String, seq: u64) -> ChainEvent
     packet.runtime = None;
     packet.records = vec![ObservationRecord::RateLimiterActivity {
         unit: "stage".into(),
-        surface: obzenflow_core::metrics::ControlSurface::Effect(subject.into()),
+        surface: obzenflow_core::metrics::ControlSurface::of_call(
+            obzenflow_core::event::context::StageType::Transform,
+            &subject.into(),
+        ),
         window_ms: 1000,
         delayed_events: seq,
         delay_ms_total: seq,

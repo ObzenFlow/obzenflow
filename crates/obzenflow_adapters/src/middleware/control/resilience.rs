@@ -10,7 +10,7 @@ use super::circuit_breaker::{
     OpenForMode, OutageAdmission, Retry, DEFAULT_MAX_OUTAGE_WAIT,
 };
 use super::rate_limiter::{
-    RateLimitReservation, RateLimiter, RateLimiterConfigError, RateLimiterMiddleware,
+    RateLimitPermit, RateLimiter, RateLimiterConfigError, RateLimiterMiddleware,
 };
 use crate::middleware::context_keys::{CircuitBreakerRetryAfterMs, EffectCallDurationNanos};
 use crate::middleware::{
@@ -760,7 +760,7 @@ struct EffectRecoveryController {
     initial_breaker_epoch: Option<EffectAdmissionEpoch>,
     reservation_epoch: Option<EffectAdmissionEpoch>,
     cumulative_backoff: Duration,
-    current_reservation: Vec<RateLimitReservation>,
+    current_reservation: Vec<RateLimitPermit>,
     cancellation_state: RecoveryCancellationState,
     physical_calls: u32,
     calls_since_wait: u32,
@@ -832,7 +832,7 @@ impl EffectRecoveryController {
         self.cancellation_state = RecoveryCancellationState::WaitingForLimiter;
     }
 
-    fn install_reservation(&mut self, reservation: Vec<RateLimitReservation>) {
+    fn install_reservation(&mut self, reservation: Vec<RateLimitPermit>) {
         debug_assert!(self.current_reservation.is_empty());
         debug_assert_eq!(
             self.cancellation_state,
@@ -874,7 +874,7 @@ impl EffectRecoveryController {
     fn begin_affine_attempt(
         &mut self,
         attempt_start_window: Option<Duration>,
-    ) -> (u32, Vec<RateLimitReservation>) {
+    ) -> (u32, Vec<RateLimitPermit>) {
         let attempt = self.begin_physical_attempt_state(attempt_start_window);
         (attempt, std::mem::take(&mut self.current_reservation))
     }
@@ -1057,11 +1057,11 @@ impl Drop for AttemptSettlementGuard {
 /// began. Drop performs the same decision for cancellation.
 struct AffineLimiterSettlementGuard {
     receipt: PhysicalCallReceipt,
-    reservation: Vec<RateLimitReservation>,
+    reservation: Vec<RateLimitPermit>,
 }
 
 impl AffineLimiterSettlementGuard {
-    fn new(receipt: PhysicalCallReceipt, reservation: Vec<RateLimitReservation>) -> Self {
+    fn new(receipt: PhysicalCallReceipt, reservation: Vec<RateLimitPermit>) -> Self {
         Self {
             receipt,
             reservation,
@@ -1117,7 +1117,7 @@ impl EffectResilienceMiddleware {
         identity: &EffectIdentity,
         previous: u32,
         ctx: &mut crate::middleware::MiddlewareContext,
-    ) -> Vec<RateLimitReservation> {
+    ) -> Vec<RateLimitPermit> {
         let mut permits = Vec::new();
         if previous == 0 && identity.additional.is_some() {
             return permits;
@@ -1133,7 +1133,7 @@ impl EffectResilienceMiddleware {
     pub(in crate::middleware::control) async fn reserve_sink(
         &self,
         ctx: &mut crate::middleware::MiddlewareContext,
-    ) -> Result<Option<RateLimitReservation>, Box<crate::middleware::MiddlewareAbortCause>> {
+    ) -> Result<Option<RateLimitPermit>, Box<crate::middleware::MiddlewareAbortCause>> {
         let epoch = self
             .breaker
             .as_ref()

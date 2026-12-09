@@ -304,9 +304,6 @@ fn build_source_middleware_and_register_policies(
         });
 
     let mut completion_gate: Option<Arc<dyn CompletionGate>> = None;
-    // Source-policy composition is binder-local. The flow-scoped control
-    // aggregator publishes read-only snapshots only and is not a policy
-    // registration backchannel available to factories.
     let mut source_policies: Vec<Arc<dyn obzenflow_adapters::middleware::SourcePolicy>> =
         Vec::new();
     let mut ingress_boundary: Option<Arc<dyn obzenflow_core::ingress::IngressBoundaryMiddleware>> =
