@@ -4212,17 +4212,36 @@ mod payment_demo {
             }),
             _ => gateway_demo::gateway::simulated_processor(&calls),
         };
-        gateway_demo::flow::assemble_flow(
-            fixtures::scripted_web_orders(),
-            fixtures::scripted_store_orders(),
-            Some(FIRST_RECOVERY_PAUSE),
+        let (web_orders, store_orders, first_recovery_pause, calls_per_second) =
             match scenario.graph {
-                Graph::MeteredPaymentDemo => METERED_GATEWAY_CALLS_PER_SECOND,
-                _ => GATEWAY_CALLS_PER_SECOND,
-            },
+                Graph::MeteredPaymentDemo => (
+                    without_outage(fixtures::scripted_web_orders()),
+                    without_outage(fixtures::scripted_store_orders()),
+                    None,
+                    METERED_GATEWAY_CALLS_PER_SECOND,
+                ),
+                _ => (
+                    fixtures::scripted_web_orders(),
+                    fixtures::scripted_store_orders(),
+                    Some(FIRST_RECOVERY_PAUSE),
+                    GATEWAY_CALLS_PER_SECOND,
+                ),
+            };
+        gateway_demo::flow::assemble_flow(
+            web_orders,
+            store_orders,
+            first_recovery_pause,
+            calls_per_second,
             scenario.journals(),
             processor,
         )
+    }
+
+    fn without_outage(orders: Vec<CustomerOrderPlaced>) -> Vec<CustomerOrderPlaced> {
+        orders
+            .into_iter()
+            .filter(|order| order.phase != TrafficPhase::Outage)
+            .collect()
     }
 
     fn gateway_calls(scenario: &Scenario) -> PathBuf {
@@ -4560,10 +4579,7 @@ mod payment_demo {
             let scenario = scraped(name);
             let child = Child::spawn(&scenario, Vec::new(), None);
             let killed = child.run().await;
-            until(&killed, name, |archive: &Archive| {
-                !waiting_cursors(archive).is_empty()
-            })
-            .await;
+            until(&killed, name, |archive: &Archive| waits(archive).0 > 0).await;
             child.signal(Signal::Kill);
             assert!(!child.exit().await.success(), "{name}: the kill lands");
 
@@ -4590,7 +4606,13 @@ mod payment_demo {
 
         #[tokio::test(flavor = "multi_thread")]
         async fn replay_scrape_omits_window_gauge() {
-            let (_, _, replay_scrape) = live_and_replay_scrapes("payment_replay_window").await;
+            let (_, live_scrape, replay_scrape) =
+                live_and_replay_scrapes("payment_replay_window").await;
+            assert!(
+                authorize_series(&live_scrape, "obzenflow_rate_limiter_window_utilization")
+                    .is_some(),
+                "the live run publishes its window gauge:\n{live_scrape}"
+            );
             assert!(
                 !replay_scrape.contains("obzenflow_rate_limiter_window_utilization{"),
                 "a replay publishes no window gauge:\n{replay_scrape}"

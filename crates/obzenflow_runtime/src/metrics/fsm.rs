@@ -1418,9 +1418,20 @@ impl MetricsAggregatorAction {
                             store.observations.latest().offer_recorded(packet);
                         }
                         let event = &envelope.envelope.provenance.event;
-                        if event.writer_id != WriterId::from(*journal_stage)
-                            || event.flow_context.stage_id != *journal_stage
-                        {
+                        if event.flow_context.stage_id != *journal_stage {
+                            continue;
+                        }
+                        if event.writer_id != WriterId::from(*journal_stage) {
+                            if *journal_kind == MetricsJournalKind::Data
+                                && event.replay_context.is_some()
+                                && store.reproduces_recording
+                            {
+                                crate::supervised_base::publication::observe_record(envelope)
+                                    .map_err(|error| {
+                                        obzenflow_fsm::FsmError::HandlerError(error.to_string())
+                                    })?;
+                                fold_control_state(store, *journal_stage, envelope);
+                            }
                             continue;
                         }
                         let stage_id = *journal_stage;

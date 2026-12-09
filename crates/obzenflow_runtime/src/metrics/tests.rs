@@ -1310,10 +1310,12 @@ fn reproduced(
     payload: obzenflow_core::event::payloads::execution_payload::ExecutionPayload,
 ) -> ChainEvent {
     let mut event = committed(stage, stage_name, payload, 10);
+    let recorded = StageId::new();
+    event.writer_id = recorded.into();
     event.replay_context = Some(obzenflow_core::event::provenance::ReplayContext {
         original_event_id: event.id,
         original_flow_id: "recorded".into(),
-        original_stage_id: StageId::new(),
+        original_stage_id: recorded,
     });
     event
 }
