@@ -100,10 +100,6 @@ pub struct AppMetricsSnapshot {
     pub circuit_breaker_slow_total: HashMap<ControlUnit, u64>,
     pub circuit_breaker_time_in_state_seconds_total: HashMap<(ControlUnit, CircuitState), f64>,
 
-    /// Circuit breaker state transitions by stage (monotonic counter).
-    /// Maps (StageId, from_state, to_state) -> transitions_total.
-    pub circuit_breaker_state_transitions_total: HashMap<(StageId, String, String), u64>,
-
     pub rate_limiter_utilization: HashMap<ControlUnit, f64>,
     pub rate_limiter_window_utilization: HashMap<ControlUnit, f64>,
     pub rate_limiter_mode: HashMap<ControlUnit, RateLimiterMode>,
@@ -581,7 +577,6 @@ impl Default for AppMetricsSnapshot {
             circuit_breaker_failures_total: HashMap::new(),
             circuit_breaker_slow_total: HashMap::new(),
             circuit_breaker_time_in_state_seconds_total: HashMap::new(),
-            circuit_breaker_state_transitions_total: HashMap::new(),
             rate_limiter_utilization: HashMap::new(),
             rate_limiter_window_utilization: HashMap::new(),
             rate_limiter_mode: HashMap::new(),

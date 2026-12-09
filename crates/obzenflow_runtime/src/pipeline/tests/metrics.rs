@@ -115,6 +115,7 @@ fn retry_attachment_topology_seeds_unit() {
             breakers: [unit(stages[1])].into(),
             limiters: Default::default(),
             retries: [unit(stages[0])].into(),
+            several_callers: Default::default(),
         }
     );
 
@@ -123,6 +124,80 @@ fn retry_attachment_topology_seeds_unit() {
     assert_eq!(
         store.retry_by_unit(&store.control_counts_by_unit()),
         HashMap::from([(unit(stages[0]), RetryAccounting::default())])
+    );
+}
+
+#[test]
+fn control_units_counts_calling_stages() {
+    use crate::pipeline::metrics::control_units;
+    use obzenflow_core::metrics::{ControlSurface, ControlUnit, ControlUnitOwner};
+    use obzenflow_topology::{
+        MiddlewareAttachmentInfo, MiddlewareAttachmentKey, MiddlewareAuthoredSite,
+        MiddlewareDetailsInfo, MiddlewareInfo, MiddlewareOperation, StageSubgraphMembership,
+    };
+
+    let policies = |stage: u8, effect_type: &str| {
+        MiddlewareInfo::try_new(
+            [
+                (
+                    stage,
+                    MiddlewareDetailsInfo::CircuitBreaker(Default::default()),
+                ),
+                (
+                    stage + 100,
+                    MiddlewareDetailsInfo::Retry(Default::default()),
+                ),
+            ]
+            .into_iter()
+            .map(|(key, details)| MiddlewareAttachmentInfo {
+                key: MiddlewareAttachmentKey::from_bytes([key; 16]),
+                label: effect_type.into(),
+                authored_site: MiddlewareAuthoredSite::Effect {
+                    effect_type: effect_type.into(),
+                },
+                operation: MiddlewareOperation::Effect {
+                    effect_type: effect_type.into(),
+                },
+                details,
+            })
+            .collect(),
+        )
+        .unwrap()
+    };
+    let member = |id, name: &str, binding: &str, role: &str| {
+        StageInfo::new(id, name, TopologyStageType::Transform).with_subgraph(
+            StageSubgraphMembership::new(binding, "ai", binding, role, 0, false, false),
+        )
+    };
+    let chat = "obzenflow.ai.chat_completion";
+    let ids: Vec<_> = (1_u128..=5)
+        .map(|value| obzenflow_topology::StageId::from_bytes(value.to_be_bytes()))
+        .collect();
+    let topology = Topology::new_unvalidated(
+        vec![
+            StageInfo::new(ids[0], "authorize_payment", TopologyStageType::Transform)
+                .with_middleware(policies(1, "payment.authorize")),
+            member(ids[1], "digest__map", "digest", "map").with_middleware(policies(2, chat)),
+            member(ids[2], "digest__reduce", "digest", "reduce").with_middleware(policies(3, chat)),
+            member(ids[3], "summary__chunk", "summary", "chunk"),
+            member(ids[4], "summary__map", "summary", "map").with_middleware(policies(5, chat)),
+        ],
+        vec![
+            DirectedEdge::new(ids[3], ids[4], EdgeKind::Forward),
+            DirectedEdge::new(ids[4], ids[1], EdgeKind::Forward),
+            DirectedEdge::new(ids[1], ids[2], EdgeKind::Forward),
+            DirectedEdge::new(ids[2], ids[0], EdgeKind::Forward),
+        ],
+    )
+    .unwrap();
+
+    assert_eq!(
+        control_units(&topology).several_callers,
+        [ControlUnit::new(
+            ControlUnitOwner::Composite("digest".into()),
+            ControlSurface::of_call(StageType::Transform, &chat.into()),
+        )]
+        .into()
     );
 }
 

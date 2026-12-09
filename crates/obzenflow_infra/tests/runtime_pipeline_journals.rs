@@ -272,6 +272,18 @@ async fn unit_earlier_final_returns_later_value() {
 }
 
 #[tokio::test]
+async fn unit_record_clock_stepped_back_replaces() {
+    metrics_backends(obzenflow_runtime::testing::metrics::unit_record_clock_stepped_back_replaces)
+        .await;
+}
+
+#[tokio::test]
+async fn composite_one_caller_clock_back_replaces() {
+    metrics_backends(obzenflow_runtime::testing::metrics::composite_one_caller_clock_back_replaces)
+        .await;
+}
+
+#[tokio::test]
 async fn breaker_state_tie_follows_journal_order() {
     metrics_backends(obzenflow_runtime::testing::metrics::breaker_state_tie_follows_journal_order)
         .await;

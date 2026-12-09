@@ -134,7 +134,7 @@ async fn contract_frame_keeps_one_physical_cursor_and_both_composite_aliases() {
     let reader = StageId::from_ulid(reader.ulid());
     let envelope = contract_result_envelope(upstream, reader).await;
 
-    let mut projection = StudioProjection::new(vec![], aliases).unwrap();
+    let mut projection = StudioProjection::new(vec![], aliases, Default::default()).unwrap();
     let events = projection.project(&envelope.clone().into(), 0);
     assert_eq!(events.len(), 1);
     let frame = &events[0];
@@ -243,7 +243,12 @@ async fn valid_resume_streams_the_enriched_contract_frame_after_its_cursor() {
     let (closing, receiver) = watch::channel(false);
     let endpoint = StudioUpdatesEndpoint::new(
         journal.clone(),
-        StudioProjection::new(vec![], contract_boundary_aliases(&topology).unwrap()).unwrap(),
+        StudioProjection::new(
+            vec![],
+            contract_boundary_aliases(&topology).unwrap(),
+            Default::default(),
+        )
+        .unwrap(),
         None,
         receiver,
     )
@@ -275,7 +280,12 @@ async fn valid_resume_streams_the_enriched_contract_frame_after_its_cursor() {
 #[tokio::test]
 async fn ordinary_physical_edge_omits_unavailable_aliases() {
     let envelope = contract_result_envelope(StageId::new(), StageId::new()).await;
-    let mut projection = StudioProjection::new(vec![], ContractBoundaryAliases::default()).unwrap();
+    let mut projection = StudioProjection::new(
+        vec![],
+        ContractBoundaryAliases::default(),
+        Default::default(),
+    )
+    .unwrap();
     let frames = projection.project(&envelope.clone().into(), 0);
     assert_eq!(frames.len(), 1);
     assert!(frame_payload(&frames[0])

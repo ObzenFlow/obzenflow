@@ -31,9 +31,11 @@ use obzenflow_core::composite::{
 use obzenflow_core::event::observability::{ObservabilityContext, ObservationSource};
 use obzenflow_core::event::{PipelineLifecycleEvent, SystemPayload};
 use obzenflow_core::journal::read::RunRecordData;
+use obzenflow_core::metrics::ControlUnit;
 use obzenflow_core::{web::SseFrame, EventId};
 use obzenflow_runtime::metrics::observations::LatestObservationMap;
 use stages::StageLifecycleView;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Default)]
@@ -85,13 +87,14 @@ impl StudioProjection {
     pub fn new(
         definitions: Vec<CompositeDefinition>,
         aliases: ContractBoundaryAliases,
+        several_callers: BTreeSet<ControlUnit>,
     ) -> Result<Self, CompositeProjectionError> {
         Ok(Self {
             stages: StageLifecycleView::default(),
             composites: CompositeLifecycleView::new(CompositeLifecycleProjection::new(
                 definitions,
             )?),
-            middleware: MiddlewareView::default(),
+            middleware: MiddlewareView::new(several_callers),
             aliases,
             flow_state: ObservedFlowState::Inactive,
             pipeline_facts: Vec::new(),

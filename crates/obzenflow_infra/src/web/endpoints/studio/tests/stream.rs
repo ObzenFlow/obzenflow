@@ -167,10 +167,14 @@ async fn two_connections_coalesce_live_and_attached_observations_on_one_deadline
         let (closing, receiver) = watch::channel(false);
         let endpoint = StudioUpdatesEndpoint::new(
             journal.clone(),
-            StudioProjection::new(vec![], ContractBoundaryAliases::default())
-                .unwrap()
-                .with_observations(observations.clone())
-                .with_throughput(model.clone()),
+            StudioProjection::new(
+                vec![],
+                ContractBoundaryAliases::default(),
+                Default::default(),
+            )
+            .unwrap()
+            .with_observations(observations.clone())
+            .with_throughput(model.clone()),
             None,
             receiver,
         )
@@ -392,7 +396,12 @@ fn endpoint(
     (
         StudioUpdatesEndpoint::new(
             journal.system.clone(),
-            StudioProjection::new(definitions, ContractBoundaryAliases::default()).unwrap(),
+            StudioProjection::new(
+                definitions,
+                ContractBoundaryAliases::default(),
+                Default::default(),
+            )
+            .unwrap(),
             Some(RuntimeInstanceId::new()),
             receiver,
         )
@@ -646,9 +655,13 @@ async fn reconnect_after_fact_recovers_measurements_only_after_factual_catch_up(
     let (closing, receiver) = watch::channel(false);
     let endpoint = StudioUpdatesEndpoint::new(
         journal.clone(),
-        StudioProjection::new(vec![], ContractBoundaryAliases::default())
-            .unwrap()
-            .with_observations(source),
+        StudioProjection::new(
+            vec![],
+            ContractBoundaryAliases::default(),
+            Default::default(),
+        )
+        .unwrap()
+        .with_observations(source),
         Some(RuntimeInstanceId::new()),
         receiver,
     )

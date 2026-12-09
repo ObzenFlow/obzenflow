@@ -21,6 +21,7 @@ pub(super) struct MiddlewareView {
     flow_id: Option<String>,
     flow_name: Option<String>,
     stage_names: HashMap<StageId, String>,
+    several_callers: BTreeSet<ControlUnit>,
     writers: HashMap<ControlUnit, StageId>,
     circuit_breakers: HashMap<ControlUnit, CircuitBreakerSnapshot>,
     rate_limiters: HashMap<ControlUnit, RateLimiterSnapshot>,
@@ -66,6 +67,13 @@ fn limiter_label(mode: RateLimiterMode) -> &'static str {
 }
 
 impl MiddlewareView {
+    pub(super) fn new(several_callers: BTreeSet<ControlUnit>) -> Self {
+        Self {
+            several_callers,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn observe(&mut self, record: &ChainJournalRecord) {
         self.last_vector_clock = Some(record.envelope.provenance.journal.vector_clock.clone());
         let context = &record.envelope.provenance.event.flow_context;
@@ -93,6 +101,14 @@ impl MiddlewareView {
             record.envelope.provenance.event.processing.event_time,
             record.local_sequence(),
         );
+        let several_callers = self.several_callers.contains(&unit);
+        let supersedes = move |previous: (u64, u64)| {
+            if several_callers {
+                observed > previous
+            } else {
+                observed.1 > previous.1
+            }
+        };
         match self.message(&unit, middleware) {
             Some(MiddlewareUpdate::CircuitBreaker(CircuitBreakerUpdate::StateChange {
                 state_to,
@@ -103,7 +119,7 @@ impl MiddlewareView {
                 if entry
                     .state_updated_at_ms
                     .zip(entry.revision)
-                    .is_none_or(|previous| observed > previous)
+                    .is_none_or(supersedes)
                 {
                     entry.state = Some(state_to);
                     entry.state_updated_at_ms = Some(observed.0);
@@ -119,7 +135,7 @@ impl MiddlewareView {
                 if entry
                     .state_updated_at_ms
                     .zip(entry.revision)
-                    .is_none_or(|previous| observed > previous)
+                    .is_none_or(supersedes)
                 {
                     entry.mode = Some(mode);
                     entry.state_updated_at_ms = Some(observed.0);

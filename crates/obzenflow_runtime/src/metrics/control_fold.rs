@@ -36,6 +36,7 @@ pub(crate) struct SeededUnits {
     pub breakers: BTreeSet<ControlUnit>,
     pub limiters: BTreeSet<ControlUnit>,
     pub retries: BTreeSet<ControlUnit>,
+    pub several_callers: BTreeSet<ControlUnit>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -52,13 +53,15 @@ struct Latest<T> {
 }
 
 fn keep_latest<T>(
+    several_callers: &BTreeSet<ControlUnit>,
     latest: &mut HashMap<ControlUnit, Latest<T>>,
     unit: ControlUnit,
     observed_at_ms: u64,
     value: T,
 ) {
     match latest.get_mut(&unit) {
-        Some(current) if current.observed_at_ms > observed_at_ms => {}
+        Some(current)
+            if several_callers.contains(&unit) && current.observed_at_ms > observed_at_ms => {}
         Some(current) => {
             *current = Latest {
                 observed_at_ms,
@@ -134,6 +137,7 @@ impl ControlFold {
         measurements: CircuitBreakerMeasurements,
     ) {
         keep_latest(
+            &self.seeded.several_callers,
             &mut self.breaker_measurements,
             unit,
             observed_at_ms,
@@ -148,6 +152,7 @@ impl ControlFold {
         measurements: RateLimiterMeasurements,
     ) {
         keep_latest(
+            &self.seeded.several_callers,
             &mut self.limiter_measurements,
             unit,
             observed_at_ms,
@@ -162,6 +167,7 @@ impl ControlFold {
         rejection_rate: f64,
     ) {
         keep_latest(
+            &self.seeded.several_callers,
             &mut self.rejection_rate,
             unit,
             observed_at_ms,
@@ -176,6 +182,7 @@ impl ControlFold {
         window_utilization: f64,
     ) {
         keep_latest(
+            &self.seeded.several_callers,
             &mut self.window_utilization,
             unit,
             observed_at_ms,

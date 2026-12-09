@@ -688,13 +688,6 @@ async fn metrics_circuit_breaker_cumulative_are_exported_and_trippable() -> Resu
         "expected fast source calls to leave circuit_breaker_slow_total=0, got {slow_total}"
     );
 
-    assert!(
-        !metrics_text
-            .lines()
-            .any(|line| line.starts_with("obzenflow_circuit_breaker_state_transitions_total{")),
-        "latest-value reporting must not invent historical transition totals"
-    );
-
     for state in ["closed", "open", "half_open"] {
         let state_label = format!("state=\"{state}\"");
         assert!(
@@ -778,13 +771,6 @@ async fn metrics_source_rate_based_circuit_breaker_opens_and_exports_lifecycle()
     assert!(
         (opened_total - 1.0).abs() < f64::EPSILON,
         "expected source rate-based circuit_breaker_opened_total=1, got {opened_total}"
-    );
-
-    assert!(
-        !metrics_text
-            .lines()
-            .any(|line| line.starts_with("obzenflow_circuit_breaker_state_transitions_total{")),
-        "latest-value reporting must not invent historical transition totals"
     );
 
     Ok(())

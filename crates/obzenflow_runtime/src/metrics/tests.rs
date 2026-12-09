@@ -357,10 +357,6 @@ pub async fn metrics_tail_overwrites_and_preserves_sparse_families(
     assert_eq!(stage_metrics.latest_events_processed_total, Some(100));
     assert_eq!(stage_metrics.last_in_flight, Some(3));
     assert_eq!(stage_metrics.event_loops_total, Some(42));
-    assert!(ctx
-        .metrics_store
-        .circuit_breaker_state_transitions_total
-        .is_empty());
     for _ in 0..3 {
         Action::ExportMetrics.execute(&mut ctx).await.unwrap();
     }
@@ -566,6 +562,11 @@ pub async fn metrics_breaker_state_is_one_series_per_protected_unit(
         surface.clone(),
     );
     let other_unit = ControlUnit::new(ControlUnitOwner::Stage(other), surface.clone());
+    ctx.metrics_store
+        .seed_control_units(super::control_fold::SeededUnits {
+            several_callers: [digest.clone()].into(),
+            ..Default::default()
+        });
     let sorted = |mut series: Vec<(ControlUnit, CircuitState)>| {
         series.sort_by(|left, right| left.0.cmp(&right.0));
         series
@@ -1587,7 +1588,7 @@ pub async fn source_unit_replay_returns_zero_counts(mut factory: Box<dyn FlowJou
         super::control_fold::SeededUnits {
             breakers: [poll.clone()].into(),
             limiters: [poll.clone(), ingress.clone()].into(),
-            retries: Default::default(),
+            ..Default::default()
         },
     )
     .await;
@@ -1814,10 +1815,14 @@ pub async fn window_record_newer_capture_replaces_gauge(mut factory: Box<dyn Flo
 }
 
 pub async fn unit_earlier_final_returns_later_value(mut factory: Box<dyn FlowJournalFactory>) {
-    use obzenflow_core::event::observability::CaptureReason;
+    use obzenflow_core::event::observability::{CaptureReason, CaptureStamp};
     use obzenflow_core::metrics::{ControlSurface, ControlUnit, ControlUnitOwner};
     let surface =
         ControlSurface::of_call(StageType::Transform, &"obzenflow.ai.chat_completion".into());
+    let unit = ControlUnit::new(
+        ControlUnitOwner::Composite("assistant".into()),
+        surface.clone(),
+    );
     let (plan, answer) = (StageId::new(), StageId::new());
     let plan_journal = stage_journal(&mut *factory, plan, "assistant__plan");
     let answer_journal = stage_journal(&mut *factory, answer, "assistant__answer");
@@ -1825,7 +1830,10 @@ pub async fn unit_earlier_final_returns_later_value(mut factory: Box<dyn FlowJou
         .append(
             record_carrier(
                 plan,
-                unit_stamp(plan, 5, CaptureReason::Final),
+                CaptureStamp {
+                    observed_at_ms: 50,
+                    ..unit_stamp(plan, 7, CaptureReason::Final)
+                },
                 vec![breaker_record("assistant", surface.clone(), 5)],
             ),
             Default::default(),
@@ -1850,11 +1858,13 @@ pub async fn unit_earlier_final_returns_later_value(mut factory: Box<dyn FlowJou
             (answer, "assistant__answer", answer_journal),
         ],
         ReproducedTransition::Skip,
-        Default::default(),
+        super::control_fold::SeededUnits {
+            several_callers: [unit.clone()].into(),
+            ..Default::default()
+        },
     )
     .await;
     let snapshot = published(&mut ctx, &exports).await;
-    let unit = ControlUnit::new(ControlUnitOwner::Composite("assistant".into()), surface);
     assert_eq!(
         snapshot
             .circuit_breaker_requests_total
@@ -1862,6 +1872,94 @@ pub async fn unit_earlier_final_returns_later_value(mut factory: Box<dyn FlowJou
             .collect::<Vec<_>>(),
         vec![(&unit, &9)]
     );
+}
+
+pub async fn unit_record_clock_stepped_back_replaces(mut factory: Box<dyn FlowJournalFactory>) {
+    use obzenflow_core::event::observability::{CaptureReason, CaptureStamp};
+    use obzenflow_core::metrics::ControlSurface;
+    let stage = StageId::new();
+    let journal = stage_journal(&mut *factory, stage, "web_orders");
+    let (mut ctx, exports) = control_context(
+        &mut *factory,
+        vec![(stage, "web_orders", journal.clone())],
+        ReproducedTransition::Skip,
+        Default::default(),
+    )
+    .await;
+    let unit = stage_unit(stage, ControlSurface::SourcePoll);
+    for (capture_seq, capture_reason, observed_at_ms, delayed_total) in [
+        (41, CaptureReason::Record, 1_000_500, 4),
+        (43, CaptureReason::Final, 998_900, 6),
+    ] {
+        journal
+            .append(
+                record_carrier(
+                    stage,
+                    CaptureStamp {
+                        observed_at_ms,
+                        ..unit_stamp(stage, capture_seq, capture_reason)
+                    },
+                    vec![limiter_record(
+                        "web_orders",
+                        ControlSurface::SourcePoll,
+                        delayed_total,
+                        2.5,
+                    )],
+                ),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        let snapshot = published(&mut ctx, &exports).await;
+        assert_eq!(
+            snapshot.rate_limiter_delayed_total.get(&unit).copied(),
+            Some(delayed_total)
+        );
+    }
+}
+
+pub async fn composite_one_caller_clock_back_replaces(mut factory: Box<dyn FlowJournalFactory>) {
+    use obzenflow_core::event::observability::{CaptureReason, CaptureStamp};
+    use obzenflow_core::metrics::{ControlSurface, ControlUnit, ControlUnitOwner};
+    let surface =
+        ControlSurface::of_call(StageType::Transform, &"obzenflow.ai.chat_completion".into());
+    let map = StageId::new();
+    let journal = stage_journal(&mut *factory, map, "summary__map");
+    let (mut ctx, exports) = control_context(
+        &mut *factory,
+        vec![(map, "summary__map", journal.clone())],
+        ReproducedTransition::Skip,
+        Default::default(),
+    )
+    .await;
+    let unit = ControlUnit::new(
+        ControlUnitOwner::Composite("summary".into()),
+        surface.clone(),
+    );
+    for (capture_seq, capture_reason, observed_at_ms, requests_total) in [
+        (41, CaptureReason::Record, 1_000_500, 4),
+        (43, CaptureReason::Final, 998_900, 6),
+    ] {
+        journal
+            .append(
+                record_carrier(
+                    map,
+                    CaptureStamp {
+                        observed_at_ms,
+                        ..unit_stamp(map, capture_seq, capture_reason)
+                    },
+                    vec![breaker_record("summary", surface.clone(), requests_total)],
+                ),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        let snapshot = published(&mut ctx, &exports).await;
+        assert_eq!(
+            snapshot.circuit_breaker_requests_total.get(&unit).copied(),
+            Some(requests_total)
+        );
+    }
 }
 
 pub async fn stage_two_effects_separates_series(mut factory: Box<dyn FlowJournalFactory>) {

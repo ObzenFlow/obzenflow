@@ -9,7 +9,7 @@ use crate::id_conversions::StageIdExt;
 use crate::supervised_base::BuilderError;
 use obzenflow_core::metrics::FlowLifecycleMetricsSnapshot;
 use obzenflow_core::{StageId, StageKey};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 pub(super) async fn prepare_metrics(
     context: &PipelineContext,
@@ -72,6 +72,7 @@ pub(crate) fn control_units(
     use obzenflow_topology::{MiddlewareFamily, MiddlewareOperation};
     let members = composite_members(topology);
     let mut units = crate::metrics::control_fold::SeededUnits::default();
+    let mut callers: HashMap<ControlUnit, BTreeSet<StageId>> = HashMap::new();
     for info in topology.stages() {
         let Some(middleware) = info.middleware.as_ref() else {
             continue;
@@ -102,9 +103,16 @@ pub(crate) fn control_units(
                 MiddlewareFamily::Retry => &mut units.retries,
                 _ => continue,
             };
-            family.insert(ControlUnit::new(owner.clone(), surface));
+            let unit = ControlUnit::new(owner.clone(), surface);
+            callers.entry(unit.clone()).or_default().insert(stage);
+            family.insert(unit);
         }
     }
+    units.several_callers = callers
+        .into_iter()
+        .filter(|(_, stages)| stages.len() > 1)
+        .map(|(unit, _)| unit)
+        .collect();
     units
 }
 

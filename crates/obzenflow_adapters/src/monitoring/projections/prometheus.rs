@@ -763,34 +763,6 @@ impl PrometheusProjection {
 
         render_control_metrics(output, snapshot)?;
 
-        // Circuit breaker state transitions (monotonic)
-        if !snapshot.circuit_breaker_state_transitions_total.is_empty() {
-            writeln!(
-                output,
-                "# HELP obzenflow_circuit_breaker_state_transitions_total Total circuit breaker state transitions"
-            )?;
-            writeln!(
-                output,
-                "# TYPE obzenflow_circuit_breaker_state_transitions_total counter"
-            )?;
-
-            for ((stage_id, from_state, to_state), count) in
-                &snapshot.circuit_breaker_state_transitions_total
-            {
-                if let Some(metadata) = snapshot.stage_metadata.get(stage_id) {
-                    writeln!(
-                        output,
-                        "obzenflow_circuit_breaker_state_transitions_total{{{},from_state=\"{}\",to_state=\"{}\"}} {}",
-                        format_stage_labels(stage_id, metadata),
-                        escape_label(from_state),
-                        escape_label(to_state),
-                        count
-                    )?;
-                }
-            }
-            writeln!(output)?;
-        }
-
         render_retry_metrics(output, snapshot)?;
 
         // Backpressure metrics (FLOWIP-086k)

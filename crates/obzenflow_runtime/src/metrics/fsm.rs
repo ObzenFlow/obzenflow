@@ -243,7 +243,6 @@ pub struct MetricsStore {
 
     pub(crate) control: super::control_fold::ControlFold,
     pub(crate) reproduced_transition: crate::execution::ReproducedTransition,
-    pub circuit_breaker_state_transitions_total: HashMap<(StageId, String, String), u64>,
 
     // Contract metrics accumulation (FLOWIP-059a)
     pub contract_metrics: ContractMetricsSnapshot,
@@ -793,8 +792,6 @@ impl MetricsAggregatorResources {
         let control_counts = store.control_counts_by_unit();
         store.control.publish(&control_counts, &mut snapshot);
         snapshot.retry_metrics = store.retry_by_unit(&control_counts);
-        snapshot.circuit_breaker_state_transitions_total =
-            store.circuit_breaker_state_transitions_total.clone();
 
         // FLOWIP-086k: Backpressure metrics (registry snapshot, not event-derived).
         snapshot.backpressure_bypass_enabled =

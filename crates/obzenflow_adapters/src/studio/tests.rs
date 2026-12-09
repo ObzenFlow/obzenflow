@@ -78,9 +78,13 @@ fn throughput_sse_matches_prometheus_retained_value() {
         .insert(other, measurement(8, 18.0));
     snapshot.throughput.flow_input = Some(retained.clone());
     model.publish_app_snapshot(snapshot.clone());
-    let mut projection = StudioProjection::new(vec![], ContractBoundaryAliases::default())
-        .unwrap()
-        .with_throughput(model.clone());
+    let mut projection = StudioProjection::new(
+        vec![],
+        ContractBoundaryAliases::default(),
+        Default::default(),
+    )
+    .unwrap()
+    .with_throughput(model.clone());
     let frames = projection.current_measurements();
     assert_eq!(frames.len(), 1);
     let frame = &frames[0];
@@ -128,9 +132,13 @@ fn throughput_sse_matches_prometheus_retained_value() {
         retained_stage["measurement"],
         serde_json::to_value(retained).unwrap()
     );
-    let mut reconnect = StudioProjection::new(vec![], ContractBoundaryAliases::default())
-        .unwrap()
-        .with_throughput(model);
+    let mut reconnect = StudioProjection::new(
+        vec![],
+        ContractBoundaryAliases::default(),
+        Default::default(),
+    )
+    .unwrap()
+    .with_throughput(model);
     assert_eq!(reconnect.current_measurements(), vec![frame]);
 }
 
@@ -232,7 +240,12 @@ fn middleware_rebuild_and_live_projection_use_supplied_time_and_preserve_revisio
             limit_rate: 10.0,
         }),
     );
-    let mut rebuilt = StudioProjection::new(vec![], ContractBoundaryAliases::default()).unwrap();
+    let mut rebuilt = StudioProjection::new(
+        vec![],
+        ContractBoundaryAliases::default(),
+        Default::default(),
+    )
+    .unwrap();
     let mut live = rebuilt.clone();
     rebuilt.rebuild(&envelope.clone().into());
     let frames = live.project(&envelope.clone().into(), 123);
@@ -295,7 +308,12 @@ fn stage_bootstrap_retains_terminal_accounting_after_an_empty_duplicate() {
             accounting: None,
         }),
     );
-    let mut projection = StudioProjection::new(vec![], ContractBoundaryAliases::default()).unwrap();
+    let mut projection = StudioProjection::new(
+        vec![],
+        ContractBoundaryAliases::default(),
+        Default::default(),
+    )
+    .unwrap();
     projection.rebuild(&enriched.clone().into());
     projection.rebuild(&duplicate.clone().into());
     let snapshots = projection.snapshots();
@@ -401,7 +419,16 @@ fn composite_breaker_facts_from_two_members_are_one_row() {
             recovery_duration_ms: 10,
         }),
     );
-    let mut live = StudioProjection::new(vec![], ContractBoundaryAliases::default()).unwrap();
+    let mut live = StudioProjection::new(
+        vec![],
+        ContractBoundaryAliases::default(),
+        [ControlUnit::new(
+            obzenflow_core::metrics::ControlUnitOwner::Composite("digest".into()),
+            chat.clone(),
+        )]
+        .into(),
+    )
+    .unwrap();
 
     live.project(&running(map, "digest__map").into(), 1);
     live.project(&running(reduce, "digest__reduce").into(), 1);
@@ -444,6 +471,61 @@ fn composite_breaker_facts_from_two_members_are_one_row() {
     assert!(rows[0]["circuit_breaker"]
         .get("requests_processed")
         .is_none());
+}
+
+#[test]
+fn state_row_clock_stepped_back_replaces() {
+    let stage = StageId::new();
+    let surface = ControlSurface::of_call(
+        obzenflow_core::event::context::StageType::Transform,
+        &"payment.authorize".into(),
+    );
+    let fact_at = |revision: u64, event_time: u64, payload: CircuitBreakerFact| {
+        let mut record =
+            middleware_fact(stage, revision, ExecutionPayload::CircuitBreaker(payload));
+        record.envelope.provenance.event.processing.event_time = event_time;
+        record
+    };
+    let opened = fact_at(
+        10,
+        1_000_500,
+        CircuitBreakerFact::Opened {
+            unit: "worker".into(),
+            surface: surface.clone(),
+            cooldown_ms: 5_000,
+            error_rate: 1.0,
+            failure_count: 1,
+            trigger: CircuitBreakerOpenTrigger::ConsecutiveFailures,
+            observed_calls: 1,
+            slow_call_rate: None,
+            slow_call_count: None,
+            last_error: None,
+        },
+    );
+    let closed = fact_at(
+        11,
+        998_500,
+        CircuitBreakerFact::Closed {
+            unit: "worker".into(),
+            surface,
+            success_count: 1,
+            recovery_duration_ms: 10,
+        },
+    );
+    let mut projection = StudioProjection::new(
+        vec![],
+        ContractBoundaryAliases::default(),
+        Default::default(),
+    )
+    .unwrap();
+    projection.project(&opened.into(), 1);
+    projection.project(&closed.into(), 2);
+
+    let snapshot = payload(&projection.middleware_snapshot(3).unwrap());
+    assert_eq!(
+        snapshot["middleware"][0]["circuit_breaker"],
+        json!({"state": "closed", "revision": 11, "state_updated_at_ms": 998_500})
+    );
 }
 
 #[test]
@@ -497,8 +579,12 @@ fn every_stage_message_has_the_same_payload_live_and_in_a_snapshot() {
     ];
     for (event, mut expected) in cases {
         let envelope = execution(stage, ExecutionPayload::StageLifecycle(event));
-        let mut projection =
-            StudioProjection::new(vec![], ContractBoundaryAliases::default()).unwrap();
+        let mut projection = StudioProjection::new(
+            vec![],
+            ContractBoundaryAliases::default(),
+            Default::default(),
+        )
+        .unwrap();
         let live = projection.project(&envelope.clone().into(), 123).remove(0);
         expected["system_event_type"] = json!("stage_lifecycle");
         expected["stage_id"] = json!(stage.to_string());
@@ -516,8 +602,12 @@ fn every_stage_message_has_the_same_payload_live_and_in_a_snapshot() {
             Some(envelope.envelope.provenance.event.id.to_string())
         );
 
-        let mut rebuilt =
-            StudioProjection::new(vec![], ContractBoundaryAliases::default()).unwrap();
+        let mut rebuilt = StudioProjection::new(
+            vec![],
+            ContractBoundaryAliases::default(),
+            Default::default(),
+        )
+        .unwrap();
         rebuilt.rebuild(&envelope.clone().into());
         let snapshot = rebuilt.snapshots().remove(0);
         assert_eq!(payload(&snapshot), expected);
@@ -528,7 +618,12 @@ fn every_stage_message_has_the_same_payload_live_and_in_a_snapshot() {
 
 #[test]
 fn snapshot_completed_run_returns_pipeline_facts() {
-    let mut projection = StudioProjection::new(vec![], ContractBoundaryAliases::default()).unwrap();
+    let mut projection = StudioProjection::new(
+        vec![],
+        ContractBoundaryAliases::default(),
+        Default::default(),
+    )
+    .unwrap();
     for event in [
         json!({"pipeline_event": "ready_for_run"}),
         json!({"pipeline_event": "starting"}),
@@ -711,7 +806,12 @@ fn assert_fact_payload(
     expected["timestamp_ms"] = json!(timestamp);
     expected["vector_clock"] = json!(clock);
     expected["commitment"] = json!(commitment);
-    let mut projection = StudioProjection::new(vec![], ContractBoundaryAliases::default()).unwrap();
+    let mut projection = StudioProjection::new(
+        vec![],
+        ContractBoundaryAliases::default(),
+        Default::default(),
+    )
+    .unwrap();
     let frames = projection.project(&envelope, 123);
     assert_eq!(frames.len(), 1);
     assert_eq!(frames[0].event.as_deref(), Some(name));
@@ -905,7 +1005,12 @@ fn middleware_transitions_and_snapshots_survive_every_replay_to_live_boundary() 
             }),
         ),
     ];
-    let empty = StudioProjection::new(vec![], ContractBoundaryAliases::default()).unwrap();
+    let empty = StudioProjection::new(
+        vec![],
+        ContractBoundaryAliases::default(),
+        Default::default(),
+    )
+    .unwrap();
     let apply = |view: &mut StudioProjection, input: &Input| match input {
         Input::Fact(record) => view.project(&(**record).clone().into(), 123),
         Input::Measurement(packet) => view.project_measurements((**packet).clone()),
@@ -1038,7 +1143,12 @@ fn unit_record_selected_emits_no_frame() {
         obzenflow_core::event::context::StageType::Transform,
         &"payment.authorize".into(),
     );
-    let mut projection = StudioProjection::new(vec![], ContractBoundaryAliases::default()).unwrap();
+    let mut projection = StudioProjection::new(
+        vec![],
+        ContractBoundaryAliases::default(),
+        Default::default(),
+    )
+    .unwrap();
     let frames = projection.project_measurements(unit_packet(
         stage,
         vec![
@@ -1083,7 +1193,12 @@ fn window_record_projected_emits_no_frame() {
         obzenflow_core::event::context::StageType::Transform,
         &"payment.authorize".into(),
     );
-    let mut projection = StudioProjection::new(vec![], ContractBoundaryAliases::default()).unwrap();
+    let mut projection = StudioProjection::new(
+        vec![],
+        ContractBoundaryAliases::default(),
+        Default::default(),
+    )
+    .unwrap();
     let frames = projection.project_measurements(unit_packet(
         stage,
         vec![
@@ -1134,7 +1249,12 @@ fn delayed_fact_projected_emits_wait_started() {
             limit_rate: 1.0,
         }),
     );
-    let mut projection = StudioProjection::new(vec![], ContractBoundaryAliases::default()).unwrap();
+    let mut projection = StudioProjection::new(
+        vec![],
+        ContractBoundaryAliases::default(),
+        Default::default(),
+    )
+    .unwrap();
     let frames = projection.project(&envelope.clone().into(), 1);
     assert_eq!(frames.len(), 1);
     assert_eq!(frames[0].event.as_deref(), Some("middleware_lifecycle"));
