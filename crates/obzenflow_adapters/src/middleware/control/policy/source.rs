@@ -165,6 +165,10 @@ pub trait SourcePolicy: Send + Sync {
     }
 
     fn observe(&self, outcome: &SourcePollOutcome<'_>, ctx: &mut SourcePolicyCtx);
+
+    /// `SourcePolicy::install_observation_recorder` gives the policy the observation recorder
+    /// of its stage. The policy offers the measurements of its unit to that recorder.
+    fn install_observation_recorder(&self, _recorder: Arc<dyn ObservationRecorder>) {}
 }
 
 /// Source boundary backed by a declared-order policy chain.
@@ -199,6 +203,9 @@ type SourceAdmitGuard = Option<Box<dyn SourceAdmissionGuard>>;
 
 impl SourceBoundary for PerSourcePolicyBoundary {
     fn install_observation_recorder(&self, recorder: Arc<dyn ObservationRecorder>) {
+        for policy in self.policies.iter() {
+            policy.install_observation_recorder(recorder.clone());
+        }
         self.recorder.get_or_init(|| recorder);
     }
 

@@ -400,7 +400,8 @@ impl TryFrom<usize> for OutcomeFactOrdinal {
     }
 }
 
-/// Deterministic identifier shared by every fact from the same effect outcome.
+/// `EffectOutcomeGroupId` is the deterministic identifier of one effect outcome. All facts from
+/// that outcome carry the same value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct EffectOutcomeGroupId(String);
@@ -862,7 +863,6 @@ pub struct EffectProvenance {
     /// framework rows leave it `None`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outcome_fact_count: Option<OutcomeFactCount>,
-    /// Deterministic id shared by every fact from the same effect outcome.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group_id: Option<EffectOutcomeGroupId>,
     /// Distinguishes reserved framework rows from user-visible outcome facts.

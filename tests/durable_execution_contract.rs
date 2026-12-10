@@ -627,6 +627,10 @@ fn durable_execution_contract_child() {
             }
             .run_blocking(payment_demo::build_flow(scenario, plan.hold))
         }
+        Graph::MeteredPaymentDemo => app
+            .with_presentation(payment_demo::presentation())
+            .with_config_file(payment_demo::metrics_config(scenario))
+            .run_blocking(payment_demo::build_flow(scenario, plan.hold)),
         Graph::TwoEffects => {
             app.run_blocking(two_effects::build_flow(scenario, plan.hold, plan.fix))
         }
@@ -735,6 +739,7 @@ enum Graph {
     AsOfLoading,
     AsOfPricing,
     PaymentDemo,
+    MeteredPaymentDemo,
     TwoEffects,
     EmitOnly,
     RejectedCall,
@@ -960,7 +965,6 @@ impl Scenario {
     }
 }
 
-/// Copied histories share their inputs, so an input may already be gone.
 fn remove_input(input: &Path) {
     if input.exists() {
         std::fs::remove_file(input).expect("remove an input");
@@ -1029,7 +1033,7 @@ impl Child {
                     PLAN,
                     serde_json::to_string(&plan).expect("the plan serializes"),
                 )
-                .stdout(log.try_clone().expect("share the child log"))
+                .stdout(log.try_clone().expect("clone the child log handle"))
                 .stderr(log)
                 .kill_on_drop(true)
                 .spawn()
@@ -4157,11 +4161,14 @@ mod payment_demo {
     use obzenflow::application::{Banner, Presentation};
     use obzenflow::effects::EffectCursor;
     use obzenflow_core::event::payloads::execution_payload::RecoveryFact;
+    use obzenflow_core::event::provenance::RetryAccounting;
+    use obzenflow_core::metrics::ControlSurface;
     use std::collections::HashSet;
 
     const BANNER: &str = "Durable execution contract: payment demo";
     const FIRST_RECOVERY_PAUSE: Duration = Duration::from_millis(5_250);
     const GATEWAY_CALLS_PER_SECOND: f64 = 20.0;
+    const METERED_GATEWAY_CALLS_PER_SECOND: f64 = 1.0;
     const UNAVAILABLE: &str = "unavailable";
     const WARMUP_ORDERS: usize = 8;
     const RECOVERY_ROUTES: [(&str, &str); 5] = [
@@ -4205,14 +4212,36 @@ mod payment_demo {
             }),
             _ => gateway_demo::gateway::simulated_processor(&calls),
         };
+        let (web_orders, store_orders, first_recovery_pause, calls_per_second) =
+            match scenario.graph {
+                Graph::MeteredPaymentDemo => (
+                    without_outage(fixtures::scripted_web_orders()),
+                    without_outage(fixtures::scripted_store_orders()),
+                    None,
+                    METERED_GATEWAY_CALLS_PER_SECOND,
+                ),
+                _ => (
+                    fixtures::scripted_web_orders(),
+                    fixtures::scripted_store_orders(),
+                    Some(FIRST_RECOVERY_PAUSE),
+                    GATEWAY_CALLS_PER_SECOND,
+                ),
+            };
         gateway_demo::flow::assemble_flow(
-            fixtures::scripted_web_orders(),
-            fixtures::scripted_store_orders(),
-            Some(FIRST_RECOVERY_PAUSE),
-            GATEWAY_CALLS_PER_SECOND,
+            web_orders,
+            store_orders,
+            first_recovery_pause,
+            calls_per_second,
             scenario.journals(),
             processor,
         )
+    }
+
+    fn without_outage(orders: Vec<CustomerOrderPlaced>) -> Vec<CustomerOrderPlaced> {
+        orders
+            .into_iter()
+            .filter(|order| order.phase != TrafficPhase::Outage)
+            .collect()
     }
 
     fn gateway_calls(scenario: &Scenario) -> PathBuf {
@@ -4335,9 +4364,15 @@ mod payment_demo {
         let resumed = Child::spawn(&scenario, resume(&killed), None)
             .completed()
             .await;
+        let resumed_archive = Archive::read(&resumed).await;
         assert!(
-            waiting.is_subset(&settled_cursors(&Archive::read(&resumed).await)),
+            waiting.is_subset(&settled_cursors(&resumed_archive)),
             "{name}: the waiting call settles after the resume"
+        );
+        assert_eq!(
+            retry_carried(&resumed_archive),
+            retry_recorded(&resumed_archive),
+            "{name}: the payment.authorize entry counts the recovery facts of the archive"
         );
         let check = verify_call_logs(
             &[killed.clone(), resumed.clone()],
@@ -4363,6 +4398,260 @@ mod payment_demo {
             waiting.is_subset(&scheduled_cursors(&replay, true)),
             "{name}: the replay reproduces the waited call's committed wait"
         );
+    }
+
+    fn authorize_unit() -> ControlSurface {
+        ControlSurface::of_call(
+            obzenflow_core::event::context::StageType::Transform,
+            &"payment.authorize".into(),
+        )
+    }
+
+    fn retry_carried(archive: &Archive) -> RetryAccounting {
+        archive
+            .rows("authorize_payment", RunJournalKind::Data)
+            .filter_map(|row| {
+                row.authored()
+                    .runtime
+                    .as_ref()?
+                    .accounting
+                    .control_by_unit
+                    .iter()
+                    .find(|entry| entry.surface == authorize_unit())
+                    .map(|counts| counts.retry.clone())
+            })
+            .last()
+            .unwrap_or_default()
+    }
+
+    fn retry_recorded(archive: &Archive) -> RetryAccounting {
+        let mut counts = RetryAccounting::default();
+        for row in archive.rows("authorize_payment", RunJournalKind::Data) {
+            if let ChainPayload::Execution(ExecutionPayload::Recovery(fact)) = &row.payload {
+                counts.record(fact);
+            }
+        }
+        counts
+    }
+
+    pub(super) fn metrics_config(scenario: &Scenario) -> PathBuf {
+        let path = scenario.root.join("metrics.toml");
+        std::fs::write(
+            &path,
+            "[metrics]\nenabled = true\n\n[runtime.observability]\nexport_interval_ms = 200\n",
+        )
+        .expect("write the configuration");
+        path
+    }
+
+    #[cfg(feature = "prometheus")]
+    mod scraped {
+        use super::*;
+        use obzenflow_core::event::payloads::execution_payload::{
+            RateLimiterFact, RateLimiterMode,
+        };
+
+        fn scraped(name: &str) -> Scenario {
+            let mut scenario = Scenario::for_graph(name, Graph::MeteredPaymentDemo);
+            scenario.http = Some(
+                std::net::TcpListener::bind("127.0.0.1:0")
+                    .and_then(|listener| listener.local_addr())
+                    .expect("an ephemeral port")
+                    .port(),
+            );
+            scenario
+        }
+
+        fn parked(mut args: Vec<String>) -> Vec<String> {
+            args.extend(["--server-on-terminal".into(), "park".into()]);
+            args
+        }
+
+        fn authorize_series(scrape: &str, family: &str) -> Option<f64> {
+            let prefix = format!("{family}{{");
+            scrape
+                .lines()
+                .filter(|line| line.starts_with(&prefix))
+                .find(|line| {
+                    line.contains("stage=\"authorize_payment\"")
+                        && line.contains("surface=\"effect\"")
+                        && line.contains("effect_type=\"payment.authorize\"")
+                })
+                .and_then(|line| line.rsplit(' ').next())
+                .and_then(|value| value.parse().ok())
+        }
+
+        async fn scrape_parked(child: Child, scenario: &Scenario, name: &str) -> (PathBuf, String) {
+            let run = child.run().await;
+            let deadline = Instant::now() + Duration::from_secs(120);
+            while !Archive::try_read(&run)
+                .await
+                .is_some_and(|archive| archive.outcome.is_some())
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "{name}: the run never completed\n{}",
+                    log_tail(&child.log)
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let url = format!(
+                "http://127.0.0.1:{}/metrics",
+                scenario.http.expect("a scraped scenario")
+            );
+            let client = reqwest::Client::new();
+            let mut previous = None;
+            let scrape = loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let text = match client.get(&url).send().await {
+                    Ok(response) if response.status().is_success() => response.text().await.ok(),
+                    _ => None,
+                };
+                if let Some(text) = text {
+                    let delay = authorize_series(&text, "obzenflow_rate_limiter_delayed_total");
+                    if delay.is_some() && delay == previous {
+                        break text;
+                    }
+                    previous = delay;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{name}: /metrics never settled\n{}",
+                    log_tail(&child.log)
+                );
+            };
+            child.signal(Signal::Kill);
+            assert!(
+                !child.exit().await.success(),
+                "{name}: the kill stops the parked run"
+            );
+            (run, scrape)
+        }
+
+        fn waits(archive: &Archive) -> (u64, u64) {
+            archive
+                .rows("authorize_payment", RunJournalKind::Data)
+                .filter_map(|row| match &row.payload {
+                    ChainPayload::Execution(ExecutionPayload::RateLimiter(
+                        RateLimiterFact::Delayed {
+                            surface, delay_ms, ..
+                        },
+                    )) if *surface == authorize_unit() => Some(*delay_ms),
+                    _ => None,
+                })
+                .fold((0, 0), |(count, total), delay| (count + 1, total + delay))
+        }
+
+        fn recorded_mode(archive: &Archive) -> f64 {
+            let mode = archive
+                .rows("authorize_payment", RunJournalKind::Data)
+                .filter_map(|row| match &row.payload {
+                    ChainPayload::Execution(ExecutionPayload::RateLimiter(
+                        RateLimiterFact::ModeChange {
+                            surface, mode_to, ..
+                        },
+                    )) if *surface == authorize_unit() => Some(*mode_to),
+                    _ => None,
+                })
+                .last()
+                .unwrap_or(RateLimiterMode::Normal);
+            match mode {
+                RateLimiterMode::Normal => 0.0,
+                RateLimiterMode::Limiting => 1.0,
+            }
+        }
+
+        async fn live_and_replay_scrapes(name: &str) -> (PathBuf, String, String) {
+            let scenario = scraped(name);
+            let (live, live_scrape) = scrape_parked(
+                Child::spawn(&scenario, parked(Vec::new()), None),
+                &scenario,
+                name,
+            )
+            .await;
+            let (_, replay_scrape) = scrape_parked(
+                Child::spawn(&scenario, parked(replay(&live)), None),
+                &scenario,
+                name,
+            )
+            .await;
+            (live, live_scrape, replay_scrape)
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn resume_scrape_counts_reproduced_waits() {
+            let name = "payment_resume_scrape";
+            let scenario = scraped(name);
+            let child = Child::spawn(&scenario, Vec::new(), None);
+            let killed = child.run().await;
+            until(&killed, name, |archive: &Archive| waits(archive).0 > 0).await;
+            child.signal(Signal::Kill);
+            assert!(!child.exit().await.success(), "{name}: the kill lands");
+
+            let (resumed, scrape) = scrape_parked(
+                Child::spawn(&scenario, parked(resume(&killed)), None),
+                &scenario,
+                name,
+            )
+            .await;
+            let (delayed, delay_ms) = waits(&Archive::read(&resumed).await);
+            assert!(delayed > 0, "{name}: the resumed run waits at the limiter");
+            let seconds = authorize_series(&scrape, "obzenflow_rate_limiter_delay_seconds_total")
+                .expect("the resumed run publishes its delay");
+            assert_eq!(
+                authorize_series(&scrape, "obzenflow_rate_limiter_delayed_total"),
+                Some(delayed as f64),
+                "{name}: the delayed count is the reproduced waits plus the waits of the process"
+            );
+            assert!(
+                (seconds - delay_ms as f64 / 1000.0).abs() < 1e-6,
+                "{name}: the delay {seconds} is the {delay_ms} ms of the archive's waits"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn replay_scrape_omits_window_gauge() {
+            let (_, live_scrape, replay_scrape) =
+                live_and_replay_scrapes("payment_replay_window").await;
+            assert!(
+                authorize_series(&live_scrape, "obzenflow_rate_limiter_window_utilization")
+                    .is_some(),
+                "the live run publishes its window gauge:\n{live_scrape}"
+            );
+            assert!(
+                !replay_scrape.contains("obzenflow_rate_limiter_window_utilization{"),
+                "a replay publishes no window gauge:\n{replay_scrape}"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn replay_limiter_mode_returns_recorded() {
+            let (live, _, replay_scrape) = live_and_replay_scrapes("payment_replay_mode").await;
+            assert_eq!(
+                authorize_series(&replay_scrape, "obzenflow_rate_limiter_mode"),
+                Some(recorded_mode(&Archive::read(&live).await))
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn replay_scrape_delay_matches_live() {
+            let (_, live_scrape, replay_scrape) =
+                live_and_replay_scrapes("payment_replay_delay").await;
+            let delay = |scrape: &str| {
+                authorize_series(scrape, "obzenflow_rate_limiter_delay_seconds_total")
+                    .expect("the run publishes its delay")
+            };
+            assert!(
+                delay(&live_scrape) > 0.0,
+                "the live run waits at the limiter"
+            );
+            assert!(
+                (delay(&live_scrape) - delay(&replay_scrape)).abs() < 1e-6,
+                "the live delay {} is the replay delay {}",
+                delay(&live_scrape),
+                delay(&replay_scrape)
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

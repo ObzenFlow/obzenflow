@@ -78,6 +78,7 @@ impl ChainEventFactory {
         let CircuitBreakerAttemptSettledEventParams {
             member_cursors,
             unit,
+            surface,
             cursor,
             attempt,
             health_classification,
@@ -90,6 +91,7 @@ impl ChainEventFactory {
             CircuitBreakerFact::AttemptSettled {
                 member_cursors,
                 unit,
+                surface,
                 cursor,
                 attempt,
                 health_classification,
@@ -182,6 +184,7 @@ impl ChainEventFactory {
     ) -> ChainEvent {
         let CircuitBreakerOpenedEventParams {
             unit,
+            surface,
             cooldown_ms,
             trigger,
             observed_calls,
@@ -195,6 +198,7 @@ impl ChainEventFactory {
             writer_id,
             ExecutionPayload::CircuitBreaker(CircuitBreakerFact::Opened {
                 unit,
+                surface,
                 cooldown_ms,
                 error_rate,
                 failure_count,

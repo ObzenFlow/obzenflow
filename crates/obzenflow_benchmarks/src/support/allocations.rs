@@ -14,8 +14,6 @@ static PEAK: AtomicU64 = AtomicU64::new(0);
 
 pub struct Allocator;
 
-/// All currently live requested Rust heap bytes in this process, including
-/// fixture and diagnostic allocations. Shared Arc allocations are counted once.
 pub fn live_requested_bytes() -> u64 {
     LIVE.load(Relaxed)
 }

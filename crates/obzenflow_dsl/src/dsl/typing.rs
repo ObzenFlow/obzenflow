@@ -10,7 +10,7 @@ use crate::dsl::stage_descriptor::{
 };
 use crate::dsl::StageCreationResult;
 use async_trait::async_trait;
-use obzenflow_adapters::middleware::{control::ControlMiddlewareAggregator, MiddlewareFactory};
+use obzenflow_adapters::middleware::{control::ControlPolicies, MiddlewareFactory};
 use obzenflow_core::event::context::StageType;
 use obzenflow_core::event::schema::{EmptySet, FactsOf, WithMember};
 use obzenflow_core::journal::archive::DeliveryOrder;
@@ -1475,7 +1475,7 @@ impl StageDescriptor for TypedStageDescriptor {
         self: Box<Self>,
         config: StageConfig,
         resources: StageResources,
-        control_middleware: Arc<ControlMiddlewareAggregator>,
+        control_middleware: Arc<ControlPolicies>,
     ) -> StageCreationResult<BoxedStageHandle> {
         self.inner
             .create_handle(config, resources, control_middleware)
@@ -1832,11 +1832,6 @@ pub fn validate_effect_fact_containment(
             .collect();
 
         for declaration in &declarations {
-            // `outcome![...]` refuses outcome members that share an event
-            // type at compile time, but a hand-written `OutcomeFacts` impl
-            // can still declare them, so the collision is rejected here,
-            // before any I/O. Dispatch is by event type, so a collision would
-            // make outcome reconstruction ambiguous.
             let mut members_by_event_type: HashMap<String, String> = HashMap::new();
             for fact in declaration.public_outcome_fact_types() {
                 if let Some(first_member) = members_by_event_type
@@ -2730,7 +2725,7 @@ impl StageDescriptor for DeterministicOrdererOverride {
         self: Box<Self>,
         config: StageConfig,
         resources: StageResources,
-        control_middleware: Arc<ControlMiddlewareAggregator>,
+        control_middleware: Arc<ControlPolicies>,
     ) -> StageCreationResult<BoxedStageHandle> {
         self.inner
             .create_handle(config, resources, control_middleware)
@@ -2852,7 +2847,7 @@ mod placeholder_warn_once_tests {
     use super::*;
 
     #[test]
-    fn placeholder_stateful_clone_shares_warned_flag() {
+    fn placeholder_stateful_clone_aliases_warned_flag() {
         let handler = PlaceholderStateful::<u8, u16>::new(None);
         let cloned = handler.clone();
 

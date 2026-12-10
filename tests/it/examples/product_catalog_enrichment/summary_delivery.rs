@@ -7,7 +7,7 @@ use obzenflow::effects::EffectError;
 use obzenflow::middleware::{
     EffectAttemptOutcome, EffectPolicy, MiddlewareContext, PolicyAdmission,
 };
-use obzenflow_adapters::middleware::control::ControlMiddlewareAggregator;
+use obzenflow_adapters::middleware::control::ControlPolicies;
 use obzenflow_adapters::middleware::{
     materialize_factory_checked, EffectSurface, EffectTypeKey, EffectUnitId,
     MiddlewareAttachmentRequest, MiddlewareAttachmentSite, MiddlewareSurface, ProtectedUnit,
@@ -56,7 +56,7 @@ fn summary_control_attaches_effect_surface() {
         },
         &config,
         StageType::Sink,
-        &Arc::new(ControlMiddlewareAggregator::new()),
+        &Arc::new(ControlPolicies::new()),
     )
     .expect("summary control should pass checked sink materialization");
     assert!(
@@ -83,7 +83,7 @@ async fn failed_attempt_keeps_summary_budget_spent() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn concurrent_summary_admissions_share_one_attempt() {
+async fn concurrent_summary_admission_admits_once() {
     let policy = Arc::new(SingleSummaryDeliveryPolicy::new());
     let start = Arc::new(tokio::sync::Barrier::new(3));
     let mut attempts = Vec::new();

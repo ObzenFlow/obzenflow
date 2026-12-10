@@ -380,7 +380,6 @@ pub struct InfiniteSourceResources<H> {
     /// Backpressure writer handle for this stage's journal (FLOWIP-086k).
     pub backpressure_writer: BackpressureWriter,
 
-    /// Declared outcome contract used by the shared output commit path.
     pub output_contract: OutcomeContract,
 
     /// Pending outputs blocked on downstream credits (FLOWIP-086k).

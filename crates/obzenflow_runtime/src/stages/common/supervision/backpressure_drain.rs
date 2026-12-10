@@ -160,10 +160,6 @@ pub(crate) async fn drain_one_pending(
 
 /// Acquire one generated continuation's complete physical-row budget, or run
 /// one bounded credit-wait chunk and return `None`.
-///
-/// This deliberately shares the ordinary output stall anchor, diagnostics,
-/// activity pulse, and control-responsiveness bound. The caller retains the
-/// frozen input and re-enters supervisor dispatch after `None`.
 pub(crate) struct DirectFactLeaseRequest<'a> {
     pub writer: &'a BackpressureWriter,
     pub bound: std::num::NonZeroU64,
@@ -285,11 +281,6 @@ pub(crate) async fn drain_one_pending_resolve(
                 ChainPayload::FlowControl(FlowControlPayload::Eof { .. })
             );
 
-        // FLOWIP-120b Step 1: the commit core (flow/runtime enrichment, per-type
-        // counting, journal append, heartbeat tracking, middleware mirror) is owned
-        // by the shared OutputCommitter so the drain and the effects-layer effect
-        // record append do not drift. The credit reservation, requeue, and pulses
-        // stay in the drain until Step 2 moves backpressure to input admission.
         let committer = OutputCommitter {
             data_journal,
             flow_context: Some(flow_context),
@@ -299,6 +290,7 @@ pub(crate) async fn drain_one_pending_resolve(
             output_contract,
             backpressure_writer: None,
             observer_scope: pending.scope,
+            recovery_unit: None,
         };
 
         if is_data {
@@ -522,10 +514,6 @@ async fn emit_poison_eof(
     }
 }
 
-/// Feed the blocked-state pulse after one chunk of the credit wait, with the
-/// measured blocked time (a wake can cut the bound short). The coalescer
-/// still emits at most one pulse per second. Shared by the sync drain and the
-/// async-source wait so both paths report identically.
 pub(crate) async fn emit_blocked_pulse(
     measured: std::time::Duration,
     instrumentation: &Arc<StageInstrumentation>,

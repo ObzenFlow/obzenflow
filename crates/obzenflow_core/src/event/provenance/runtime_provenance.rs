@@ -4,10 +4,15 @@
 
 //! Protected execution accounting. These counts survive observation omission.
 
-use crate::event::payloads::execution_payload::{RecoveryFact, RetryStopReason};
+use crate::event::payloads::execution_payload::{
+    CircuitBreakerFact, CircuitBreakerHealthClassification, RateLimiterFact, RecoveryFact,
+    RetryStopReason,
+};
 use crate::event::status::processing_status::ErrorKind;
+use crate::metrics::ControlSurface;
 use crate::{EventType, StageId};
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Serialize, Serializer};
 use std::collections::{BTreeMap, HashMap};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -29,10 +34,164 @@ pub struct ExecutionAccounting {
     pub errors_by_kind: HashMap<ErrorKind, u64>,
     pub data_outputs_by_event_type: Vec<EventTypeCountContext>,
     pub data_inputs_by_upstream_event_type: Vec<UpstreamEventTypeCountContext>,
-    pub retry: RetryAccounting,
+    pub control_by_unit: Vec<ControlAccounting>,
 }
 
-/// Counts of the retry facts a stage committed.
+/// `ControlAccounting` holds the counts of the committed control facts of one unit of a stage.
+/// It counts each recovery fact, but only the breaker and limiter facts that a run reproduced.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlAccounting {
+    #[serde(flatten)]
+    pub surface: ControlSurface,
+    #[serde(default)]
+    pub retry: RetryAccounting,
+    #[serde(default)]
+    pub circuit_breaker: CircuitBreakerAccounting,
+    #[serde(default)]
+    pub rate_limiter: RateLimiterAccounting,
+}
+
+impl Serialize for ControlAccounting {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut fields = serializer.serialize_struct("ControlAccounting", 5)?;
+        fields.serialize_field("surface", self.surface.label())?;
+        fields.serialize_field("effect_type", self.surface.effect_type_label())?;
+        if self.retry.is_empty() {
+            fields.skip_field("retry")?;
+        } else {
+            fields.serialize_field("retry", &self.retry)?;
+        }
+        if self.circuit_breaker.is_empty() {
+            fields.skip_field("circuit_breaker")?;
+        } else {
+            fields.serialize_field("circuit_breaker", &self.circuit_breaker)?;
+        }
+        if self.rate_limiter.is_empty() {
+            fields.skip_field("rate_limiter")?;
+        } else {
+            fields.serialize_field("rate_limiter", &self.rate_limiter)?;
+        }
+        fields.end()
+    }
+}
+
+impl ControlAccounting {
+    pub fn new(surface: ControlSurface) -> Self {
+        Self {
+            surface,
+            retry: RetryAccounting::default(),
+            circuit_breaker: CircuitBreakerAccounting::default(),
+            rate_limiter: RateLimiterAccounting::default(),
+        }
+    }
+
+    /// `ControlAccounting::entry` returns the entry for `surface` in `units`. It adds an empty
+    /// entry when `units` has no entry for `surface`.
+    pub fn entry<'a>(
+        units: &'a mut Vec<ControlAccounting>,
+        surface: &ControlSurface,
+    ) -> &'a mut ControlAccounting {
+        let index = match units.iter().position(|entry| &entry.surface == surface) {
+            Some(index) => index,
+            None => {
+                units.push(ControlAccounting::new(surface.clone()));
+                units.len() - 1
+            }
+        };
+        &mut units[index]
+    }
+}
+
+/// `CircuitBreakerAccounting` holds the counts of the `opened` and
+/// `call_classified` facts of one unit that a run reproduced.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CircuitBreakerAccounting {
+    pub opened_total: u64,
+    pub calls_by_health: BTreeMap<CircuitBreakerHealthClassification, u64>,
+    pub slow_total: u64,
+}
+
+impl CircuitBreakerAccounting {
+    /// `CircuitBreakerAccounting::record` adds one committed breaker fact to the counts.
+    pub fn record(&mut self, fact: &CircuitBreakerFact) {
+        match fact {
+            CircuitBreakerFact::Opened { .. } => {
+                self.opened_total = self.opened_total.saturating_add(1);
+            }
+            CircuitBreakerFact::AttemptSettled {
+                health_classification,
+                slow,
+                ..
+            } => {
+                let total = self
+                    .calls_by_health
+                    .entry(*health_classification)
+                    .or_insert(0);
+                *total = total.saturating_add(1);
+                if *slow {
+                    self.slow_total = self.slow_total.saturating_add(1);
+                }
+            }
+            CircuitBreakerFact::Closed { .. }
+            | CircuitBreakerFact::Rejected { .. }
+            | CircuitBreakerFact::HalfOpen { .. }
+            | CircuitBreakerFact::StateChanged { .. } => {}
+        }
+    }
+
+    /// `CircuitBreakerAccounting::calls` returns the number of calls that the breaker
+    /// classified as `health`.
+    pub fn calls(&self, health: CircuitBreakerHealthClassification) -> u64 {
+        self.calls_by_health.get(&health).copied().unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.opened_total == 0 && self.calls_by_health.is_empty() && self.slow_total == 0
+    }
+
+    /// `CircuitBreakerAccounting::add_counts` adds the counts of `other` to these counts.
+    pub fn add_counts(&mut self, other: &Self) {
+        self.opened_total = self.opened_total.saturating_add(other.opened_total);
+        self.slow_total = self.slow_total.saturating_add(other.slow_total);
+        for (health, total) in &other.calls_by_health {
+            let current = self.calls_by_health.entry(*health).or_insert(0);
+            *current = current.saturating_add(*total);
+        }
+    }
+}
+
+/// `RateLimiterAccounting` holds the count of the `wait_started` facts of one unit that a run
+/// reproduced, and the sum of their `delay_ms` values.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RateLimiterAccounting {
+    pub delayed_total: u64,
+    pub delay_ms_total: u64,
+}
+
+impl RateLimiterAccounting {
+    /// `RateLimiterAccounting::record` adds one committed limiter fact to the counts.
+    pub fn record(&mut self, fact: &RateLimiterFact) {
+        if let RateLimiterFact::Delayed { delay_ms, .. } = fact {
+            self.delayed_total = self.delayed_total.saturating_add(1);
+            self.delay_ms_total = self.delay_ms_total.saturating_add(*delay_ms);
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.delayed_total == 0 && self.delay_ms_total == 0
+    }
+
+    /// `RateLimiterAccounting::add_counts` adds the counts of `other` to these counts.
+    pub fn add_counts(&mut self, other: &Self) {
+        self.delayed_total = self.delayed_total.saturating_add(other.delayed_total);
+        self.delay_ms_total = self.delay_ms_total.saturating_add(other.delay_ms_total);
+    }
+}
+
+/// `RetryAccounting` holds the counts of the retry facts of one unit.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RetryAccounting {

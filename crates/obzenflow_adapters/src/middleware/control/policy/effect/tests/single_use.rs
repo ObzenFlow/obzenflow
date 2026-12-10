@@ -488,7 +488,7 @@ async fn effect_resilience_guards_transactional_calls_without_retrying_them() {
     .expect("transactional resilience configuration");
     let config = test_stage_config(factory.as_ref());
     let stage_id = config.stage_id;
-    let control = Arc::new(ControlMiddlewareAggregator::new());
+    let control = Arc::new(ControlPolicies::new());
     let resilience = materialize_effect_attachment(
         factory.as_ref(),
         &config,
@@ -496,6 +496,8 @@ async fn effect_resilience_guards_transactional_calls_without_retrying_them() {
         EffectGuarantee::ExactlyOnceTransactional,
     )
     .expect("breaker-only transactional resilience should materialize");
+    let records = UnitRecords::new();
+    resilience.install_observation_recorder(records.recorder(stage_id));
     let boundary = boundary_with_chain(vec![resilience]);
 
     let calls = Arc::new(AtomicUsize::new(0));
@@ -509,12 +511,12 @@ async fn effect_resilience_guards_transactional_calls_without_retrying_them() {
     assert!(matches!(error, EffectError::RecordedFailure { .. }));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-    let breaker = control.effect_circuit_breaker_snapshotters(&stage_id);
-    assert_eq!(breaker.len(), 1);
-    let breaker = breaker[0].1().expect("uncontended breaker measurements");
+    let breaker = records
+        .breaker(stage_id)
+        .expect("uncontended breaker measurements");
     assert_eq!(breaker.requests_total, 1);
     assert_eq!(breaker.failures_total, 1);
-    assert_eq!(effect_limiter_events(control.as_ref(), stage_id), 1);
+    assert_eq!(effect_limiter_events(&records, stage_id), 1);
 }
 
 #[tokio::test]
@@ -528,7 +530,7 @@ async fn transactional_missing_commit_consumes_attempt_without_health_sample() {
     .expect("transactional resilience configuration");
     let config = test_stage_config(factory.as_ref());
     let stage_id = config.stage_id;
-    let control = Arc::new(ControlMiddlewareAggregator::new());
+    let control = Arc::new(ControlPolicies::new());
     let resilience = materialize_effect_attachment(
         factory.as_ref(),
         &config,
@@ -536,6 +538,8 @@ async fn transactional_missing_commit_consumes_attempt_without_health_sample() {
         EffectGuarantee::ExactlyOnceTransactional,
     )
     .expect("transactional resilience should materialize");
+    let records = UnitRecords::new();
+    resilience.install_observation_recorder(records.recorder(stage_id));
     let boundary = boundary_with_chain(vec![resilience]);
 
     let calls = Arc::new(AtomicUsize::new(0));
@@ -553,15 +557,13 @@ async fn transactional_missing_commit_consumes_attempt_without_health_sample() {
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-    let breaker = control.effect_circuit_breaker_snapshotters(&stage_id);
-    let breaker = breaker[0].1().expect("uncontended breaker measurements");
+    let breaker = records
+        .breaker(stage_id)
+        .expect("uncontended breaker measurements");
     assert_eq!(breaker.requests_total, 1);
     assert_eq!(breaker.successes_total, 0);
     assert_eq!(breaker.failures_total, 0);
-    assert!(matches!(
-        breaker.state,
-        obzenflow_runtime::control_plane::CircuitBreakerState::Closed
-    ));
+    assert_eq!(breaker.opened_total, 0);
 }
 
 #[tokio::test]
@@ -575,7 +577,7 @@ async fn transactional_terminal_group_failure_preserves_physical_success_sample(
     .expect("transactional resilience configuration");
     let config = test_stage_config(factory.as_ref());
     let stage_id = config.stage_id;
-    let control = Arc::new(ControlMiddlewareAggregator::new());
+    let control = Arc::new(ControlPolicies::new());
     let resilience = materialize_effect_attachment(
         factory.as_ref(),
         &config,
@@ -583,6 +585,8 @@ async fn transactional_terminal_group_failure_preserves_physical_success_sample(
         EffectGuarantee::ExactlyOnceTransactional,
     )
     .expect("transactional resilience should materialize");
+    let records = UnitRecords::new();
+    resilience.install_observation_recorder(records.recorder(stage_id));
     let boundary = boundary_with_chain(vec![resilience]);
 
     let calls = Arc::new(AtomicUsize::new(0));
@@ -597,18 +601,16 @@ async fn transactional_terminal_group_failure_preserves_physical_success_sample(
     assert!(matches!(error, EffectError::Journal(_)), "{error:?}");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-    let breaker = control.effect_circuit_breaker_snapshotters(&stage_id);
-    let breaker = breaker[0].1().expect("uncontended breaker measurements");
+    let breaker = records
+        .breaker(stage_id)
+        .expect("uncontended breaker measurements");
     assert_eq!(breaker.requests_total, 1);
     assert_eq!(
         breaker.successes_total, 1,
         "terminal persistence is outside the protected transactional call and cannot reclassify its prepared success"
     );
     assert_eq!(breaker.failures_total, 0);
-    assert!(matches!(
-        breaker.state,
-        obzenflow_runtime::control_plane::CircuitBreakerState::Closed
-    ));
+    assert_eq!(breaker.opened_total, 0);
 }
 
 #[test]
@@ -624,7 +626,7 @@ fn effect_resilience_rejects_retry_for_transactional_effects_at_materialization(
     .build()
     .expect("retry configuration is intrinsically valid");
     let config = test_stage_config(factory.as_ref());
-    let control = Arc::new(ControlMiddlewareAggregator::new());
+    let control = Arc::new(ControlPolicies::new());
 
     let error = match materialize_effect_attachment(
         factory.as_ref(),
@@ -639,7 +641,7 @@ fn effect_resilience_rejects_retry_for_transactional_effects_at_materialization(
 }
 
 #[test]
-fn effect_resilience_and_standalone_limiter_cannot_share_one_effect_key() {
+fn second_effect_limiter_refused() {
     let resilience = EffectPlanFactory::with_breaker(
         crate::middleware::control::circuit_breaker().consecutive_failures(3),
     )
@@ -648,7 +650,7 @@ fn effect_resilience_and_standalone_limiter_cannot_share_one_effect_key() {
     .expect("duplicate test resilience");
     let standalone = Box::new(crate::middleware::control::rate_limit(100.0));
     let config = test_stage_config_for_factories(&[resilience.as_ref(), standalone.as_ref()]);
-    let control = Arc::new(ControlMiddlewareAggregator::new());
+    let control = Arc::new(ControlPolicies::new());
 
     materialize_effect_attachment(
         resilience.as_ref(),
@@ -666,5 +668,5 @@ fn effect_resilience_and_standalone_limiter_cannot_share_one_effect_key() {
         Ok(_) => panic!("a second effect limiter must fail"),
         Err(error) => error,
     };
-    assert!(error.contains("already registered"), "{error}");
+    assert!(error.contains("already has a rate limiter"), "{error}");
 }

@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! Archive metadata shared across layers
+//! This module contains the archive metadata that each layer of the framework uses.
 //!
 //! These are pure schema types (no I/O). Outer layers derive/compute values
 //! and inject them into runtime services via stable interfaces.

@@ -13,7 +13,9 @@ use crate::middleware::{
     MiddlewareAbortCause, MiddlewareContext,
 };
 use obzenflow_core::event::chain_event::ChainEvent;
-use obzenflow_core::event::observability::ObservationRecord;
+use obzenflow_core::event::observability::{
+    CaptureReason, CircuitBreakerMeasurements, ObservationRecord, ObservationRecorder,
+};
 use obzenflow_core::event::payloads::execution_payload::{
     CircuitBreakerFact, CircuitBreakerOpenTrigger, CircuitBreakerRejectionReason, ExecutionPayload,
 };
@@ -22,12 +24,12 @@ use obzenflow_core::event::{
     ChainEventFactory, CircuitBreakerOpenedEventParams, EffectFailureCode, EffectFailureSource,
     RetryDisposition,
 };
+use obzenflow_core::metrics::ControlSurface;
 use obzenflow_core::{StageId, StageKey, WriterId};
-use obzenflow_runtime::control_plane::cb_state;
 use obzenflow_runtime::effects::EffectError;
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
 
@@ -137,10 +139,12 @@ impl CircuitBreakerOpenEvidence {
     fn into_event_params(
         self,
         unit: StageKey,
+        surface: ControlSurface,
         cooldown: Duration,
     ) -> CircuitBreakerOpenedEventParams {
         CircuitBreakerOpenedEventParams {
             unit,
+            surface,
             cooldown_ms: cooldown.as_millis().min(u64::MAX as u128) as u64,
             trigger: self.trigger,
             observed_calls: self.observed_calls,
@@ -267,9 +271,6 @@ pub(crate) struct CircuitBreakerMiddleware {
     probe_gate: Arc<Mutex<()>>,
     /// Monotonic epoch for half-open probe outcomes.
     probe_generation: Arc<AtomicU64>,
-    /// Serialises breaker transitions with recovery admission/continuation
-    /// checks. This makes the open epoch and state one logical snapshot for
-    /// effect recovery without changing the externally shared state view.
     effect_recovery_state_gate: Arc<Mutex<()>>,
     /// Monotonic count of successful transitions into Open. Recovery sessions
     /// capture the value at initial admission and reject any later physical
@@ -279,10 +280,7 @@ pub(crate) struct CircuitBreakerMiddleware {
     /// read by observation to classify the probe. The RAII guard releases the
     /// slot and clears this marker on cancellation.
     source_pending_probe: Arc<Mutex<Option<u64>>>,
-    /// Statistics for periodic summaries
     stats: Arc<Mutex<CircuitBreakerStats>>,
-    /// When the last state change occurred
-    last_state_change: Arc<Mutex<Instant>>,
     // ---- Cumulative circuit breaker metrics (FLOWIP-059a-2) ----
     requests_total: Arc<AtomicU64>,
     successes_total: Arc<AtomicU64>,
@@ -290,15 +288,14 @@ pub(crate) struct CircuitBreakerMiddleware {
     slow_total: Arc<AtomicU64>,
     rejections_total: Arc<AtomicU64>,
     opened_total: Arc<AtomicU64>,
-    time_in_closed: Arc<Mutex<Duration>>,
-    time_in_open: Arc<Mutex<Duration>>,
-    time_in_half_open: Arc<Mutex<Duration>>,
     /// Writer identity used for durable observability/control events.
     ///
     /// This must match the stage's writer_id so vector-clock watermarks and
     /// stage attribution remain correct in downstream consumers.
     writer_id: WriterId,
     unit: StageKey,
+    surface: ControlSurface,
+    recorder: OnceLock<Arc<dyn ObservationRecorder>>,
     /// Optional typed failure-only health override.
     failure_classification_classifier: Option<FailureClassificationClassifier>,
     /// Policy controlling behaviour while the circuit is HalfOpen.
@@ -311,15 +308,42 @@ struct CircuitBreakerStats {
     requests_processed: u64,
     requests_rejected: u64,
     last_summary: Instant,
+    last_state_change: Instant,
+    time_in_closed: Duration,
+    time_in_open: Duration,
+    time_in_half_open: Duration,
 }
 
-impl Default for CircuitBreakerStats {
-    fn default() -> Self {
+impl CircuitBreakerStats {
+    fn new(now: Instant) -> Self {
         Self {
             requests_processed: 0,
             requests_rejected: 0,
-            last_summary: Instant::now(),
+            last_summary: now,
+            last_state_change: now,
+            time_in_closed: Duration::ZERO,
+            time_in_open: Duration::ZERO,
+            time_in_half_open: Duration::ZERO,
         }
+    }
+
+    fn seconds_in_each_state(&self, current: CircuitState, now: Instant) -> (f64, f64, f64) {
+        let elapsed = now.duration_since(self.last_state_change);
+        let (mut closed, mut open, mut half_open) = (
+            self.time_in_closed,
+            self.time_in_open,
+            self.time_in_half_open,
+        );
+        match current {
+            CircuitState::Closed => closed += elapsed,
+            CircuitState::Open => open += elapsed,
+            CircuitState::HalfOpen => half_open += elapsed,
+        }
+        (
+            closed.as_secs_f64(),
+            open.as_secs_f64(),
+            half_open.as_secs_f64(),
+        )
     }
 }
 
@@ -332,7 +356,7 @@ impl CircuitBreakerMiddleware {
             Duration::from_secs(60),
             None,
             StageKey::from("breaker"),
-            None,
+            ControlSurface::SourcePoll,
         )
     }
 
@@ -341,8 +365,9 @@ impl CircuitBreakerMiddleware {
         cooldown: Duration,
         stage_id: StageId,
         unit: StageKey,
+        surface: ControlSurface,
     ) -> Self {
-        Self::construct(threshold, cooldown, Some(stage_id), unit, None)
+        Self::construct(threshold, cooldown, Some(stage_id), unit, surface)
     }
 
     pub(in crate::middleware::control) fn handle_for(&self, stage_id: StageId) -> Self {
@@ -365,18 +390,16 @@ impl CircuitBreakerMiddleware {
             effect_recovery_open_epoch: self.effect_recovery_open_epoch.clone(),
             source_pending_probe: self.source_pending_probe.clone(),
             stats: self.stats.clone(),
-            last_state_change: self.last_state_change.clone(),
             requests_total: self.requests_total.clone(),
             successes_total: self.successes_total.clone(),
             failures_total: self.failures_total.clone(),
             slow_total: self.slow_total.clone(),
             rejections_total: self.rejections_total.clone(),
             opened_total: self.opened_total.clone(),
-            time_in_closed: self.time_in_closed.clone(),
-            time_in_open: self.time_in_open.clone(),
-            time_in_half_open: self.time_in_half_open.clone(),
             writer_id: WriterId::from(stage_id),
             unit: self.unit.clone(),
+            surface: self.surface.clone(),
+            recorder: OnceLock::new(),
             failure_classification_classifier: self.failure_classification_classifier.clone(),
             half_open_policy: self.half_open_policy.clone(),
             rate_limited_counts_as_failure: self.rate_limited_counts_as_failure,
@@ -388,7 +411,7 @@ impl CircuitBreakerMiddleware {
         cooldown: Duration,
         stage_id: Option<StageId>,
         unit: StageKey,
-        shared_state: Option<Arc<AtomicU8>>,
+        surface: ControlSurface,
     ) -> Self {
         debug_assert!(
             threshold > 0 && threshold <= u32::MAX as usize,
@@ -398,7 +421,7 @@ impl CircuitBreakerMiddleware {
             .expect("CircuitBreaker threshold must be greater than zero");
         let failure_mode = CircuitBreakerFailureMode::Consecutive { max_failures };
         Self {
-            state: shared_state.unwrap_or_else(|| Arc::new(AtomicU8::new(cb_state::CLOSED))),
+            state: Arc::new(AtomicU8::new(CircuitState::Closed as u8)),
             success_count: Arc::new(AtomicUsize::new(0)),
             failure_count: Arc::new(AtomicUsize::new(0)),
             failure_mode,
@@ -415,25 +438,19 @@ impl CircuitBreakerMiddleware {
             effect_recovery_state_gate: Arc::new(Mutex::new(())),
             effect_recovery_open_epoch: Arc::new(AtomicU64::new(0)),
             source_pending_probe: Arc::new(Mutex::new(None)),
-            stats: Arc::new(Mutex::new(CircuitBreakerStats {
-                requests_processed: 0,
-                requests_rejected: 0,
-                last_summary: Instant::now(),
-            })),
-            last_state_change: Arc::new(Mutex::new(Instant::now())),
+            stats: Arc::new(Mutex::new(CircuitBreakerStats::new(Instant::now()))),
             requests_total: Arc::new(AtomicU64::new(0)),
             successes_total: Arc::new(AtomicU64::new(0)),
             failures_total: Arc::new(AtomicU64::new(0)),
             slow_total: Arc::new(AtomicU64::new(0)),
             rejections_total: Arc::new(AtomicU64::new(0)),
             opened_total: Arc::new(AtomicU64::new(0)),
-            time_in_closed: Arc::new(Mutex::new(Duration::from_secs(0))),
-            time_in_open: Arc::new(Mutex::new(Duration::from_secs(0))),
-            time_in_half_open: Arc::new(Mutex::new(Duration::from_secs(0))),
             writer_id: stage_id
                 .map(WriterId::from)
                 .unwrap_or_else(|| WriterId::from(StageId::new())),
             unit,
+            surface,
+            recorder: OnceLock::new(),
             failure_classification_classifier: None,
             half_open_policy: HalfOpenPolicy::default(),
             rate_limited_counts_as_failure: false,
@@ -442,6 +459,52 @@ impl CircuitBreakerMiddleware {
 
     pub(in crate::middleware::control) fn unit(&self) -> &StageKey {
         &self.unit
+    }
+
+    pub(in crate::middleware::control) fn surface(&self) -> &ControlSurface {
+        &self.surface
+    }
+
+    pub(in crate::middleware::control) fn install_observation_recorder(
+        &self,
+        recorder: Arc<dyn ObservationRecorder>,
+    ) {
+        if self.recorder.set(recorder).is_ok() {
+            let stats = self
+                .stats
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.offer_measurements(&stats, CaptureReason::Initial);
+        }
+    }
+
+    fn measurements(&self, stats: &CircuitBreakerStats) -> CircuitBreakerMeasurements {
+        let (time_closed_seconds, time_open_seconds, time_half_open_seconds) =
+            stats.seconds_in_each_state(self.current_state(), Instant::now());
+        CircuitBreakerMeasurements {
+            unit: self.unit.clone(),
+            surface: self.surface.clone(),
+            capture: None,
+            requests_total: self.requests_total.load(Ordering::Relaxed),
+            successes_total: self.successes_total.load(Ordering::Relaxed),
+            failures_total: self.failures_total.load(Ordering::Relaxed),
+            slow_total: self.slow_total.load(Ordering::Relaxed),
+            rejections_total: self.rejections_total.load(Ordering::Relaxed),
+            opened_total: self.opened_total.load(Ordering::Relaxed),
+            consecutive_failures: self.failure_count.load(Ordering::SeqCst) as u64,
+            time_closed_seconds,
+            time_open_seconds,
+            time_half_open_seconds,
+        }
+    }
+
+    fn offer_measurements(&self, stats: &CircuitBreakerStats, reason: CaptureReason) {
+        if let Some(recorder) = self.recorder.get() {
+            recorder.observe_with_reason(
+                ObservationRecord::CircuitBreakerMeasurements(self.measurements(stats)),
+                reason,
+            );
+        }
     }
 
     pub(in crate::middleware::control) fn needs_probe(&self) -> bool {
@@ -753,7 +816,7 @@ impl CircuitBreakerMiddleware {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             drop(ctx.remove::<CircuitBreakerProbeSlot>());
         }
-        self.maybe_emit_summary(ctx);
+        self.observe_call(ctx);
     }
 
     pub(in crate::middleware::control) fn settle_cancelled_in_flight(&self) {
@@ -765,6 +828,9 @@ impl CircuitBreakerMiddleware {
             stats.requests_processed += 1;
         }
         self.requests_total.fetch_add(1, Ordering::Relaxed);
+        if let Ok(stats) = self.stats.try_lock() {
+            self.offer_measurements(&stats, CaptureReason::Record);
+        }
     }
 
     /// Attempt an atomic state transition. Returns `true` if this call won
@@ -808,6 +874,10 @@ impl CircuitBreakerMiddleware {
             open_evidence.is_some(),
             "only transitions into Open may carry opening evidence"
         );
+        let mut stats = self
+            .stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let old_state = self.current_state();
         if old_state == new_state {
             return (false, None);
@@ -831,30 +901,12 @@ impl CircuitBreakerMiddleware {
 
         // Accumulate time-in-state for the state we're leaving and advance the transition timer.
         let now = Instant::now();
-        let elapsed_in_old_state = if let Ok(mut last) = self.last_state_change.lock() {
-            let elapsed = now.duration_since(*last);
-            *last = now;
-            elapsed
-        } else {
-            Duration::from_secs(0)
-        };
-
+        let elapsed_in_old_state = now.duration_since(stats.last_state_change);
+        stats.last_state_change = now;
         match old_state {
-            CircuitState::Closed => {
-                if let Ok(mut total) = self.time_in_closed.lock() {
-                    *total += elapsed_in_old_state;
-                }
-            }
-            CircuitState::Open => {
-                if let Ok(mut total) = self.time_in_open.lock() {
-                    *total += elapsed_in_old_state;
-                }
-            }
-            CircuitState::HalfOpen => {
-                if let Ok(mut total) = self.time_in_half_open.lock() {
-                    *total += elapsed_in_old_state;
-                }
-            }
+            CircuitState::Closed => stats.time_in_closed += elapsed_in_old_state,
+            CircuitState::Open => stats.time_in_open += elapsed_in_old_state,
+            CircuitState::HalfOpen => stats.time_in_half_open += elapsed_in_old_state,
         }
 
         let mut open_period = self.cooldown;
@@ -904,13 +956,18 @@ impl CircuitBreakerMiddleware {
                     .expect("every transition into Open must carry decision-point evidence");
                 ChainEventFactory::circuit_breaker_opened(
                     self.writer_id,
-                    evidence.into_event_params(self.unit.clone(), open_period),
+                    evidence.into_event_params(
+                        self.unit.clone(),
+                        self.surface.clone(),
+                        open_period,
+                    ),
                 )
             }
             (CircuitState::Open, CircuitState::HalfOpen) => ChainEventFactory::execution_event(
                 self.writer_id,
                 ExecutionPayload::CircuitBreaker(CircuitBreakerFact::HalfOpen {
                     unit: self.unit.clone(),
+                    surface: self.surface.clone(),
                     test_request_count: 0,
                 }),
             ),
@@ -922,6 +979,7 @@ impl CircuitBreakerMiddleware {
                     self.writer_id,
                     ExecutionPayload::CircuitBreaker(CircuitBreakerFact::Closed {
                         unit: self.unit.clone(),
+                        surface: self.surface.clone(),
                         success_count,
                         recovery_duration_ms,
                     }),
@@ -931,6 +989,7 @@ impl CircuitBreakerMiddleware {
                 self.writer_id,
                 ExecutionPayload::CircuitBreaker(CircuitBreakerFact::StateChanged {
                     unit: self.unit.clone(),
+                    surface: self.surface.clone(),
                     from_state: old_state.into(),
                     to_state: new_state.into(),
                     timestamp: SystemTime::now()
@@ -946,15 +1005,11 @@ impl CircuitBreakerMiddleware {
             old_state,
             new_state
         );
+        self.offer_measurements(&stats, CaptureReason::Record);
 
         (true, Some(event))
     }
 
-    /// Context-aware wrapper around [`transition_to_inner`] that writes the
-    /// lifecycle event into the middleware context (the effect and handler
-    /// paths). The FLOWIP-115a source control ports call `transition_to_inner`
-    /// directly and defer the lifecycle event; the metrics snapshotter still
-    /// reflects the transition.
     fn transition_to(&self, new_state: CircuitState, ctx: &mut MiddlewareContext) -> bool {
         let (transitioned, event) = self.transition_to_inner(new_state);
         if let Some(event) = event {
@@ -1076,8 +1131,6 @@ impl CircuitBreakerMiddleware {
         }
     }
 
-    /// Reserve a half-open probe slot via the shared CAS loop, or back off
-    /// briefly when all slots are in use.
     fn source_reserve_probe(&self, event: Option<ChainEvent>) -> SourceAdmit {
         let _probe_gate = self
             .probe_gate
@@ -1203,7 +1256,7 @@ impl CircuitBreakerMiddleware {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             drop(ctx.remove::<CircuitBreakerProbeSlot>());
         }
-        self.maybe_emit_summary(ctx);
+        self.observe_call(ctx);
     }
 
     /// Reject Open and probe-busy calls with one stable framework cause.
@@ -1218,7 +1271,7 @@ impl CircuitBreakerMiddleware {
         }
         self.rejections_total.fetch_add(1, Ordering::Relaxed);
 
-        self.maybe_emit_summary(ctx);
+        self.observe_call(ctx);
         self.rejection_abort_cause(reason)
     }
 
@@ -1233,88 +1286,48 @@ impl CircuitBreakerMiddleware {
         }
     }
 
-    fn maybe_emit_summary(&self, ctx: &mut MiddlewareContext) {
+    fn observe_call(&self, ctx: &mut MiddlewareContext) {
         let mut stats = match self.stats.try_lock() {
             Ok(stats) => stats,
             Err(_) => {
-                // Skip this optional summary if stats are busy or poisoned.
                 return;
             }
         };
+        self.offer_measurements(&stats, CaptureReason::Record);
 
-        // Emit summary every 10 seconds or every 1000 requests
         let should_emit = stats.last_summary.elapsed() >= Duration::from_secs(10)
             || stats.requests_processed + stats.requests_rejected >= 1000;
-
         if should_emit {
-            let Some((time_in_closed_seconds, time_in_open_seconds, time_in_half_open_seconds)) =
-                self.time_in_state_seconds_total()
-            else {
-                return;
-            };
-            let successes_total = self.successes_total.load(Ordering::Relaxed);
-            let failures_total = self.failures_total.load(Ordering::Relaxed);
-            let opened_total = self.opened_total.load(Ordering::Relaxed);
-
-            // Emit a circuit breaker summary event
             ctx.observe(ObservationRecord::CircuitBreakerSummary {
                 unit: self.unit.clone(),
-                effect_type: None,
+                surface: self.surface.clone(),
                 window_duration_s: stats.last_summary.elapsed().as_secs(),
                 requests_processed: stats.requests_processed,
                 requests_rejected: stats.requests_rejected,
                 observed_state: self.current_state().into(),
-                consecutive_failures: self.failure_count.load(Ordering::SeqCst),
                 rejection_rate: if stats.requests_processed + stats.requests_rejected > 0 {
                     stats.requests_rejected as f64
                         / (stats.requests_processed + stats.requests_rejected) as f64
                 } else {
                     0.0
                 },
-                successes_total,
-                failures_total,
-                opened_total,
-                time_in_closed_seconds,
-                time_in_open_seconds,
-                time_in_half_open_seconds,
             });
 
-            // Reset stats
             stats.requests_processed = 0;
             stats.requests_rejected = 0;
             stats.last_summary = Instant::now();
         }
     }
+}
 
-    fn time_in_state_seconds_total(&self) -> Option<(f64, f64, f64)> {
-        // Skip this optional summary if a lock is busy or poisoned.
-        // Copy each duration and release its lock before reading the next.
-        let mut closed_duration = match self.time_in_closed.try_lock() {
-            Ok(duration) => *duration,
-            Err(_) => return None,
-        };
-        let mut open_duration = match self.time_in_open.try_lock() {
-            Ok(duration) => *duration,
-            Err(_) => return None,
-        };
-        let mut half_open_duration = match self.time_in_half_open.try_lock() {
-            Ok(duration) => *duration,
-            Err(_) => return None,
-        };
-        let elapsed_current = match self.last_state_change.try_lock() {
-            Ok(last_change) => last_change.elapsed(),
-            Err(_) => return None,
-        };
-        match self.current_state() {
-            CircuitState::Closed => closed_duration += elapsed_current,
-            CircuitState::Open => open_duration += elapsed_current,
-            CircuitState::HalfOpen => half_open_duration += elapsed_current,
+impl Drop for CircuitBreakerMiddleware {
+    fn drop(&mut self) {
+        if self.recorder.get().is_none() {
+            return;
         }
-        Some((
-            closed_duration.as_secs_f64(),
-            open_duration.as_secs_f64(),
-            half_open_duration.as_secs_f64(),
-        ))
+        if let Ok(stats) = self.stats.try_lock() {
+            self.offer_measurements(&stats, CaptureReason::Final);
+        }
     }
 }
 
@@ -1613,7 +1626,9 @@ mod tests {
     #[test]
     fn open_effect_path_returns_a_stable_framework_rejection() {
         let breaker = CircuitBreakerMiddleware::new(1);
-        breaker.state.store(cb_state::OPEN, Ordering::SeqCst);
+        breaker
+            .state
+            .store(CircuitState::Open as u8, Ordering::SeqCst);
         *breaker.opened_at.lock().unwrap() = Some(Instant::now());
         let mut ctx = MiddlewareContext::with_scope(MiddlewareExecutionScope::LiveEffectBoundary);
 
@@ -1627,7 +1642,9 @@ mod tests {
     #[test]
     fn busy_half_open_probe_returns_a_stable_framework_rejection() {
         let breaker = CircuitBreakerMiddleware::new(1);
-        breaker.state.store(cb_state::HALF_OPEN, Ordering::SeqCst);
+        breaker
+            .state
+            .store(CircuitState::HalfOpen as u8, Ordering::SeqCst);
         let mut first = MiddlewareContext::with_scope(MiddlewareExecutionScope::LiveEffectBoundary);
         let mut second =
             MiddlewareContext::with_scope(MiddlewareExecutionScope::LiveEffectBoundary);
@@ -1673,6 +1690,7 @@ mod tests {
             Duration::from_millis(10),
             StageId::new(),
             StageKey::from("breaker"),
+            ControlSurface::SourcePoll,
         );
         breaker.open_for_curve = OpenForCurve::Exponential {
             multiplier: 2.0,
@@ -1770,7 +1788,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn handle_shares_grown_period() {
+    async fn handle_returns_grown_open_period() {
         let breaker = growing_breaker();
         let member = breaker.handle_for(StageId::new());
         settle(&breaker, FailureClassification::TransientFailure);
@@ -1867,5 +1885,197 @@ mod tests {
             FailureClassification::Ignored
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    use crate::middleware::control::test_support::{OfferedRecords, UnitRecords};
+
+    fn assert_monotonic(measured: &[CircuitBreakerMeasurements]) {
+        let counts = |m: &CircuitBreakerMeasurements| {
+            [
+                m.requests_total,
+                m.successes_total,
+                m.failures_total,
+                m.slow_total,
+                m.rejections_total,
+                m.opened_total,
+            ]
+        };
+        let seconds = |m: &CircuitBreakerMeasurements| {
+            [
+                m.time_closed_seconds,
+                m.time_open_seconds,
+                m.time_half_open_seconds,
+            ]
+        };
+        for pair in measured.windows(2) {
+            let counts_hold = counts(&pair[0])
+                .into_iter()
+                .zip(counts(&pair[1]))
+                .all(|(earlier, later)| earlier <= later);
+            let seconds_hold = seconds(&pair[0])
+                .into_iter()
+                .zip(seconds(&pair[1]))
+                .all(|(earlier, later)| earlier <= later);
+            assert!(
+                counts_hold && seconds_hold,
+                "{:?} then {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+
+    fn live_context() -> MiddlewareContext {
+        MiddlewareContext::with_scope(MiddlewareExecutionScope::LiveEffectBoundary)
+    }
+
+    #[test]
+    fn failures_total_rate_limited_call_returns_zero() {
+        let mut breaker = CircuitBreakerMiddleware::new(1);
+        breaker.rate_limited_counts_as_failure = true;
+        let records = Arc::new(OfferedRecords::default());
+        breaker.install_observation_recorder(records.clone());
+
+        breaker.settle_classified_call(
+            &FailureClassification::RateLimited(Duration::from_millis(5)),
+            &mut live_context(),
+        );
+
+        let last = records.breakers().pop().expect("the call offers a record");
+        assert_eq!((last.requests_total, last.failures_total), (1, 0));
+    }
+
+    #[test]
+    fn breaker_observation_mid_transition_returns_monotonic() {
+        let breaker = CircuitBreakerMiddleware::new(u32::MAX as usize);
+        let records = Arc::new(OfferedRecords::default());
+        breaker.install_observation_recorder(records.clone());
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..200 {
+                    assert!(
+                        breaker
+                            .transition_to_open_inner(
+                                CircuitBreakerOpenEvidence::failed_half_open_probe(),
+                            )
+                            .0
+                    );
+                    assert!(breaker.transition_to_inner(CircuitState::HalfOpen).0);
+                    assert!(breaker.transition_to_inner(CircuitState::Closed).0);
+                }
+            });
+            scope.spawn(|| {
+                let mut ctx = live_context();
+                for _ in 0..600 {
+                    breaker.settle_classified_call(&FailureClassification::Success, &mut ctx);
+                }
+            });
+        });
+
+        let measured = records.breakers();
+        assert_eq!(measured.last().map(|last| last.opened_total), Some(200));
+        assert_monotonic(&measured);
+    }
+
+    #[test]
+    fn observer_concurrent_calls_returns_monotonic() {
+        let breaker = CircuitBreakerMiddleware::new(3);
+        let records = Arc::new(OfferedRecords::default());
+        breaker.install_observation_recorder(records.clone());
+
+        std::thread::scope(|scope| {
+            for thread in 0..4 {
+                let breaker = &breaker;
+                scope.spawn(move || {
+                    let mut ctx = live_context();
+                    for call in 0..250 {
+                        let classification = if (thread + call) % 3 == 0 {
+                            FailureClassification::TransientFailure
+                        } else {
+                            FailureClassification::Success
+                        };
+                        breaker.settle_classified_call(&classification, &mut ctx);
+                    }
+                });
+            }
+        });
+
+        let measured = records.breakers();
+        assert!(measured.len() > 1);
+        assert_monotonic(&measured);
+    }
+
+    #[test]
+    fn summary_window_records_keeps_rejection_rate() {
+        let breaker = CircuitBreakerMiddleware::new(u32::MAX as usize);
+        let records = Arc::new(OfferedRecords::default());
+        breaker.install_observation_recorder(records.clone());
+        let window = Arc::new(OfferedRecords::default());
+        let mut ctx = live_context().with_observation_recorder(window.clone());
+
+        for call in 0..1000 {
+            if call % 4 == 0 {
+                let rejection =
+                    breaker.record_rejection(&mut ctx, CircuitBreakerRejectionReason::CircuitOpen);
+                assert_eq!(rejection.code.as_str(), "circuit_open");
+            } else {
+                breaker.settle_classified_call(&FailureClassification::Success, &mut ctx);
+            }
+        }
+
+        assert_eq!(records.breakers().len(), 1001);
+        let rates: Vec<f64> = window
+            .records()
+            .into_iter()
+            .filter_map(|record| match record {
+                ObservationRecord::CircuitBreakerSummary { rejection_rate, .. } => {
+                    Some(rejection_rate)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rates, [0.25]);
+    }
+
+    #[test]
+    fn breaker_free_stop_returns_final_record() {
+        let breaker = CircuitBreakerMiddleware::new(2);
+        let records = UnitRecords::new();
+        let stage_id = StageId::new();
+        breaker.install_observation_recorder(records.recorder(stage_id));
+        breaker.settle_classified_call(&FailureClassification::Success, &mut live_context());
+
+        drop(breaker);
+
+        let measured = records
+            .breaker(stage_id)
+            .expect("the breaker offers a record");
+        assert_eq!(
+            (
+                measured.capture.map(|capture| capture.capture_reason),
+                measured.requests_total
+            ),
+            (Some(CaptureReason::Final), 1)
+        );
+    }
+
+    #[test]
+    fn breaker_busy_stop_keeps_earlier_record() {
+        let breaker = CircuitBreakerMiddleware::new(2);
+        let records = UnitRecords::new();
+        let stage_id = StageId::new();
+        breaker.install_observation_recorder(records.recorder(stage_id));
+        breaker.settle_classified_call(&FailureClassification::Success, &mut live_context());
+        let earlier = records
+            .breaker(stage_id)
+            .expect("the breaker offers a record");
+        let stats = breaker.stats.clone();
+        let busy = stats.lock().unwrap();
+
+        drop(breaker);
+        drop(busy);
+
+        assert_eq!(records.breaker(stage_id), Some(earlier));
     }
 }

@@ -25,9 +25,6 @@
 //! cargo bench -p obzenflow_benchmarks --bench per_event_latency
 //! ```
 
-// This is primarily a benchmark crate, but we can expose some common utilities
-// that benchmarks might share
-
 pub mod case;
 pub mod numbers;
 #[cfg(feature = "components")]

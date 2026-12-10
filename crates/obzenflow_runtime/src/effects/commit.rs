@@ -215,6 +215,7 @@ where
                 output_contract: Some(&self.inner.output_contract),
                 backpressure_writer: Some(&self.inner.backpressure_writer),
                 observer_scope: obzenflow_core::MiddlewareExecutionScope::LiveEffectBoundary,
+                recovery_unit: None,
             };
             let entries = events
                 .iter()
@@ -332,6 +333,7 @@ where
                 output_contract: None,
                 backpressure_writer: Some(&self.inner.backpressure_writer),
                 observer_scope: obzenflow_core::MiddlewareExecutionScope::LiveEffectBoundary,
+                recovery_unit: None,
             };
             if let Err(error) = committer
                 .commit_prebuilt(
@@ -650,6 +652,7 @@ pub(super) async fn append_effect_record(
         output_contract: None,
         backpressure_writer: Some(backpressure_writer),
         observer_scope: obzenflow_core::MiddlewareExecutionScope::LiveEffectBoundary,
+        recovery_unit: None,
     };
     committer
         .commit_prebuilt(event, Some(parent), CommitOptions::default())

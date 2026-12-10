@@ -375,7 +375,6 @@ pub struct FiniteSourceResources<H> {
     /// Backpressure writer handle for this stage's journal (FLOWIP-086k).
     pub backpressure_writer: BackpressureWriter,
 
-    /// Declared outcome contract used by the shared output commit path.
     pub output_contract: OutcomeContract,
 
     /// Pending outputs blocked on downstream credits (FLOWIP-086k).
@@ -797,10 +796,6 @@ pub(crate) mod tests {
         CompletionContext, CompletionDecision, CompletionGate, SourceCompletionCause,
     };
 
-    /// Test stand-in for a degraded-mode source strategy: emits a poison EOF
-    /// when the shared flag is non-zero. The breaker-backed implementation
-    /// lives in `obzenflow_adapters`; this FSM test only exercises the
-    /// policy-neutral `CompletionDecision::PoisonEof` path.
     #[derive(Debug)]
     struct FlagPoisonStrategy {
         state: Arc<AtomicU8>,
@@ -1233,7 +1228,6 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn send_eof_uses_poison_flag_when_breaker_open() {
-        // Shared setup
         let stage_id = CoreStageId::new();
         let flow_id = FlowId::new();
         let flow_name = "test_flow".to_string();

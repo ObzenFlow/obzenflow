@@ -208,7 +208,7 @@ async fn cancelled_pipeline_preserves_acknowledged_resource_failures() {
             } else if owner == "publication" {
                 extras
                     .operational_failure
-                    .set(crate::supervised_base::publication::SharedError::from(
+                    .set(crate::supervised_base::publication::RetainedError::from(
                         Box::new(std::io::Error::other("acknowledged child failure"))
                             as Box<dyn Error + Send + Sync>,
                     ))

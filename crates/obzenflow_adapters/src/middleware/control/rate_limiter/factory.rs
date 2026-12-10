@@ -242,15 +242,12 @@ impl MiddlewareFactory for RateLimiter {
                     )
                 })
             }
-            MiddlewareSurface::Effect(effect_surface) => {
-                // FLOWIP-120c: one limiter instance guards one declared effect,
-                // registered under the per-effect key for metrics.
-                let middleware = RateLimiterMiddleware::new_keyed(
+            MiddlewareSurface::Effect(_) => {
+                let middleware = RateLimiterMiddleware::new(
                     context.config.stage_id,
                     validated,
                     context,
                     MaterializationClaim::RateLimiter,
-                    Some(effect_surface.effect_type.clone()),
                 )
                 .map_err(|message| {
                     MiddlewareFactoryError::invalid_configuration(
@@ -319,8 +316,6 @@ impl MiddlewareFactory for RateLimiter {
     }
 
     fn supported_stage_types(&self) -> &[StageType] {
-        // Rate limiting makes sense for all stage types, including joins where the
-        // single stage-local bucket is shared across both join inputs (FLOWIP-114m).
         &[
             StageType::FiniteSource,
             StageType::InfiniteSource,
@@ -361,7 +356,7 @@ impl MiddlewareFactory for RateLimiter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::middleware::control::ControlMiddlewareAggregator;
+    use crate::middleware::control::ControlPolicies;
     use crate::middleware::materialize_factory_checked;
     use obzenflow_core::{StageId, StageKey};
     use obzenflow_runtime::pipeline::config::StageConfig;
@@ -624,7 +619,7 @@ mod tests {
         use obzenflow_core::StageKey;
 
         let factory = crate::middleware::control::rate_limit(1.0);
-        let control = Arc::new(ControlMiddlewareAggregator::new());
+        let control = Arc::new(ControlPolicies::new());
         let config = test_stage_config("accounts", &factory);
         let stage_key = StageKey("accounts".to_string());
         let target = HostedIngressTargetKey {

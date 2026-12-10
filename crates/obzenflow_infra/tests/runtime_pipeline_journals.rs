@@ -206,6 +206,84 @@ async fn metrics_breaker_state_is_one_series_per_protected_unit() {
 }
 
 #[tokio::test]
+async fn replay_tail_reproduced_opening_returns_open() {
+    metrics_backends(
+        obzenflow_runtime::testing::metrics::replay_tail_reproduced_opening_returns_open,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn breaker_state_reproduced_opening_returns_closed() {
+    metrics_backends(
+        obzenflow_runtime::testing::metrics::breaker_state_reproduced_opening_returns_closed,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn mode_fact_committed_sets_mode_gauge() {
+    metrics_backends(obzenflow_runtime::testing::metrics::mode_fact_committed_sets_mode_gauge)
+        .await;
+}
+
+#[tokio::test]
+async fn mode_fact_reproduced_resume_skipped() {
+    metrics_backends(obzenflow_runtime::testing::metrics::mode_fact_reproduced_resume_skipped)
+        .await;
+}
+
+#[tokio::test]
+async fn source_unit_replay_returns_zero_counts() {
+    metrics_backends(obzenflow_runtime::testing::metrics::source_unit_replay_returns_zero_counts)
+        .await;
+}
+
+#[tokio::test]
+async fn stage_two_effects_separates_series() {
+    metrics_backends(obzenflow_runtime::testing::metrics::stage_two_effects_separates_series).await;
+}
+
+#[tokio::test]
+async fn limiter_start_seeds_normal_mode() {
+    metrics_backends(obzenflow_runtime::testing::metrics::limiter_start_seeds_normal_mode).await;
+}
+
+#[tokio::test]
+async fn utilization_window_record_keeps_bucket_value() {
+    metrics_backends(
+        obzenflow_runtime::testing::metrics::utilization_window_record_keeps_bucket_value,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn window_record_newer_capture_replaces_gauge() {
+    metrics_backends(
+        obzenflow_runtime::testing::metrics::window_record_newer_capture_replaces_gauge,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn unit_earlier_final_returns_later_value() {
+    metrics_backends(obzenflow_runtime::testing::metrics::unit_earlier_final_returns_later_value)
+        .await;
+}
+
+#[tokio::test]
+async fn unit_record_clock_stepped_back_replaces() {
+    metrics_backends(obzenflow_runtime::testing::metrics::unit_record_clock_stepped_back_replaces)
+        .await;
+}
+
+#[tokio::test]
+async fn composite_one_caller_clock_back_replaces() {
+    metrics_backends(obzenflow_runtime::testing::metrics::composite_one_caller_clock_back_replaces)
+        .await;
+}
+
+#[tokio::test]
 async fn breaker_state_tie_follows_journal_order() {
     metrics_backends(obzenflow_runtime::testing::metrics::breaker_state_tie_follows_journal_order)
         .await;

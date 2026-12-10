@@ -433,7 +433,12 @@ async fn registered_studio_updates_auth_rejections_never_invoke_or_open_and_vali
             host.register_endpoint(Box::new(CountedStudioUpdates {
                 inner: StudioUpdatesEndpoint::new(
                     journal.clone(),
-                    StudioProjection::new(vec![], ContractBoundaryAliases::default()).unwrap(),
+                    StudioProjection::new(
+                        vec![],
+                        ContractBoundaryAliases::default(),
+                        Default::default(),
+                    )
+                    .unwrap(),
                     None,
                     receiver,
                 ),
@@ -557,7 +562,12 @@ pub(super) fn studio_updates_endpoint() -> (
     (
         StudioUpdatesEndpoint::new(
             Arc::new(crate::journal::MemoryJournal::new()),
-            StudioProjection::new(vec![], ContractBoundaryAliases::default()).unwrap(),
+            StudioProjection::new(
+                vec![],
+                ContractBoundaryAliases::default(),
+                Default::default(),
+            )
+            .unwrap(),
             None,
             receiver,
         ),

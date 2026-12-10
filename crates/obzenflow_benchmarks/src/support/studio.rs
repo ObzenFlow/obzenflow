@@ -74,8 +74,12 @@ impl ProjectionFixture {
     }
 
     pub fn measure(&self) -> (Duration, Value) {
-        let mut projection =
-            StudioProjection::new(Vec::new(), ContractBoundaryAliases::default()).unwrap();
+        let mut projection = StudioProjection::new(
+            Vec::new(),
+            ContractBoundaryAliases::default(),
+            Default::default(),
+        )
+        .unwrap();
         let started = Instant::now();
         let mut frames = Vec::new();
         for row in &self.records {

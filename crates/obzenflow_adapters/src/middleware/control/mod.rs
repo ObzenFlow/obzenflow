@@ -5,10 +5,12 @@
 pub mod circuit_breaker;
 pub mod composition;
 mod description;
+pub mod policies;
 pub mod policy;
-pub mod provider;
 pub mod rate_limiter;
 mod resilience;
+#[cfg(test)]
+mod test_support;
 
 // Re-export key types for convenience
 pub use circuit_breaker::{
@@ -20,7 +22,7 @@ pub use composition::{
     ControlCompositionError,
 };
 pub use description::{BuiltinControlDescription, BuiltinSettingRow};
-pub use provider::ControlMiddlewareAggregator;
+pub use policies::ControlPolicies;
 pub use rate_limiter::{rate_limit, RateLimiter, RateLimiterMiddleware};
 pub use resilience::ControlConfigurationError;
 pub(in crate::middleware::control) use resilience::EffectResilienceMiddleware;

@@ -7,6 +7,7 @@ use crate::effects::EffectInvocationContext;
 use crate::messaging::{upstream_subscription::StageInputPosition, DeliveredRecord};
 use crate::stages::common::handler_error::StageFatal;
 use crate::stages::common::handlers::transform::traits::UnifiedTransformHandler;
+use crate::stages::common::heartbeat::HeartbeatProcessingGuard;
 use crate::stages::common::supervision::error_routing::{error_row_in_scope, processing_failed};
 use crate::stages::common::supervision::stage_fatal::{record_stage_fatal, StageFatalCommit};
 use crate::stages::observer::dispatch::{
@@ -24,6 +25,7 @@ type DispatchError = Box<dyn std::error::Error + Send + Sync>;
 struct Input {
     parent: DeliveredRecord<ChainPayload>,
     position: StageInputPosition,
+    upstream: Option<StageId>,
     generation: Option<obzenflow_core::ReaderGeneration>,
 }
 
@@ -110,12 +112,17 @@ pub(super) async fn enqueue<H: UnifiedTransformHandler>(
         emit_enabled: true,
         effect_boundary: None,
     };
-    let admission = batch
-        .group
-        .as_mut()
-        .ok_or("sink group has no handler")?
-        .admit(input)
-        .await;
+    let admission = {
+        let _processing = ctx.heartbeat.as_ref().map(|heartbeat| {
+            HeartbeatProcessingGuard::new(heartbeat.state.clone(), upstream, parent.view().id)
+        });
+        batch
+            .group
+            .as_mut()
+            .ok_or("sink group has no handler")?
+            .admit(input)
+            .await
+    };
     let probe = match admission {
         Ok(close) => close,
         Err(error) => {
@@ -132,6 +139,7 @@ pub(super) async fn enqueue<H: UnifiedTransformHandler>(
     batch.inputs.push(Input {
         parent,
         position,
+        upstream,
         generation,
     });
     if let Some(reader) = upstream.and_then(|id| ctx.backpressure_readers.get(&id)) {
@@ -159,11 +167,21 @@ pub(super) async fn flush<H: UnifiedTransformHandler>(
     ctx.instrumentation
         .events_processed_total
         .fetch_add(inputs.len() as u64, Ordering::Relaxed);
-    let results = crate::metrics::instrumentation::process_with_instrumentation_no_count(
-        &ctx.instrumentation,
-        || group.finish(),
-    )
-    .await;
+    let results = {
+        let first = &inputs[0];
+        let _processing = ctx.heartbeat.as_ref().map(|heartbeat| {
+            HeartbeatProcessingGuard::new(
+                heartbeat.state.clone(),
+                first.upstream,
+                first.parent.view().id,
+            )
+        });
+        crate::metrics::instrumentation::process_with_instrumentation_no_count(
+            &ctx.instrumentation,
+            || group.finish(),
+        )
+        .await
+    };
     let results = match results {
         Ok(results) => results,
         Err((index, error)) => {

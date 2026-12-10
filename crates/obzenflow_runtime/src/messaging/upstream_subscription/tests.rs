@@ -8,7 +8,6 @@ use super::{
     ReaderSelectionPolicy, RecordedOrder, SelectedFeedMetadata, SelectedFeedRole,
     StageInputPosition, UpstreamSubscription,
 };
-use crate::control_plane::{ControlPlaneProvider, NoControlPlane};
 use crate::testing::causal_fixture::fact_descriptor;
 use async_trait::async_trait;
 use obzenflow_core::event::journal_event::JournalEvent;
@@ -90,7 +89,6 @@ async fn contract_owner_context_survives_fan_in_append_failure_and_retry() {
             contract_journal: journal.clone(),
             config: ContractConfig::default(),
             reader_stage: Some(owner.stage_id),
-            control_plane: Arc::new(NoControlPlane),
             cycle_guard_config: None,
         })
         .with_contract_flow_context(owner.clone());
@@ -134,8 +132,7 @@ async fn contract_owner_context_survives_fan_in_append_failure_and_retry() {
 #[tokio::test]
 async fn contract_owner_context_covers_both_gap_paths_violation_and_final() {
     for legacy in [false, true] {
-        let (mut sub, journal, _, upstream, consumer) =
-            build_upstream_with_seq_divergence(Arc::new(NoControlPlane)).await;
+        let (mut sub, journal, _, upstream, consumer) = build_upstream_with_seq_divergence().await;
         let owner = contract_flow_context(consumer);
         sub = sub.with_contract_flow_context(owner.clone());
         if legacy {
@@ -490,7 +487,6 @@ async fn progress_append_failure_does_not_advance_progress_state() {
         contract_journal,
         config: ContractConfig::default(),
         reader_stage: None,
-        control_plane: Arc::new(NoControlPlane),
         cycle_guard_config: None,
     });
 
@@ -532,7 +528,6 @@ async fn final_append_failure_keeps_final_emitted_false() {
         contract_journal: contract_journal.clone(),
         config: ContractConfig::default(),
         reader_stage: None,
-        control_plane: Arc::new(NoControlPlane),
         cycle_guard_config: None,
     });
 
@@ -577,7 +572,6 @@ async fn an_ended_reader_gets_its_final_verdict_on_the_next_check() {
             contract_journal: contract_journal.clone(),
             config: ContractConfig::default(),
             reader_stage: None,
-            control_plane: Arc::new(NoControlPlane),
             cycle_guard_config: None,
         });
 
@@ -632,7 +626,6 @@ async fn contract_status_append_failure_keeps_final_emitted_false() {
         contract_journal: contract_journal.clone(),
         config: ContractConfig::default(),
         reader_stage: Some(reader_stage),
-        control_plane: Arc::new(NoControlPlane),
         cycle_guard_config: None,
     });
 
@@ -739,7 +732,6 @@ async fn every_required_finalization_append_must_commit_before_one_final_report(
             contract_journal: journal.clone(),
             config: ContractConfig::default(),
             reader_stage: Some(reader),
-            control_plane: Arc::new(NoControlPlane),
             cycle_guard_config: None,
         })
         .with_contract_flow_context(contract_flow_context(reader))
@@ -828,7 +820,6 @@ async fn progress_contract_heartbeats_are_suppressed_until_data_observed() {
         contract_journal: contract_journal.clone(),
         config: ContractConfig::default(),
         reader_stage: Some(reader_stage),
-        control_plane: Arc::new(NoControlPlane),
         cycle_guard_config: None,
     });
 
@@ -896,7 +887,6 @@ async fn reader_idle_appends_nothing() {
         contract_journal: contract_journal.clone(),
         config: ContractConfig::default(),
         reader_stage: Some(contract_stage),
-        control_plane: Arc::new(NoControlPlane),
         cycle_guard_config: None,
     });
 
@@ -970,7 +960,6 @@ async fn multi_reader_progress_isolated_under_partial_append_failure() {
         contract_journal,
         config: ContractConfig::default(),
         reader_stage: None,
-        control_plane: Arc::new(NoControlPlane),
         cycle_guard_config: None,
     });
 
@@ -990,9 +979,7 @@ async fn multi_reader_progress_isolated_under_partial_append_failure() {
     assert_eq!(reader_progress[1].last_progress_seq, SeqNo(1));
 }
 
-async fn build_upstream_with_seq_divergence(
-    control_plane: Arc<dyn ControlPlaneProvider>,
-) -> (
+async fn build_upstream_with_seq_divergence() -> (
     UpstreamSubscription<ChainEvent>,
     Arc<dyn Journal<ChainEvent>>,
     Arc<dyn Journal<ChainEvent>>,
@@ -1051,7 +1038,6 @@ async fn build_upstream_with_seq_divergence(
         contract_journal: contract_journal.clone(),
         config: contract_config,
         reader_stage: Some(reader_stage),
-        control_plane,
         cycle_guard_config: None,
     });
 
@@ -1086,7 +1072,7 @@ async fn drive_subscription_to_eof(
 #[tokio::test]
 async fn strict_mode_produces_seq_divergence_and_gap_event() {
     let (mut subscription, contract_journal, evidence_journal, upstream_stage, reader_stage) =
-        build_upstream_with_seq_divergence(Arc::new(NoControlPlane)).await;
+        build_upstream_with_seq_divergence().await;
 
     let mut reader_progress = [ReaderProgress::new(upstream_stage)];
     drive_subscription_to_eof(&mut subscription, &mut reader_progress).await;
@@ -1411,8 +1397,6 @@ async fn transport_only_filters_unselected_data_and_reconciles_selected_writer_s
         upstream_stage,
         vec![
             SelectedFeedMetadata::new(fact_descriptor("test.selected", 1), SelectedFeedRole::Input),
-            // A second logical feed shares this same physical reader edge.
-            // It must not multiply completion for the ignored physical row.
             SelectedFeedMetadata::new(
                 fact_descriptor("test.second_selected", 1),
                 SelectedFeedRole::Stream,
@@ -1429,7 +1413,6 @@ async fn transport_only_filters_unselected_data_and_reconciles_selected_writer_s
             contract_journal: contract_journal.clone(),
             config: ContractConfig::default(),
             reader_stage: Some(reader_stage),
-            control_plane: Arc::new(NoControlPlane),
             cycle_guard_config: None,
         })
         .transport_only();
@@ -1598,7 +1581,6 @@ async fn transport_progress_unique_feed_matches_final() {
             contract_journal: contract_journal.clone(),
             config: ContractConfig::default(),
             reader_stage: Some(reader_stage),
-            control_plane: Arc::new(NoControlPlane),
             cycle_guard_config: None,
         })
         .transport_only();
@@ -1753,7 +1735,6 @@ async fn contract_prefix_resolves_replay_alias_and_excludes_forwarded_rows_symme
             contract_journal: contract_journal.clone(),
             config: ContractConfig::default(),
             reader_stage: Some(reader_stage),
-            control_plane: Arc::new(NoControlPlane),
             cycle_guard_config: None,
         })
         .transport_only();
@@ -1891,7 +1872,6 @@ async fn a_merged_lineage_aliases_the_upstream_in_every_member() {
                 contract_journal,
                 config: ContractConfig::default(),
                 reader_stage: Some(reader_stage),
-                control_plane: Arc::new(NoControlPlane),
                 cycle_guard_config: None,
             })
             .transport_only();
@@ -2095,7 +2075,6 @@ async fn multi_selected_feeds_emit_direct_contract_status_per_feed() {
             contract_journal: contract_journal.clone(),
             config: ContractConfig::default(),
             reader_stage: Some(reader_stage),
-            control_plane: Arc::new(NoControlPlane),
             cycle_guard_config: None,
         })
         .transport_only();
@@ -2240,7 +2219,6 @@ async fn multi_selected_feeds_emit_midflight_contract_results_per_feed() {
             contract_journal: contract_journal.clone(),
             config: ContractConfig::default(),
             reader_stage: Some(reader_stage),
-            control_plane: Arc::new(NoControlPlane),
             cycle_guard_config: None,
         })
         .transport_only();
@@ -2645,13 +2623,13 @@ async fn forwarded_eof_with_missing_writer_is_not_terminal() {
 /// with explicit vector-clock stamping for causality tests. `TestJournal`
 /// snapshots events at reader creation, which cannot express "quiet input
 /// later produces a head".
-struct SharedTestJournal {
+struct LiveTestJournal {
     id: JournalId,
     owner: Option<JournalOwner>,
     events: Arc<Mutex<Vec<JournalRecord<ChainPayload>>>>,
 }
 
-impl SharedTestJournal {
+impl LiveTestJournal {
     fn new(owner: JournalOwner) -> Self {
         Self {
             id: JournalId::new(),
@@ -2677,13 +2655,13 @@ impl SharedTestJournal {
     }
 }
 
-struct SharedTestJournalReader {
+struct LiveTestJournalReader {
     events: Arc<Mutex<Vec<JournalRecord<ChainPayload>>>>,
     pos: usize,
 }
 
 #[async_trait]
-impl obzenflow_core::journal::JournalStorageReader<ChainEvent> for SharedTestJournalReader {
+impl obzenflow_core::journal::JournalStorageReader<ChainEvent> for LiveTestJournalReader {
     async fn storage_next(
         &mut self,
     ) -> std::result::Result<Option<JournalRecord<ChainPayload>>, JournalError> {
@@ -2707,7 +2685,7 @@ impl obzenflow_core::journal::JournalStorageReader<ChainEvent> for SharedTestJou
 }
 
 #[async_trait]
-impl obzenflow_core::journal::JournalStorage<ChainEvent> for SharedTestJournal {
+impl obzenflow_core::journal::JournalStorage<ChainEvent> for LiveTestJournal {
     fn storage_id(&self) -> &JournalId {
         &self.id
     }
@@ -2745,7 +2723,7 @@ impl obzenflow_core::journal::JournalStorage<ChainEvent> for SharedTestJournal {
         &self,
         position: u64,
     ) -> std::result::Result<Box<dyn JournalReader<ChainEvent>>, JournalError> {
-        Ok(Box::new(SharedTestJournalReader {
+        Ok(Box::new(LiveTestJournalReader {
             events: self.events.clone(),
             pos: position as usize,
         }))
@@ -2828,13 +2806,13 @@ async fn canonical_pair(
     name_b: &str,
 ) -> (
     UpstreamSubscription<ChainEvent>,
-    (StageId, Arc<SharedTestJournal>),
-    (StageId, Arc<SharedTestJournal>),
+    (StageId, Arc<LiveTestJournal>),
+    (StageId, Arc<LiveTestJournal>),
 ) {
     let stage_a = StageId::new();
     let stage_b = StageId::new();
-    let journal_a = Arc::new(SharedTestJournal::new(JournalOwner::stage(stage_a)));
-    let journal_b = Arc::new(SharedTestJournal::new(JournalOwner::stage(stage_b)));
+    let journal_a = Arc::new(LiveTestJournal::new(JournalOwner::stage(stage_a)));
+    let journal_b = Arc::new(LiveTestJournal::new(JournalOwner::stage(stage_b)));
 
     let upstreams = [
         (
@@ -2865,23 +2843,22 @@ async fn canonical_pair_transport_only(
     name_b: &str,
 ) -> (
     UpstreamSubscription<ChainEvent>,
-    (StageId, Arc<SharedTestJournal>),
-    (StageId, Arc<SharedTestJournal>),
+    (StageId, Arc<LiveTestJournal>),
+    (StageId, Arc<LiveTestJournal>),
 ) {
     let (subscription, a, b) = canonical_pair(name_a, name_b).await;
     (subscription.transport_only(), a, b)
 }
 
-/// Single-reader canonical merge over a shared in-memory journal.
 async fn canonical_single(
     name: &str,
 ) -> (
     UpstreamSubscription<ChainEvent>,
     StageId,
-    Arc<SharedTestJournal>,
+    Arc<LiveTestJournal>,
 ) {
     let stage = StageId::new();
-    let journal = Arc::new(SharedTestJournal::new(JournalOwner::stage(stage)));
+    let journal = Arc::new(LiveTestJournal::new(JournalOwner::stage(stage)));
     let upstreams = [(
         stage,
         name.to_string(),
@@ -3273,7 +3250,6 @@ async fn canonical_merge_contract_read_accounting_fires_at_delivery_not_at_hold(
         contract_journal,
         config: ContractConfig::default(),
         reader_stage: Some(reader_stage),
-        control_plane: Arc::new(NoControlPlane),
         cycle_guard_config: None,
     });
 
@@ -3365,7 +3341,7 @@ async fn long_filtered_run_yields_bounded_cursor_progress_before_delivery() {
     const FILTERED_ROWS: usize = 64;
 
     let upstream = StageId::new();
-    let journal = Arc::new(SharedTestJournal::new(JournalOwner::stage(upstream)));
+    let journal = Arc::new(LiveTestJournal::new(JournalOwner::stage(upstream)));
     for _ in 0..FILTERED_ROWS {
         journal.append_with_clock(merge_data(upstream, "test.unselected"), VectorClock::new());
     }
@@ -3421,7 +3397,7 @@ async fn long_filtered_run_yields_bounded_cursor_progress_before_delivery() {
 #[tokio::test]
 async fn round_robin_stage_input_positions_skip_control_events() {
     let stage_a = StageId::new();
-    let journal_a = Arc::new(SharedTestJournal::new(JournalOwner::stage(stage_a)));
+    let journal_a = Arc::new(LiveTestJournal::new(JournalOwner::stage(stage_a)));
     let foreign_stage = StageId::new();
 
     journal_a.append_with_clock(merge_data(stage_a, "a1"), VectorClock::new());
@@ -3488,7 +3464,7 @@ async fn canonical_merge_skips_reader_telemetry_without_taking_ordinals() {
 #[tokio::test]
 async fn round_robin_transport_only_skips_reader_telemetry() {
     let stage_a = StageId::new();
-    let journal_a = Arc::new(SharedTestJournal::new(JournalOwner::stage(stage_a)));
+    let journal_a = Arc::new(LiveTestJournal::new(JournalOwner::stage(stage_a)));
 
     journal_a.append_with_clock(merge_data(stage_a, "a1"), VectorClock::new());
     journal_a.append_with_clock(merge_consumption_progress(stage_a, 1), VectorClock::new());
@@ -3515,9 +3491,6 @@ async fn round_robin_transport_only_skips_reader_telemetry() {
         }
     }
 
-    // Both policies share the read-side filter: telemetry never delivers
-    // under availability-driven round-robin either, so per-reader ordinal
-    // semantics stay uniform across ordered and unordered stages.
     assert_eq!(order.len(), 3);
     assert_eq!(&order[..2], ["a1", "a2"]);
     assert_eq!(delivered(&subscription), [3]);
@@ -3588,7 +3561,7 @@ async fn interleaved_telemetry_does_not_perturb_merged_order() {
 #[should_panic(expected = "CanonicalMerge requires reader")]
 async fn canonical_merge_rejects_tail_start_readers() {
     let stage_a = StageId::new();
-    let journal_a = Arc::new(SharedTestJournal::new(JournalOwner::stage(stage_a)));
+    let journal_a = Arc::new(LiveTestJournal::new(JournalOwner::stage(stage_a)));
     journal_a.append_with_clock(merge_data(stage_a, "a1"), VectorClock::new());
 
     let upstreams = [(
@@ -3607,23 +3580,20 @@ async fn canonical_merge_rejects_tail_start_readers() {
 
 #[tokio::test]
 async fn feed_role_distinguishes_tiebreak_identity() {
-    // Two readers can share a stage NAME (the first tiebreak component) while
-    // having distinct StageIds; with the same selected event type, only the
-    // feed role keeps the tiebreak key total.
     let stage_a = StageId::new();
     let stage_b = StageId::new();
-    let journal_a = Arc::new(SharedTestJournal::new(JournalOwner::stage(stage_a)));
-    let journal_b = Arc::new(SharedTestJournal::new(JournalOwner::stage(stage_b)));
+    let journal_a = Arc::new(LiveTestJournal::new(JournalOwner::stage(stage_a)));
+    let journal_b = Arc::new(LiveTestJournal::new(JournalOwner::stage(stage_b)));
 
     let upstreams = [
         (
             stage_a,
-            "shared_upstream".to_string(),
+            "colliding_upstream".to_string(),
             journal_a as Arc<dyn Journal<ChainEvent>>,
         ),
         (
             stage_b,
-            "shared_upstream".to_string(),
+            "colliding_upstream".to_string(),
             journal_b as Arc<dyn Journal<ChainEvent>>,
         ),
     ];
@@ -3632,14 +3602,14 @@ async fn feed_role_distinguishes_tiebreak_identity() {
     selected_feeds.insert(
         stage_a,
         vec![SelectedFeedMetadata::new(
-            fact_descriptor("shared.event", 1),
+            fact_descriptor("colliding.event", 1),
             SelectedFeedRole::Reference,
         )],
     );
     selected_feeds.insert(
         stage_b,
         vec![SelectedFeedMetadata::new(
-            fact_descriptor("shared.event", 1),
+            fact_descriptor("colliding.event", 1),
             SelectedFeedRole::Stream,
         )],
     );
@@ -3661,14 +3631,14 @@ async fn feed_role_distinguishes_tiebreak_identity() {
     assert_eq!(
         keys[0].feed_identity,
         FeedIdentity::from_feeds(&[SelectedFeedMetadata::new(
-            fact_descriptor("shared.event", 1),
+            fact_descriptor("colliding.event", 1),
             SelectedFeedRole::Reference,
         )])
     );
     assert_eq!(
         keys[1].feed_identity,
         FeedIdentity::from_feeds(&[SelectedFeedMetadata::new(
-            fact_descriptor("shared.event", 1),
+            fact_descriptor("colliding.event", 1),
             SelectedFeedRole::Stream,
         )])
     );
@@ -4019,20 +3989,19 @@ async fn recorded_pair_with(
     entered_generation: u64,
 ) -> (
     UpstreamSubscription<ChainEvent>,
-    (StageId, Arc<SharedTestJournal>),
-    (StageId, Arc<SharedTestJournal>),
-    Arc<SharedTestJournal>,
+    (StageId, Arc<LiveTestJournal>),
+    (StageId, Arc<LiveTestJournal>),
+    Arc<LiveTestJournal>,
 ) {
     let (subscription, a, b) = canonical_pair(name_a, name_b).await;
     let reader = StageId::new();
-    let stage_journal = Arc::new(SharedTestJournal::new(JournalOwner::stage(reader)));
+    let stage_journal = Arc::new(LiveTestJournal::new(JournalOwner::stage(reader)));
     let subscription = subscription
         .with_contracts(ContractsWiring {
             writer_id: reader.into(),
             contract_journal: stage_journal.clone(),
             config: ContractConfig::default(),
             reader_stage: Some(reader),
-            control_plane: Arc::new(NoControlPlane),
             cycle_guard_config: None,
         })
         .with_contract_flow_context(contract_flow_context(reader))
@@ -4046,14 +4015,14 @@ async fn recorded_pair(
     name_b: &str,
 ) -> (
     UpstreamSubscription<ChainEvent>,
-    (StageId, Arc<SharedTestJournal>),
-    (StageId, Arc<SharedTestJournal>),
-    Arc<SharedTestJournal>,
+    (StageId, Arc<LiveTestJournal>),
+    (StageId, Arc<LiveTestJournal>),
+    Arc<LiveTestJournal>,
 ) {
     recorded_pair_with(name_a, name_b, RecordedOrder::live(), 0).await
 }
 
-fn decision_rows(journal: &SharedTestJournal) -> Vec<ArchivedSelection> {
+fn decision_rows(journal: &LiveTestJournal) -> Vec<ArchivedSelection> {
     journal
         .events
         .lock()
@@ -4129,7 +4098,7 @@ async fn recorded_fan_in_writes_each_row_before_its_selection_delivers_control_r
     let (mut subscription, (stage_a, journal_a), (stage_b, journal_b), stage_journal) =
         recorded_pair("upstream_a", "upstream_b").await;
 
-    let steps: [(&Arc<SharedTestJournal>, ChainEvent, &str); 4] = [
+    let steps: [(&Arc<LiveTestJournal>, ChainEvent, &str); 4] = [
         (&journal_a, merge_data(stage_a, "a1"), "upstream_a"),
         (&journal_b, merge_data(stage_b, "b1"), "upstream_b"),
         (&journal_a, merge_authored_eof(stage_a), "upstream_a"),
@@ -4470,7 +4439,6 @@ async fn source_warning_cannot_mask_another_inputs_contract_failure() {
                     contract_journal: journal.clone(),
                     config: ContractConfig::default(),
                     reader_stage: Some(reader),
-                    control_plane: Arc::new(NoControlPlane),
                     cycle_guard_config: None,
                 })
                 .with_contract_flow_context(contract_flow_context(reader))
@@ -4534,16 +4502,16 @@ async fn recorded_inputs(
     order: RecordedOrder,
 ) -> (
     UpstreamSubscription<ChainEvent>,
-    Vec<(StageId, Arc<SharedTestJournal>)>,
-    Arc<SharedTestJournal>,
+    Vec<(StageId, Arc<LiveTestJournal>)>,
+    Arc<LiveTestJournal>,
 ) {
-    let inputs: Vec<(StageId, Arc<SharedTestJournal>)> = names
+    let inputs: Vec<(StageId, Arc<LiveTestJournal>)> = names
         .iter()
         .map(|_| {
             let stage = StageId::new();
             (
                 stage,
-                Arc::new(SharedTestJournal::new(JournalOwner::stage(stage))),
+                Arc::new(LiveTestJournal::new(JournalOwner::stage(stage))),
             )
         })
         .collect();
@@ -4559,7 +4527,7 @@ async fn recorded_inputs(
         })
         .collect();
     let reader = StageId::new();
-    let stage_journal = Arc::new(SharedTestJournal::new(JournalOwner::stage(reader)));
+    let stage_journal = Arc::new(LiveTestJournal::new(JournalOwner::stage(reader)));
     let subscription = UpstreamSubscription::new_with_names("merge_owner", &upstreams)
         .await
         .unwrap()
@@ -4568,7 +4536,6 @@ async fn recorded_inputs(
             contract_journal: stage_journal.clone(),
             config: ContractConfig::default(),
             reader_stage: Some(reader),
-            control_plane: Arc::new(NoControlPlane),
             cycle_guard_config: None,
         })
         .with_contract_flow_context(contract_flow_context(reader))
@@ -4684,7 +4651,6 @@ async fn a_decision_row_that_fails_to_append_delivers_nothing() {
             contract_journal: refusing,
             config: ContractConfig::default(),
             reader_stage: Some(reader),
-            control_plane: Arc::new(NoControlPlane),
             cycle_guard_config: None,
         })
         .with_contract_flow_context(contract_flow_context(reader))
@@ -4724,7 +4690,7 @@ async fn every_delivery_path_refuses_an_error_marked_record() {
                    belongs in the error journal of the stage that rejected it";
 
     let stage = StageId::new();
-    let journal = Arc::new(SharedTestJournal::new(JournalOwner::stage(stage)));
+    let journal = Arc::new(LiveTestJournal::new(JournalOwner::stage(stage)));
     let upstreams = [(
         stage,
         "check".to_string(),

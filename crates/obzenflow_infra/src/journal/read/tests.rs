@@ -272,7 +272,7 @@ async fn stage_effectful_capability_survives_manifest_projection_without_records
             assert_eq!(
                 stages.len(),
                 2,
-                "data and error journals share stage metadata"
+                "data and error journals carry the same stage metadata"
             );
             for stage in stages {
                 assert_eq!(stage.stage_type, stage_type);

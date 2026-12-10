@@ -471,7 +471,7 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_identical_requests_share_one_row() {
+    fn concurrent_identical_requests_lower_one_row() {
         let mut harness = Harness::new();
         let (original, mut original_answer, original_sender) =
             harness.member(7, 100, None, Some("tx-1"));

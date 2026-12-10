@@ -29,43 +29,16 @@ use tokio::sync::{oneshot, watch};
 
 use super::AuthConfig;
 
-/// Configuration for event ingestion (FLOWIP-084d).
+/// `IngestionConfig` is the configuration of one hosted event ingress.
 #[derive(Debug, Clone)]
 pub struct IngestionConfig {
-    /// Protocol-neutral ingress identity used in accepted-event provenance and
-    /// attempt evidence. `None` means "derive from `base_path`" for the
-    /// optional hosted HTTP wrapper (FLOWIP-010 §4b: typed key, no
-    /// empty-string sentinel).
     pub ingress_key: Option<IngressKey>,
-
-    /// Base path for endpoints (default: `/api/ingest`).
-    ///
-    /// Results in:
-    /// - `{base_path}/events`
-    /// - `{base_path}/batch`
-    /// - `{base_path}/health`
     pub base_path: String,
-
-    /// Maximum events per batch (default: 1000).
     pub max_batch_size: usize,
-
-    /// Maximum request body size in bytes (default: 1MB).
     pub max_body_size: usize,
-
-    /// Channel buffer capacity (default: 10,000).
     pub buffer_capacity: usize,
-
-    /// Optional authentication.
     pub auth: Option<AuthConfig>,
-
-    /// Optional schema validation, run in addition to the decoder.
     pub validation: Option<ValidationConfig>,
-
-    /// FLOWIP-115d, FLOWIP-084l: record ingress attempt evidence (refusals and
-    /// recognized duplicates) as durable system-journal facts. On by default.
-    /// Disabling it is an explicit operational choice that forfeits that
-    /// evidence. A flow with no system journal must disable it, otherwise
-    /// startup fails.
     pub record_ingress_evidence: bool,
 }
 
@@ -86,7 +59,6 @@ impl Default for IngestionConfig {
 
 type IngressEvidenceWriter = obzenflow_runtime::pipeline::ingress::IngressEvidenceWriter;
 
-/// Attempt evidence could not be written; the protocol answer fails closed.
 #[derive(Debug)]
 pub(crate) struct EvidenceUnavailable(String);
 
@@ -96,7 +68,6 @@ impl fmt::Display for EvidenceUnavailable {
     }
 }
 
-/// Appends ingress attempt evidence through the pipeline's publication owner.
 #[derive(Clone)]
 pub(crate) struct EvidenceRecorder {
     enabled: bool,
@@ -104,7 +75,6 @@ pub(crate) struct EvidenceRecorder {
     slot: HostedIngressBindingSlot,
 }
 
-/// One refused attempt's fact fields.
 pub(crate) struct RefusalEvidence<'a> {
     pub reason: IngressRefusalReason,
     pub attempt: &'a IngressAttemptContext,
@@ -133,8 +103,6 @@ impl EvidenceRecorder {
             event_count: evidence.attempt.event_count,
             batch_count: evidence.attempt.batch_count,
             http_status: evidence.http_status,
-            // Coarse bucket matching the second-granularity `Retry-After`
-            // the client receives, so audit and response agree.
             retry_after_ms_bucket: evidence
                 .retry_after
                 .map(|delay| retry_after_secs(delay).saturating_mul(1000)),
@@ -210,7 +178,6 @@ impl EvidenceRecorder {
     }
 }
 
-/// A member refused by admission, with the decoder's report for the sender.
 #[derive(Debug, Clone)]
 pub(crate) struct MemberRefusal {
     pub diagnostic: Box<SourceDiagnostic>,
@@ -307,14 +274,12 @@ pub(crate) fn admit_typed<T: TypedPayload>(
     Ok(AdmittedFact { fact, request })
 }
 
-/// One request's admitted members, ready for the edge and the queue.
 pub(crate) struct AdmittedRequest {
     pub attempt: IngressAttemptContext,
     pub request_id: Option<IngressRequestId>,
     pub members: Vec<(usize, Option<usize>, AdmittedFact)>,
 }
 
-/// Why the edge refused a whole request after admission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EdgeRefusal {
     NotReady,
@@ -365,7 +330,8 @@ impl EdgeRefusal {
     }
 }
 
-/// Shared state between ingestion endpoints and the in-process handle.
+/// `IngestionState` holds the channel sender, the readiness flag and the binding slot of
+/// one hosted ingress. Each ingestion endpoint and the in-process handle hold a clone of it.
 pub struct IngestionState {
     tx: SourceSender<Arrival>,
     ready: Arc<AtomicBool>,
@@ -373,7 +339,6 @@ pub struct IngestionState {
     buffer_capacity: usize,
     pub(crate) config: IngestionConfig,
     ingress_slot: HostedIngressBindingSlot,
-    /// Monotonic per-hosted-ingress submission-attempt sequence.
     attempt_seq: Arc<AtomicU64>,
     evidence: EvidenceRecorder,
 }
@@ -418,14 +383,14 @@ impl IngestionState {
         (state, rx)
     }
 
-    /// `ingress_slot` returns the slot that this ingress shares with the source stage
-    /// that reads it.
+    /// `IngestionState::ingress_slot` returns the binding slot of this ingress. The source
+    /// stage that reads the ingress holds a clone of the same slot.
     pub fn ingress_slot(&self) -> HostedIngressBindingSlot {
         self.ingress_slot.clone()
     }
 
-    /// The resolved protocol-neutral ingress identity (configured or
-    /// derived from the base path).
+    /// `IngestionState::ingress_key` returns the configured ingress key. When that key is
+    /// absent or blank, it returns the base path as the key.
     pub fn ingress_key(&self) -> &IngressKey {
         self.ingress_slot.ingress_key()
     }
@@ -434,24 +399,18 @@ impl IngestionState {
         self.ingress_slot.decoder().cloned()
     }
 
-    /// The composed ingress admission boundary, once the DSL has filled the slot.
     pub(crate) fn ingress_boundary(&self) -> Option<Arc<dyn IngressBoundaryMiddleware>> {
         self.ingress_slot.filled().and_then(|f| f.boundary.clone())
     }
 
-    /// Allocate the next monotonic per-hosted-ingress submission-attempt sequence.
     pub(crate) fn next_attempt_seq(&self) -> IngressAttemptSeq {
         IngressAttemptSeq(self.attempt_seq.fetch_add(1, Ordering::Relaxed))
     }
 
-    /// Whether this surface records attempt evidence. Startup uses this to
-    /// require a system journal when recording is on.
     pub(crate) fn evidence_recording_enabled(&self) -> bool {
         self.config.record_ingress_evidence
     }
 
-    /// Install the system-journal evidence writer at wiring time; the first
-    /// installed writer stays.
     pub(crate) fn install_evidence_writer(&self, writer: IngressEvidenceWriter) {
         if self.evidence.writer.set(writer).is_err() {
             tracing::debug!(
@@ -461,12 +420,11 @@ impl IngestionState {
         }
     }
 
-    /// The acknowledgement deadline in force.
     pub(crate) fn ack_deadline(&self) -> Duration {
         self.ingress_slot.timing().ack_deadline()
     }
 
-    /// Current channel depth.
+    /// `IngestionState::channel_depth` returns the number of used slots in the source channel.
     pub fn channel_depth(&self) -> usize {
         self.buffer_capacity.saturating_sub(self.tx.capacity())
     }
@@ -476,18 +434,17 @@ impl IngestionState {
     }
 
     pub fn is_ready(&self) -> bool {
-        // FLOWIP-120n F12: during resume catch-up a Running pipeline still
-        // refuses ingress until the hosted source crosses to live.
         self.ready.load(Ordering::Acquire) && self.resume_live()
     }
 
-    /// The pipeline-running conjunct of readiness (health diagnostics).
+    /// `IngestionState::pipeline_running` returns `true` when the watched pipeline state is
+    /// `Running`.
     pub fn pipeline_running(&self) -> bool {
         self.ready.load(Ordering::Acquire)
     }
 
-    /// `resume_live` returns true while the runtime reports the hosted source as live.
-    /// `is_ready` returns true only when this value and `pipeline_running` are both true.
+    /// `IngestionState::resume_live` returns `true` when the hosted source is live and does not
+    /// restore its committed identities. `is_ready` also needs `pipeline_running` to return `true`.
     pub fn resume_live(&self) -> bool {
         matches!(self.source_phase(), Some(SourceExecutionPhase::Live))
             && !self.ingress_slot.is_restoring()
@@ -507,9 +464,9 @@ impl IngestionState {
         }
     }
 
-    /// Wire ready signal from `FlowHandle::state_receiver()`.
-    ///
-    /// Returns a join handle that must be kept alive.
+    /// `IngestionState::watch_pipeline_state` starts a task that sets the readiness flag to
+    /// `true` while `state_rx` holds `PipelineState::Running`. `FlowHandle::state_receiver`
+    /// gives this receiver.
     pub fn watch_pipeline_state(
         &self,
         mut state_rx: watch::Receiver<PipelineState>,
@@ -529,7 +486,6 @@ impl IngestionState {
         })
     }
 
-    /// Record a whole-request refusal before admission and answer it.
     pub(crate) async fn refuse_not_ready(
         &self,
         attempt: &IngressAttemptContext,
@@ -539,8 +495,6 @@ impl IngestionState {
             .await
     }
 
-    /// Record the validation refusals of one request, one fact for all of
-    /// its refused members.
     pub(crate) async fn record_validation_refusals(
         &self,
         attempt_seq: IngressAttemptSeq,
@@ -577,8 +531,6 @@ impl IngestionState {
             .await
     }
 
-    /// Reserve capacity, run edge admission, and queue every admitted member
-    /// with its receipt. The settlement then waits for each member's commit.
     pub(crate) async fn enqueue(
         &self,
         request: AdmittedRequest,
@@ -617,8 +569,6 @@ impl IngestionState {
             }
         }
 
-        // FLOWIP-115d: the edge reserved capacity first, so buffer-full had
-        // precedence; admission is fail-fast and never waits for a token.
         let accepted_boundary = match self.ingress_boundary() {
             Some(boundary) => match boundary.on_ingress(&attempt) {
                 IngressAdmissionDecision::Accept => Some(boundary),
@@ -685,7 +635,6 @@ impl IngestionState {
         ))
     }
 
-    /// Record one whole-request edge refusal; a failed append fails closed.
     async fn record_edge_refusal(
         &self,
         refusal: EdgeRefusal,
@@ -698,7 +647,6 @@ impl IngestionState {
             EdgeRefusal::ShuttingDown => IngressRefusalReason::ChannelClosed,
             EdgeRefusal::RateLimited { .. } => IngressRefusalReason::RateLimited,
             EdgeRefusal::Overloaded { .. } => IngressRefusalReason::ListenerOverloaded,
-            // A failed append cannot itself be journalled.
             EdgeRefusal::EvidenceUnavailable => return refusal,
         };
         let recorded = self

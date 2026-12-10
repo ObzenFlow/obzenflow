@@ -156,6 +156,17 @@ pub enum EndOfRecording {
     Hold,
 }
 
+/// `ReproducedTransition` tells what the metrics supervisor does with a breaker
+/// transition fact or a limiter mode fact that the run reproduces.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReproducedTransition {
+    /// The supervisor skips the fact, so the state starts from the seed of the process.
+    #[default]
+    Skip,
+    /// The supervisor folds the fact, so the state is the state that the recording records.
+    Keep,
+}
+
 /// `InputEndCheck` tells which recorded actions the input of a stage must reach
 /// before the input ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -259,6 +270,11 @@ pub trait ExecutionStrategy: std::fmt::Debug + Send + Sync {
     fn source_phase_for(&self, stage: StageId) -> SourceExecutionPhase;
     /// Whether a stage's heartbeat task should run.
     fn heartbeat_policy_for(&self, stage: StageId) -> HeartbeatExecutionPolicy;
+    /// `reproduced_transition` tells what the metrics supervisor does with a breaker
+    /// transition fact or a limiter mode fact that the run reproduces.
+    fn reproduced_transition(&self) -> ReproducedTransition {
+        ReproducedTransition::Skip
+    }
 }
 
 /// Live execution: reconstruct nothing.
@@ -363,6 +379,9 @@ impl ExecutionStrategy for Replay {
     fn effect_port_registration_policy(&self) -> EffectPortRegistrationPolicy {
         EffectPortRegistrationPolicy::OptionalStrictReplay
     }
+    fn reproduced_transition(&self) -> ReproducedTransition {
+        ReproducedTransition::Keep
+    }
     fn source_phase_for(&self, _stage: StageId) -> SourceExecutionPhase {
         SourceExecutionPhase::Replaying
     }
@@ -419,6 +438,9 @@ impl ExecutionStrategy for Rebuild {
     fn effect_port_registration_policy(&self) -> EffectPortRegistrationPolicy {
         EffectPortRegistrationPolicy::Required
     }
+    fn reproduced_transition(&self) -> ReproducedTransition {
+        ReproducedTransition::Keep
+    }
     fn source_phase_for(&self, _stage: StageId) -> SourceExecutionPhase {
         SourceExecutionPhase::Replaying
     }
@@ -427,9 +449,8 @@ impl ExecutionStrategy for Rebuild {
     }
 }
 
-/// Shared state of a resume run (FLOWIP-120n). Owned jointly by the `Resume`
-/// strategy (reads) and the [`ResumeControl`] handle (writes), so the
-/// read-only [`ExecutionStrategy`] trait stays read-only.
+/// `ResumeState` is the state of a resume run. The `Resume` strategy reads it, and the
+/// [`ResumeControl`] handle writes it.
 ///
 /// The per-stage frontier generation starts at 0 (recorded) and advances to
 /// the announced value when the stage's catch-up watermark is delivered; a
@@ -697,6 +718,10 @@ impl RuntimeExecution {
             observations: Arc::new(ObservationRegistry::default()),
             resume: Some(ResumeControl(state)),
         }
+    }
+
+    pub(crate) fn reproduced_transition(&self) -> ReproducedTransition {
+        self.strategy.reproduced_transition()
     }
 
     /// The resume write handle; `None` outside `RuntimeMode::Resume`.
@@ -1226,6 +1251,37 @@ mod tests {
             RuntimeExecution::resume_for_test(ReaderGeneration(1)),
         ] {
             assert_eq!(execution.after_recorded_fan_in(), AfterRecord::Record);
+        }
+    }
+
+    #[test]
+    fn replay_reproduced_transition_returns_keep() {
+        for execution in [
+            RuntimeExecution::new(RuntimeMode::Replay, None),
+            RuntimeExecution::new(
+                RuntimeMode::Rebuild {
+                    stages: vec![StageId::new()],
+                },
+                None,
+            ),
+        ] {
+            assert_eq!(
+                execution.reproduced_transition(),
+                ReproducedTransition::Keep
+            );
+        }
+    }
+
+    #[test]
+    fn resume_reproduced_transition_returns_skip() {
+        for execution in [
+            RuntimeExecution::new(RuntimeMode::Live, None),
+            RuntimeExecution::resume_for_test(ReaderGeneration(1)),
+        ] {
+            assert_eq!(
+                execution.reproduced_transition(),
+                ReproducedTransition::Skip
+            );
         }
     }
 

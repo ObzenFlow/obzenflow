@@ -7,6 +7,7 @@ use super::contract::{
 };
 use crate::middleware::control::EffectResilienceMiddleware;
 use crate::middleware::MiddlewareContext;
+use obzenflow_core::event::observability::ObservationRecorder;
 use obzenflow_core::ChainEvent;
 use std::sync::Arc;
 
@@ -63,6 +64,18 @@ impl EffectPolicyAttachment {
             EffectPolicyAttachmentKind::Neutral(policy) => policy.admit(ctx).await,
             EffectPolicyAttachmentKind::EventAware(policy) => policy.admit(event, ctx).await,
             EffectPolicyAttachmentKind::EffectResilience(_) => PolicyAdmission::Admit,
+        }
+    }
+
+    pub(super) fn install_observation_recorder(&self, recorder: Arc<dyn ObservationRecorder>) {
+        match &self.kind {
+            EffectPolicyAttachmentKind::Neutral(policy) => {
+                policy.install_observation_recorder(recorder)
+            }
+            EffectPolicyAttachmentKind::EventAware(_) => {}
+            EffectPolicyAttachmentKind::EffectResilience(policy) => {
+                policy.install_observation_recorder(recorder)
+            }
         }
     }
 

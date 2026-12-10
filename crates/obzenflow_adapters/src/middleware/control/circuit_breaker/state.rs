@@ -3,16 +3,13 @@
 // https://obzenflow.dev
 
 use obzenflow_core::event::payloads::execution_payload::CircuitState as RecordedCircuitState;
-use obzenflow_runtime::control_plane::{
-    CircuitBreakerState, CircuitBreakerStateSnapshot, CircuitBreakerStateView,
-};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 
 /// Circuit breaker states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
-pub(super) enum CircuitState {
+pub(crate) enum CircuitState {
     /// Normal operation - requests pass through.
     Closed = 0,
     /// Circuit is open - requests are rejected.
@@ -32,11 +29,20 @@ impl From<u8> for CircuitState {
     }
 }
 
-/// FLOWIP-115b: typed read-only projection of the breaker's authoritative state.
-///
-/// Wraps the private state cell and the probe generation. This is the single
-/// state authority behind [`CircuitBreakerStateView`]; source completion,
-/// metrics, topology, and exporters read it instead of the raw atomic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CircuitBreakerStateSnapshot {
+    pub(crate) state: CircuitState,
+    pub(crate) generation: u64,
+}
+
+pub(crate) trait CircuitBreakerStateView: Send + Sync + std::fmt::Debug {
+    fn snapshot(&self) -> CircuitBreakerStateSnapshot;
+
+    fn is_open(&self) -> bool {
+        self.snapshot().state == CircuitState::Open
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct CircuitBreakerStateViewImpl {
     pub(super) state: Arc<AtomicU8>,
@@ -46,7 +52,7 @@ pub(crate) struct CircuitBreakerStateViewImpl {
 impl CircuitBreakerStateView for CircuitBreakerStateViewImpl {
     fn snapshot(&self) -> CircuitBreakerStateSnapshot {
         CircuitBreakerStateSnapshot {
-            state: CircuitBreakerState::from_u8(self.state.load(Ordering::SeqCst)),
+            state: CircuitState::from(self.state.load(Ordering::SeqCst)),
             generation: self.generation.load(Ordering::SeqCst),
         }
     }

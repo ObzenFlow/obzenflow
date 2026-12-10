@@ -2,14 +2,10 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! Shared stage-authored output commit helper (FLOWIP-120b).
-//!
 //! `OutputCommitter` centralizes the commit core for the stage-authored output
 //! paths that have been migrated to it: the supervisor pending-output drain,
 //! the immediate `fx.emit` path for typed derived facts, domain effect outcome
 //! facts, and the effects-layer reserved framework effect/capture record append.
-//! The shared core includes wide-event enrichment, per-type instrumentation,
-//! journal append and heartbeat tracking.
 //!
 //! This is not yet a type-system-enforced journal write boundary. Stage
 //! contexts still expose raw journal handles for control, error, delivery, and
@@ -40,12 +36,13 @@
 use crate::messaging::DeliveredRecord;
 use obzenflow_core::event::payloads::execution_payload::ExecutionPayload;
 use obzenflow_core::journal::AppendOptions;
+use obzenflow_core::metrics::ControlSurface;
 use std::sync::Arc;
 
 use obzenflow_core::event::context::{MiddlewareExecutionScope, StageType};
 use obzenflow_core::event::payloads::correlation_payload::CorrelationPayload;
 use obzenflow_core::event::payloads::flow_control_payload::FlowControlPayload;
-use obzenflow_core::event::provenance::FlowContext;
+use obzenflow_core::event::provenance::{ControlAccounting, FlowContext};
 
 use obzenflow_core::event::{ChainPayload, CorrelationId, JournalRecord};
 use obzenflow_core::journal::{Journal, JournalCapture};
@@ -248,21 +245,21 @@ pub(crate) enum StageAppendIntent {
 }
 
 enum GroupParents<'a> {
-    Shared(Option<&'a DeliveredRecord<ChainPayload>>),
+    Frame(Option<&'a DeliveredRecord<ChainPayload>>),
     Members(&'a [DeliveredRecord<ChainPayload>]),
 }
 
 impl GroupParents<'_> {
     fn member(&self, index: usize) -> Option<&DeliveredRecord<ChainPayload>> {
         match self {
-            Self::Shared(parent) => *parent,
+            Self::Frame(parent) => *parent,
             Self::Members(parents) => Some(&parents[index]),
         }
     }
 
     fn append_options(&self) -> Result<AppendOptions<ChainEvent>, CommitError> {
         match self {
-            Self::Shared(parent) => Ok(AppendOptions::from_record(
+            Self::Frame(parent) => Ok(AppendOptions::from_record(
                 parent.map(DeliveredRecord::record),
             )?),
             Self::Members(parents) => {
@@ -294,8 +291,6 @@ impl StageAppendIntent {
     }
 }
 
-/// Shared commit path for migrated stage-authored outputs (FLOWIP-120b).
-///
 /// Holds borrowed handles for the duration of one commit. An absent handle
 /// (`None`) skips the corresponding step, which is how the effects layer
 /// reproduces its current bare append with only a journal handle.
@@ -321,6 +316,7 @@ pub(crate) struct OutputCommitter<'a> {
     pub backpressure_writer: Option<&'a BackpressureWriter>,
     /// Per-event execution scope for replay-sensitive runtime enrichment.
     pub observer_scope: MiddlewareExecutionScope,
+    pub recovery_unit: Option<&'a ControlSurface>,
 }
 
 struct OwnedOutputCommitter {
@@ -345,6 +341,7 @@ struct OwnedOutputCommitter {
     pub backpressure_writer: Option<BackpressureWriter>,
     /// Per-event execution scope for replay-sensitive runtime enrichment.
     pub observer_scope: MiddlewareExecutionScope,
+    pub recovery_unit: Option<ControlSurface>,
 }
 impl OwnedOutputCommitter {
     fn borrowed(&self) -> OutputCommitter<'_> {
@@ -357,6 +354,7 @@ impl OwnedOutputCommitter {
             output_contract: self.output_contract.as_ref(),
             backpressure_writer: self.backpressure_writer.as_ref(),
             observer_scope: self.observer_scope,
+            recovery_unit: self.recovery_unit.as_ref(),
         }
     }
 }
@@ -372,19 +370,11 @@ impl OutputCommitter<'_> {
             output_contract: self.output_contract.cloned(),
             backpressure_writer: self.backpressure_writer.cloned(),
             observer_scope: self.observer_scope,
+            recovery_unit: self.recovery_unit.cloned(),
         }
     }
 
     /// Commit a fully-constructed event to the data journal.
-    ///
-    /// The event must already carry its content, identity, and any
-    /// effect-provenance or error status its author set. This applies the shared
-    /// commit core in the same order the drain used before Step 1: flow-context
-    /// enrichment, optional per-type counting, runtime-context enrichment,
-    /// journal append and heartbeat tracking. Each step
-    /// is gated on the relevant handle, so an effects-layer committer holding
-    /// only a journal handle performs a bare append, exactly as
-    /// `append_effect_record` did before Step 1.
     pub(crate) async fn commit_prebuilt(
         &self,
         event: ChainEvent,
@@ -641,7 +631,7 @@ impl OutputCommitter<'_> {
                 .commit_atomic_group_inline(
                     &group_id,
                     entries,
-                    GroupParents::Shared(parent.as_ref()),
+                    GroupParents::Frame(parent.as_ref()),
                 )
                 .await
         })
@@ -867,8 +857,33 @@ impl OutputCommitter<'_> {
         event: &ChainEvent,
         options: CommitOptions,
     ) {
-        if let ChainPayload::Execution(ExecutionPayload::Recovery(fact)) = &event.payload {
-            snapshot.accounting.retry.record(fact);
+        if let ChainPayload::Execution(execution) = &event.payload {
+            match execution {
+                ExecutionPayload::Recovery(fact) => {
+                    if let Some(surface) = self.recovery_unit {
+                        ControlAccounting::entry(&mut snapshot.accounting.control_by_unit, surface)
+                            .retry
+                            .record(fact);
+                    }
+                }
+                ExecutionPayload::CircuitBreaker(fact) if event.replay_context.is_some() => {
+                    ControlAccounting::entry(
+                        &mut snapshot.accounting.control_by_unit,
+                        fact.surface(),
+                    )
+                    .circuit_breaker
+                    .record(fact);
+                }
+                ExecutionPayload::RateLimiter(fact) if event.replay_context.is_some() => {
+                    ControlAccounting::entry(
+                        &mut snapshot.accounting.control_by_unit,
+                        fact.surface(),
+                    )
+                    .rate_limiter
+                    .record(fact);
+                }
+                _ => {}
+            }
         }
         if !options.count_output || !event.consumes_data_credit() {
             return;
@@ -917,8 +932,20 @@ impl OutputCommitter<'_> {
 
     fn account_committed(&self, written: &JournalRecord<ChainPayload>, options: CommitOptions) {
         if let Some(instrumentation) = self.instrumentation {
-            if let ChainPayload::Execution(ExecutionPayload::Recovery(fact)) = &written.payload {
-                instrumentation.record_recovery_fact(fact);
+            if let ChainPayload::Execution(execution) = &written.payload {
+                match execution {
+                    ExecutionPayload::Recovery(fact) => {
+                        if let Some(surface) = self.recovery_unit {
+                            instrumentation.record_recovery_fact(surface, fact);
+                        }
+                    }
+                    ExecutionPayload::CircuitBreaker(_) | ExecutionPayload::RateLimiter(_)
+                        if written.envelope.provenance.event.replay_context.is_some() =>
+                    {
+                        instrumentation.record_reproduced_control_fact(execution);
+                    }
+                    _ => {}
+                }
             }
             if options.count_output && written.consumes_data_credit() {
                 let authored_here = self
@@ -1010,6 +1037,7 @@ pub(crate) async fn commit_framework_observability_events(
         output_contract: None,
         backpressure_writer: Some(context.backpressure_writer),
         observer_scope: context.observer_scope,
+        recovery_unit: None,
     };
 
     for event in events {

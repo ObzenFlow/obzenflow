@@ -528,7 +528,7 @@ async fn stale_reservation_after_wait_refused() {
         .rate_limit_each_attempt(rate_limit(1_000.0).burst_capacity(3.0))
         .build()
         .expect("waiting aggregate with a limiter");
-    let (attachment, control, stage_id) = materialized_resilience(factory);
+    let (attachment, records, stage_id) = materialized_resilience(factory);
     let target = identity_at(2);
     let gate = FinalAdmissionTestGate::new(target.first.cursor.clone(), 0);
     attachment
@@ -553,7 +553,7 @@ async fn stale_reservation_after_wait_refused() {
     };
     tokio::time::advance(Duration::from_millis(10)).await;
     gate.wait_until_reached().await;
-    let before = effect_limiter_events(control.as_ref(), stage_id);
+    let before = effect_limiter_events(&records, stage_id);
 
     open_breaker(&boundary, 3).await;
     gate.release();
@@ -572,10 +572,7 @@ async fn stale_reservation_after_wait_refused() {
         EffectBoundaryOutcome::Executed(Ok(_))
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        effect_limiter_events(control.as_ref(), stage_id),
-        before + 2
-    );
+    assert_eq!(effect_limiter_events(&records, stage_id), before + 2);
 }
 
 #[tokio::test(start_paused = true)]
@@ -585,10 +582,10 @@ async fn waiting_call_drop_releases_nothing() {
         .rate_limit_each_attempt(rate_limit(1.0).burst_capacity(1.0))
         .build()
         .expect("waiting aggregate with a limiter");
-    let (attachment, control, stage_id) = materialized_resilience(factory);
+    let (attachment, records, stage_id) = materialized_resilience(factory);
     let boundary = Arc::new(boundary_with_chain(vec![attachment]));
     open_breaker(&boundary, 1).await;
-    let opened_events = effect_limiter_events(control.as_ref(), stage_id);
+    let opened_events = effect_limiter_events(&records, stage_id);
     let waiting = {
         let boundary = boundary.clone();
         tokio::spawn(async move { call(&boundary, 2, ok_execute()).await })
@@ -603,10 +600,7 @@ async fn waiting_call_drop_releases_nothing() {
 
     assert!(probe.succeeded());
     assert_eq!(started.elapsed(), Duration::ZERO);
-    assert_eq!(
-        effect_limiter_events(control.as_ref(), stage_id),
-        opened_events + 1
-    );
+    assert_eq!(effect_limiter_events(&records, stage_id), opened_events + 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -824,7 +818,7 @@ fn invalid_outage_settings_fail_build() {
         let Err(error) = materialize_effect_attachment(
             factory.as_ref(),
             &config,
-            &Arc::new(ControlMiddlewareAggregator::new()),
+            &Arc::new(ControlPolicies::new()),
             EffectGuarantee::ExactlyOnceIdempotent,
         ) else {
             panic!("an outage setting needs a breaker");

@@ -5,7 +5,7 @@
 //! Current reporting values carried by existing journal records. These keys
 //! select replacements, never a sequence of facts to count or replay.
 
-use crate::metrics::ContractMetricEdgeKey;
+use crate::metrics::{ContractMetricEdgeKey, ControlUnit};
 use crate::{StageId, WriterId};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -14,6 +14,7 @@ pub enum MetricsTailKey {
     StageLifecycle(StageId),
     PipelineLifecycle(WriterId),
     PipelineOutcome(WriterId),
-    CircuitBreaker(StageId),
+    CircuitBreaker(ControlUnit),
+    RateLimiterMode(ControlUnit),
     Contract(ContractMetricEdgeKey),
 }

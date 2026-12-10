@@ -65,8 +65,8 @@ where
         Ok(Vec::new())
     }
 
-    /// Configure this journal before publication starts. Handles of the same
-    /// journal share the policy and allowance; other journals are independent.
+    /// Configure this journal before publication starts. All handles of one journal use
+    /// the same policy and allowance. Other journals are independent.
     fn configure(&self, config: JournalConfig) -> Result<(), JournalError> {
         match config.observability {
             ObservabilityPolicy::EveryRecord => Ok(()),

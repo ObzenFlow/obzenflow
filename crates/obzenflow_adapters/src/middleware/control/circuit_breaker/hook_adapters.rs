@@ -3,6 +3,7 @@
 // https://obzenflow.dev
 
 use super::classifier::FailureClassification;
+use super::state::CircuitBreakerStateView;
 use super::state::CircuitState;
 use super::{
     CircuitBreakerMiddleware, CircuitBreakerOpenEvidence, EffectAdmissionEpoch,
@@ -17,10 +18,10 @@ use crate::middleware::{
     PolicyAdmission, SourceAdmission, SourcePolicy, SourcePolicyCtx, SourcePollOutcome,
 };
 use obzenflow_core::event::chain_event::ChainEvent;
+use obzenflow_core::event::observability::ObservationRecorder;
 use obzenflow_core::event::payloads::execution_payload::{
     CircuitBreakerRejectionReason, SourcePollErrorKind,
 };
-use obzenflow_runtime::control_plane::CircuitBreakerStateView;
 use obzenflow_runtime::stages::source::strategies::{
     CompletionContext, CompletionDecision, CompletionGate,
 };
@@ -103,6 +104,10 @@ impl SourcePolicy for CircuitBreakerSourcePolicy {
         "circuit_breaker"
     }
 
+    fn install_observation_recorder(&self, recorder: Arc<dyn ObservationRecorder>) {
+        self.breaker.install_observation_recorder(recorder);
+    }
+
     async fn admit(&self, ctx: &mut SourcePolicyCtx) -> SourceAdmission {
         loop {
             match self.breaker.source_admit() {
@@ -149,19 +154,11 @@ impl SourcePolicy for CircuitBreakerSourcePolicy {
         if let Some(event) = self.breaker.source_settle(source_outcome) {
             ctx.write_control_event(event);
         }
-        self.breaker
-            .maybe_emit_summary(ctx.middleware_context_mut());
+        self.breaker.observe_call(ctx.middleware_context_mut());
     }
 }
 
 /// FLOWIP-115b: source-completion companion for the circuit breaker.
-///
-/// Replaces the old `CircuitBreakerSourceStrategy`, which re-looked-up breaker
-/// state from the control provider as a second acquisition. This gate reads the
-/// same `CircuitBreakerStateView` the source-poll boundary policy published, so
-/// completion and the boundary share one state authority (FLOWIP-115b AC26). It
-/// is read-only and never drives breaker transitions; runtime still owns EOF,
-/// drain, poison semantics, and terminal emission.
 #[derive(Debug)]
 pub(crate) struct CircuitBreakerCompletionGate {
     view: Arc<dyn CircuitBreakerStateView>,
@@ -361,7 +358,10 @@ impl CircuitBreakerMiddleware {
         let is_success = matches!(classification, FailureClassification::Success);
         let counted_as_failure = self.counts_as_failure(classification);
         let contributes_health = is_success || counted_as_failure;
-        if counted_as_failure {
+        if matches!(
+            classification,
+            FailureClassification::TransientFailure | FailureClassification::PermanentFailure
+        ) {
             self.failures_total.fetch_add(1, Ordering::Relaxed);
         } else if is_success {
             self.successes_total.fetch_add(1, Ordering::Relaxed);
@@ -415,7 +415,7 @@ impl CircuitBreakerMiddleware {
                 }
             }
 
-            self.maybe_emit_summary(ctx);
+            self.observe_call(ctx);
             return;
         }
 
@@ -439,8 +439,7 @@ impl CircuitBreakerMiddleware {
             }
         }
 
-        // Check if we should emit a summary
-        self.maybe_emit_summary(ctx);
+        self.observe_call(ctx);
     }
 }
 

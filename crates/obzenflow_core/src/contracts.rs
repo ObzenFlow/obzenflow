@@ -220,7 +220,8 @@ impl ContractReadContext {
     }
 }
 
-/// Shared context used during verification.
+/// `ContractContext` holds the two stages and the two states of a contract edge during
+/// verification.
 #[derive(Debug)]
 pub struct ContractContext<'a> {
     pub upstream_stage: StageId,

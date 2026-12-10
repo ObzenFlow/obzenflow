@@ -2,9 +2,6 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! Append-only teaching presentation. All meaning comes from the shared typed
-//! record; colors, prose and observed-row counts carry no execution authority.
-
 use super::{Error, ViewArgs};
 use obzenflow::journal::read::*;
 use std::collections::BTreeMap;

@@ -2,8 +2,6 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! Shared routing helpers for hosted HTTP surfaces.
-//!
 //! The public managed-surface contract uses `:name` path parameters, while the
 //! infrastructure route trie uses `matchit`'s `{name}` syntax internally.
 

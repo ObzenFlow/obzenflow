@@ -21,9 +21,6 @@
 //!
 //! Module layout follows the Runtime stage supervisors: keep the transition map here,
 //! with cohesive policy in private submodules.
-//! - `model`: lifecycle states, observations, commands and context.
-//! - `settlement`: Runtime stop admission, escalation state and absolute deadlines.
-//! - `transitions`: handlers for the edges registered here, with shared policy helpers.
 //!
 //! Resource handles, pending futures and I/O stay in the application driver.
 //! Re-exported types retain visibility within `managed_lifecycle` only.

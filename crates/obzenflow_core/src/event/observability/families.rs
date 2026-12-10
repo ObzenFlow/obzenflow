@@ -2,8 +2,10 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! Shared family selection for live retention and journal attachment indexing.
+//! This module contains the family selection that live retention and journal attachment
+//! indexing use.
 use super::*;
+use crate::metrics::ControlSurface;
 use crate::StageId;
 use std::borrow::Cow;
 
@@ -31,18 +33,22 @@ impl ObservationFamily {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ObservationSubject {
     None,
-    Effect(String),
+    Unit(ControlSurface),
     Edge { upstream: StageId, reader: StageId },
 }
 
 fn record_family(record: &ObservationRecord) -> ObservationFamily {
     let subject = match record {
-        ObservationRecord::CircuitBreakerSummary { effect_type, .. }
-        | ObservationRecord::RateLimiterActivity { effect_type, .. }
-        | ObservationRecord::RateLimiterUtilisation { effect_type, .. } => effect_type
-            .clone()
-            .map(ObservationSubject::Effect)
-            .unwrap_or(ObservationSubject::None),
+        ObservationRecord::CircuitBreakerMeasurements(CircuitBreakerMeasurements {
+            surface,
+            ..
+        })
+        | ObservationRecord::RateLimiterMeasurements(RateLimiterMeasurements { surface, .. })
+        | ObservationRecord::CircuitBreakerSummary { surface, .. }
+        | ObservationRecord::RateLimiterActivity { surface, .. }
+        | ObservationRecord::RateLimiterUtilisation { surface, .. } => {
+            ObservationSubject::Unit(surface.clone())
+        }
         ObservationRecord::EdgeLiveness {
             upstream, reader, ..
         } => ObservationSubject::Edge {
@@ -124,10 +130,6 @@ fn visit_families(
             event_loops_total,
             event_loops_with_work_total,
             timing,
-            circuit_breaker,
-            rate_limiter,
-            effect_circuit_breakers,
-            effect_rate_limiters,
         } = runtime;
         macro_rules! field {
             ($name:ident) => {
@@ -154,30 +156,6 @@ fn visit_families(
         field!(event_loops_with_work_total);
         let timing = timing.as_ref().filter(|timing| timing.is_valid());
         field!(timing);
-        field!(circuit_breaker);
-        field!(rate_limiter);
-        macro_rules! effects {
-            ($name:ident) => {
-                for effect_measurements in $name {
-                    let key = ObservationFamily {
-                        subject: ObservationSubject::Effect(
-                            effect_measurements.effect_type.clone(),
-                        ),
-                        ..ObservationFamily::new(concat!("runtime.", stringify!($name)))
-                    };
-                    emit!(key, stamp, || {
-                        let mut part = ObservabilityContext::new(stamp);
-                        part.runtime = Some(RuntimeObservability {
-                            $name: vec![effect_measurements.clone()],
-                            ..Default::default()
-                        });
-                        part
-                    });
-                }
-            };
-        }
-        effects!(effect_circuit_breakers);
-        effects!(effect_rate_limiters);
     }
     macro_rules! field {
         ($name:ident) => {
@@ -194,9 +172,10 @@ fn visit_families(
     field!(metrics);
     field!(sli);
     for record in records {
-        emit!(record_family(record), stamp, || {
-            let mut part = ObservabilityContext::new(stamp);
-            part.records.push(record.clone());
+        let record_stamp = record.capture().unwrap_or(stamp);
+        emit!(record_family(record), record_stamp, || {
+            let mut part = ObservabilityContext::new(record_stamp);
+            part.records.push(record.with_capture(None));
             part
         });
     }
@@ -210,11 +189,15 @@ mod tests {
     #[test]
     fn family_keys_separate_effects_edges_and_variants_but_not_measurement_values() {
         let mut keys = HashSet::new();
-        for effect_type in [None, Some("payments".into()), Some("email".into())] {
+        for surface in [
+            ControlSurface::SourcePoll,
+            ControlSurface::Effect("payments".into()),
+            ControlSurface::Effect("email".into()),
+        ] {
             for delayed_events in [0, 10] {
                 let key = record_family(&ObservationRecord::RateLimiterActivity {
                     unit: "stage".into(),
-                    effect_type: effect_type.clone(),
+                    surface: surface.clone(),
                     window_ms: 100,
                     delayed_events,
                     delay_ms_total: 0,
@@ -230,7 +213,7 @@ mod tests {
             assert!(
                 keys.insert(record_family(&ObservationRecord::RateLimiterUtilisation {
                     unit: "stage".into(),
-                    effect_type,
+                    surface,
                     utilization_percent: 0.0,
                     events_in_window: 0,
                     window_size_ms: 100,

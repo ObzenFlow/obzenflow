@@ -384,7 +384,6 @@ impl MergeAction {
                     contract_journal: ctx.data_journal.clone(),
                     config: ContractConfig::default(),
                     reader_stage: Some(ctx.stage_id),
-                    control_plane: ctx.instrumentation.control_plane().clone(),
                     cycle_guard_config: None,
                 };
                 let first_phase = ctx

@@ -14,7 +14,7 @@ use obzenflow_core::event::observability::RuntimeObservability;
 use obzenflow_core::event::observability::*;
 use obzenflow_core::{FlowId, MiddlewareExecutionScope, WriterId};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -27,10 +27,25 @@ struct Key {
     kind: ObservationFamily,
 }
 
+#[derive(Debug, Default)]
+struct CaptureEntry {
+    sequence: AtomicU64,
+    unit_offered: AtomicBool,
+}
+
+fn is_unit_measurement(record: &ObservationRecord) -> bool {
+    matches!(
+        record,
+        ObservationRecord::CircuitBreakerMeasurements(_)
+            | ObservationRecord::RateLimiterMeasurements(_)
+    )
+}
+
 #[derive(Debug, Clone, Default)]
 struct View {
     active_scope: Option<CaptureScope>,
     latest: HashMap<Key, ObservabilityContext>,
+    unit_keys: HashMap<WriterId, Vec<Key>>,
 }
 
 impl View {
@@ -73,7 +88,7 @@ pub struct LatestObservationMap {
 #[derive(Debug, Default)]
 pub struct ObservationRegistry {
     latest: LatestObservationMap,
-    capture_sequences: Mutex<HashMap<(CaptureScope, WriterId), Arc<AtomicU64>>>,
+    capture_sequences: Mutex<HashMap<(CaptureScope, WriterId), Arc<CaptureEntry>>>,
     stages: Mutex<HashMap<WriterId, Weak<super::instrumentation::StageInstrumentation>>>,
 }
 
@@ -137,20 +152,16 @@ impl ObservationRegistry {
         observer: WriterId,
         execution: RuntimeExecution,
     ) -> ObservationOwner {
-        let sequence = self
-            .capture_sequences
-            .lock()
-            .ok()
-            .and_then(|mut sequences| {
-                if !sequences.contains_key(&(scope, observer)) && sequences.len() >= MAX_OWNERS {
-                    return None;
-                }
-                Some(sequences.entry((scope, observer)).or_default().clone())
-            });
+        let entry = self.capture_sequences.lock().ok().and_then(|mut entries| {
+            if !entries.contains_key(&(scope, observer)) && entries.len() >= MAX_OWNERS {
+                return None;
+            }
+            Some(entries.entry((scope, observer)).or_default().clone())
+        });
         ObservationOwner {
             scope,
             observer,
-            sequence,
+            entry,
             registry: self.clone(),
             execution,
         }
@@ -213,6 +224,31 @@ impl LatestObservationMap {
         }))
     }
 
+    pub(crate) fn unit_measurements(
+        &self,
+        observer: WriterId,
+        scope: CaptureScope,
+        records: &mut Vec<ObservationRecord>,
+    ) {
+        let Ok(view) = self.view.try_lock() else {
+            return;
+        };
+        let Some(keys) = view.unit_keys.get(&observer) else {
+            return;
+        };
+        records.extend(
+            keys.iter()
+                .filter_map(|key| view.latest.get(key))
+                .filter(|packet| packet.capture.capture_scope == scope)
+                .flat_map(|packet| {
+                    packet
+                        .records
+                        .iter()
+                        .map(|record| record.with_capture(Some(packet.capture)))
+                }),
+        );
+    }
+
     /// An independent copy of the retained values and active scope.
     pub fn retained_copy(&self) -> Self {
         let view = self
@@ -269,7 +305,8 @@ impl LatestObservationMap {
             if !view.can_replace(&key, packet.capture, recorded) {
                 continue;
             }
-            if !view.latest.contains_key(&key) && view.latest.len() >= MAX_KEYS {
+            let first = !view.latest.contains_key(&key);
+            if first && view.latest.len() >= MAX_KEYS {
                 self.drop_sample();
                 capacity_dropped = true;
                 continue;
@@ -278,6 +315,13 @@ impl LatestObservationMap {
                 selected.push(packet.clone());
             }
             retained = true;
+            if first && matches!(packet.records.as_slice(), [record] if is_unit_measurement(record))
+            {
+                view.unit_keys
+                    .entry(key.observer)
+                    .or_default()
+                    .push(key.clone());
+            }
             view.latest.insert(key, packet);
         }
         if !retained && capacity_dropped {
@@ -332,7 +376,7 @@ impl ObservationSource for LatestObservationMap {
 pub struct ObservationOwner {
     scope: CaptureScope,
     observer: WriterId,
-    sequence: Option<Arc<AtomicU64>>,
+    entry: Option<Arc<CaptureEntry>>,
     registry: Arc<ObservationRegistry>,
     execution: RuntimeExecution,
 }
@@ -369,8 +413,9 @@ impl ObservationOwner {
 
     fn allocate_capture(&self, reason: CaptureReason) -> Option<ObservabilityContext> {
         let sequence = self
-            .sequence
+            .entry
             .as_ref()?
+            .sequence
             .try_update(
                 Ordering::Relaxed,
                 Ordering::Relaxed,
@@ -393,6 +438,18 @@ impl ObservationOwner {
     pub fn offer(&self, packet: ObservabilityContext) {
         self.registry.offer(packet);
     }
+
+    pub(crate) fn attach_unit_measurements(&self, packet: &mut ObservabilityContext) {
+        if self
+            .entry
+            .as_ref()
+            .is_some_and(|entry| entry.unit_offered.load(Ordering::Relaxed))
+        {
+            self.registry
+                .latest
+                .unit_measurements(self.observer, self.scope, &mut packet.records);
+        }
+    }
 }
 
 impl ObservationRecorder for ObservationOwner {
@@ -401,6 +458,11 @@ impl ObservationRecorder for ObservationOwner {
     }
     fn observe_with_reason(&self, record: ObservationRecord, reason: CaptureReason) {
         if let Some(mut packet) = self.capture(reason) {
+            if let Some(entry) = self.entry.as_ref().filter(|entry| {
+                is_unit_measurement(&record) && !entry.unit_offered.load(Ordering::Relaxed)
+            }) {
+                entry.unit_offered.store(true, Ordering::Relaxed);
+            }
             packet.records.push(record);
             self.offer(packet);
         }
@@ -446,6 +508,111 @@ mod tests {
             ..Default::default()
         });
         packet
+    }
+
+    fn limiter_record(effect_type: &str) -> ObservationRecord {
+        ObservationRecord::RateLimiterMeasurements(RateLimiterMeasurements {
+            unit: "stage".into(),
+            surface: obzenflow_core::metrics::ControlSurface::of_call(
+                obzenflow_core::event::context::StageType::Transform,
+                &effect_type.into(),
+            ),
+            capture: None,
+            events_total: 1,
+            delayed_total: 0,
+            tokens_consumed_total: 1.0,
+            delay_seconds_total: 0.0,
+            bucket_tokens: 1.0,
+            bucket_capacity: 2.0,
+            utilization: 0.5,
+        })
+    }
+
+    fn bound_stage(execution: &RuntimeExecution, flow_id: FlowId) -> Arc<StageInstrumentation> {
+        let instrumentation = Arc::new(StageInstrumentation::new());
+        instrumentation.bind_observations(flow_id, StageId::new().into(), execution);
+        instrumentation
+    }
+
+    #[test]
+    fn capture_many_units_offers_runtime() {
+        let execution = RuntimeExecution::new(RuntimeMode::Live, None);
+        let stage = bound_stage(&execution, FlowId::new());
+        let recorder = stage.observation_recorder();
+        for unit in 0..128 {
+            recorder.observe(limiter_record(&format!("effect.{unit}")));
+        }
+
+        let captured = stage.capture_for_record().expect("the stage captures");
+
+        let offered = execution
+            .observations()
+            .snapshot()
+            .into_iter()
+            .find(|latest| {
+                latest
+                    .runtime
+                    .as_ref()
+                    .is_some_and(|runtime| runtime.in_flight.is_some())
+            })
+            .expect("the map keeps the runtime family of the capture");
+        assert_eq!(offered.capture, captured.capture);
+        assert_eq!(captured.records.len(), 128);
+    }
+
+    #[test]
+    fn attachment_foreign_units_ignored() {
+        let execution = RuntimeExecution::new(RuntimeMode::Live, None);
+        let flow_id = FlowId::new();
+        let stages: Vec<_> = (0..60).map(|_| bound_stage(&execution, flow_id)).collect();
+        let (two_units, one_unit, no_unit) = (&stages[0], &stages[1], &stages[2]);
+        two_units
+            .observation_recorder()
+            .observe(limiter_record("notify.email"));
+        two_units
+            .observation_recorder()
+            .observe(limiter_record("notify.sms"));
+        one_unit
+            .observation_recorder()
+            .observe(limiter_record("notify.email"));
+        let observer = two_units
+            .capture_observability(CaptureReason::Periodic)
+            .expect("the stage captures")
+            .capture
+            .observer;
+        let mut restored = ObservabilityContext::new(CaptureStamp {
+            capture_scope: CaptureScope {
+                flow_id: FlowId::new(),
+                resume_generation: ReaderGeneration(0),
+            },
+            observer,
+            capture_seq: CaptureSeq(1),
+            capture_reason: CaptureReason::Record,
+            observed_at_ms: 1,
+        });
+        restored.records.push(limiter_record("notify.restored"));
+        execution.observations().latest().offer_recorded(&restored);
+
+        let attached = two_units.capture_for_record().expect("the stage captures");
+
+        let surfaces: Vec<_> = attached
+            .records
+            .iter()
+            .map(|record| match record {
+                ObservationRecord::RateLimiterMeasurements(measured) => {
+                    let capture = measured
+                        .capture
+                        .expect("an attached record keeps its stamp");
+                    assert_eq!(capture.observer, observer);
+                    assert_ne!(capture.capture_seq, attached.capture.capture_seq);
+                    measured.surface.effect_type_label().to_owned()
+                }
+                other => panic!("unexpected record {other:?}"),
+            })
+            .collect();
+        assert_eq!(surfaces, ["notify.email", "notify.sms"]);
+        let none = no_unit.capture_for_record().expect("the stage captures");
+        assert!(none.records.is_empty());
     }
 
     #[test]
@@ -601,7 +768,7 @@ mod tests {
     }
 
     #[test]
-    fn owners_share_sequence_across_helper_recreation_and_drop_on_contention() {
+    fn recreated_capture_owner_continues_sequence() {
         let execution = RuntimeExecution::new(RuntimeMode::Live, None);
         let observations = execution.observations();
         let scope = CaptureScope {

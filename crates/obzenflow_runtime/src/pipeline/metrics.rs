@@ -9,7 +9,7 @@ use crate::id_conversions::StageIdExt;
 use crate::supervised_base::BuilderError;
 use obzenflow_core::metrics::FlowLifecycleMetricsSnapshot;
 use obzenflow_core::{StageId, StageKey};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 pub(super) async fn prepare_metrics(
     context: &PipelineContext,
@@ -59,23 +59,76 @@ pub(super) async fn prepare_metrics(
             .with_stage_metadata(metadata)
             .with_composite_boundaries(composite_boundaries_from_topology(&context.topology))
             .with_observation_export_interval(context.observation_export_interval)
-            .with_retry_stages(retry_stages(&context.topology))
+            .with_control_units(control_units(&context.topology))
             .with_composite_members(composite_members(&context.topology));
     builder.prepare().await.map(Some)
 }
 
-pub(crate) fn retry_stages(topology: &obzenflow_topology::Topology) -> Vec<StageId> {
-    topology
-        .stages()
-        .filter(|info| {
-            info.middleware.as_ref().is_some_and(|middleware| {
-                middleware.attachments.iter().any(|attachment| {
-                    attachment.family() == obzenflow_topology::MiddlewareFamily::Retry
-                })
-            })
-        })
-        .map(|info| StageId::from_topology_id(info.id))
-        .collect()
+pub(crate) fn control_units(
+    topology: &obzenflow_topology::Topology,
+) -> crate::metrics::control_fold::SeededUnits {
+    use obzenflow_core::event::EffectType;
+    use obzenflow_core::metrics::{ControlSurface, ControlUnit, ControlUnitOwner};
+    use obzenflow_topology::{MiddlewareFamily, MiddlewareOperation};
+    let members = composite_members(topology);
+    let mut units = crate::metrics::control_fold::SeededUnits::default();
+    let mut callers: HashMap<ControlUnit, BTreeSet<StageId>> = HashMap::new();
+    for info in topology.stages() {
+        let Some(middleware) = info.middleware.as_ref() else {
+            continue;
+        };
+        let stage = StageId::from_topology_id(info.id);
+        let owner = members
+            .get(&stage)
+            .map_or(ControlUnitOwner::Stage(stage), |composite| {
+                ControlUnitOwner::Composite(composite.clone())
+            });
+        for attachment in &middleware.attachments {
+            let surface = match &attachment.operation {
+                MiddlewareOperation::SourcePoll => ControlSurface::SourcePoll,
+                MiddlewareOperation::Ingress => ControlSurface::Ingress,
+                MiddlewareOperation::Effect { effect_type } => ControlSurface::of_call(
+                    core_stage_type(info.stage_type),
+                    &EffectType::new(effect_type.as_str()),
+                ),
+                MiddlewareOperation::SinkDelivery
+                | MiddlewareOperation::Handler
+                | MiddlewareOperation::Stateful
+                | MiddlewareOperation::Join
+                | MiddlewareOperation::Lifecycle => continue,
+            };
+            let family = match attachment.family() {
+                MiddlewareFamily::CircuitBreaker => &mut units.breakers,
+                MiddlewareFamily::RateLimiter => &mut units.limiters,
+                MiddlewareFamily::Retry => &mut units.retries,
+                _ => continue,
+            };
+            let unit = ControlUnit::new(owner.clone(), surface);
+            callers.entry(unit.clone()).or_default().insert(stage);
+            family.insert(unit);
+        }
+    }
+    units.several_callers = callers
+        .into_iter()
+        .filter(|(_, stages)| stages.len() > 1)
+        .map(|(unit, _)| unit)
+        .collect();
+    units
+}
+
+fn core_stage_type(
+    stage_type: obzenflow_topology::StageType,
+) -> obzenflow_core::event::context::StageType {
+    use obzenflow_core::event::context::StageType as CoreStageType;
+    match stage_type {
+        obzenflow_topology::StageType::FiniteSource => CoreStageType::FiniteSource,
+        obzenflow_topology::StageType::InfiniteSource => CoreStageType::InfiniteSource,
+        obzenflow_topology::StageType::Transform => CoreStageType::Transform,
+        obzenflow_topology::StageType::Sink => CoreStageType::Sink,
+        obzenflow_topology::StageType::Stateful => CoreStageType::Stateful,
+        obzenflow_topology::StageType::Join => CoreStageType::Join,
+        obzenflow_topology::StageType::Merge => CoreStageType::Merge,
+    }
 }
 
 pub(crate) fn composite_members(
@@ -109,18 +162,7 @@ pub(crate) fn compute_flow_lifecycle_metrics(
 
         // Look up stage info to determine semantic type
         if let Some(stage_info) = context.topology.stages().find(|s| s.id == topo_stage_id) {
-            // Map topology StageType to core StageType (they share the same shape)
-            let core_type = match stage_info.stage_type {
-                obzenflow_topology::StageType::FiniteSource => CoreStageType::FiniteSource,
-                obzenflow_topology::StageType::InfiniteSource => CoreStageType::InfiniteSource,
-                obzenflow_topology::StageType::Transform => CoreStageType::Transform,
-                obzenflow_topology::StageType::Sink => CoreStageType::Sink,
-                obzenflow_topology::StageType::Stateful => CoreStageType::Stateful,
-                obzenflow_topology::StageType::Join => CoreStageType::Join,
-                obzenflow_topology::StageType::Merge => CoreStageType::Merge,
-            };
-
-            match core_type {
+            match core_stage_type(stage_info.stage_type) {
                 CoreStageType::FiniteSource | CoreStageType::InfiniteSource => {
                     events_in_total =
                         events_in_total.saturating_add(snapshot.events_processed_total);

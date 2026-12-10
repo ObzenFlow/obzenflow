@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-use super::layout::{DefaultValue, DefinitionKind, Kind, Layout, NAMES};
+use super::layout::{DefaultValue, DefinitionKind, Kind, Layout, RecordKind, NAMES};
 use super::primitives::{bytes, text, unsigned, Cursor};
 use super::{invalid, Result};
 use serde_json::{Map, Value};
@@ -174,6 +174,11 @@ pub(super) fn write(
                 }
             }
         }
+        Kind::Record => {
+            let kind = RecordKind::from_tag(value.get("observation_type").and_then(Value::as_str));
+            out.push(kind as u8);
+            write(kind.body(), value, out, definitions)?;
+        }
         Kind::List(element) => {
             let values = value.as_array().ok_or_else(|| invalid("expected list"))?;
             unsigned(values.len() as u64, out);
@@ -288,6 +293,11 @@ pub(super) fn read(
                 object.insert(field.name.into(), value);
             }
             Value::Object(object)
+        }
+        Kind::Record => {
+            let kind = RecordKind::from_byte(input.byte()?)
+                .ok_or_else(|| invalid("unknown record kind"))?;
+            read(kind.body(), input, definitions)?
         }
         Kind::List(element) => {
             let length = bounded_count(input)?;

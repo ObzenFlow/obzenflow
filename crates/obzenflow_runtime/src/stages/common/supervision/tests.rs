@@ -855,6 +855,7 @@ async fn missing_or_saturated_observations_do_not_gate_fact_commit_or_terminal_a
             output_contract: None,
             backpressure_writer: None,
             observer_scope: MiddlewareExecutionScope::LiveHandler,
+            recovery_unit: None,
         };
         let written = tokio::time::timeout(
             Duration::from_secs(1),
@@ -907,6 +908,7 @@ async fn the_data_journal_refuses_an_error_marked_row_under_any_commit_options()
         output_contract: None,
         backpressure_writer: None,
         observer_scope: MiddlewareExecutionScope::LiveHandler,
+        recovery_unit: None,
     };
     let rejected = ChainEventFactory::data_event(
         stage.into(),
@@ -1146,12 +1148,14 @@ async fn atomic_group_accounts_every_member_in_its_owned_history() {
                     output_contract: None,
                     backpressure_writer: Some(&stage_writer),
                     observer_scope: MiddlewareExecutionScope::LiveHandler,
+                    recovery_unit: None,
                 };
                 let mut entries = vec![AtomicCommitEntry {
                     event: ChainEventFactory::execution_event(
                         stage.into(),
                         ExecutionPayload::CircuitBreaker(CircuitBreakerFact::Closed {
                             unit: "stage".into(),
+                            surface: obzenflow_core::metrics::ControlSurface::SourcePoll,
                             success_count: 1,
                             recovery_duration_ms: 1,
                         }),
@@ -1283,6 +1287,10 @@ async fn recovery_group_commit_carries_cumulative_counts() {
     use obzenflow_core::event::payloads::execution_payload::RetryStopReason;
     use obzenflow_core::event::provenance::RetryCallOutcome;
 
+    let unit = obzenflow_core::metrics::ControlSurface::of_call(
+        obzenflow_core::event::context::StageType::Transform,
+        &"payment.authorize".into(),
+    );
     for scope in [
         MiddlewareExecutionScope::LiveEffectBoundary,
         MiddlewareExecutionScope::StrictReplayHandler,
@@ -1303,6 +1311,7 @@ async fn recovery_group_commit_carries_cumulative_counts() {
             output_contract: None,
             backpressure_writer: None,
             observer_scope: scope,
+            recovery_unit: Some(&unit),
         };
         committer
             .commit_atomic_group("retry-progress", retry_group(stage), None)
@@ -1310,7 +1319,17 @@ async fn recovery_group_commit_carries_cumulative_counts() {
             .unwrap();
 
         let rows = journal.appended();
-        let retry = |row: &ChainEvent| row.runtime.as_ref().unwrap().accounting.retry.clone();
+        let retry = |row: &ChainEvent| {
+            row.runtime
+                .as_ref()
+                .unwrap()
+                .accounting
+                .control_by_unit
+                .iter()
+                .find(|entry| entry.surface == unit)
+                .map(|counts| counts.retry.clone())
+                .unwrap_or_default()
+        };
         assert_eq!(
             rows.iter()
                 .map(|row| retry(row).scheduled_total)
@@ -1324,7 +1343,16 @@ async fn recovery_group_commit_carries_cumulative_counts() {
             1
         );
         assert_eq!(whole.backoff_ms_total, 500);
-        assert_eq!(instrumentation.snapshot().accounting.retry, whole);
+        assert_eq!(
+            instrumentation
+                .snapshot()
+                .accounting
+                .control_by_unit
+                .iter()
+                .find(|entry| entry.surface == unit)
+                .map(|counts| counts.retry.clone()),
+            Some(whole)
+        );
     }
 }
 
@@ -1336,6 +1364,10 @@ async fn failed_recovery_append_counts_nothing() {
     let journal: Arc<dyn Journal<ChainEvent>> =
         Arc::new(NoopJournal::<ChainEvent>::new(JournalOwner::stage(stage)));
     let instrumentation = Arc::new(StageInstrumentation::new());
+    let unit = obzenflow_core::metrics::ControlSurface::of_call(
+        obzenflow_core::event::context::StageType::Transform,
+        &"payment.authorize".into(),
+    );
     let committer = OutputCommitter {
         data_journal: &journal,
         flow_context: None,
@@ -1344,12 +1376,17 @@ async fn failed_recovery_append_counts_nothing() {
         output_contract: None,
         backpressure_writer: None,
         observer_scope: MiddlewareExecutionScope::LiveEffectBoundary,
+        recovery_unit: Some(&unit),
     };
     committer
         .commit_atomic_group("retry-progress", retry_group(stage), None)
         .await
         .expect_err("this journal refuses a multi-row group");
-    assert!(instrumentation.snapshot().accounting.retry.is_empty());
+    assert!(instrumentation
+        .snapshot()
+        .accounting
+        .control_by_unit
+        .is_empty());
 }
 
 #[tokio::test]

@@ -5,9 +5,7 @@
 //! JSON payloads and event names for Studio's `/api/flow/events` stream.
 
 use super::contracts::ContractBoundaryAlias;
-use obzenflow_core::event::observability::{
-    CaptureStamp, CircuitBreakerMeasurements, EdgeLivenessState, RateLimiterMeasurements,
-};
+use obzenflow_core::event::observability::{CaptureStamp, EdgeLivenessState};
 use obzenflow_core::event::payloads::execution_payload::{
     CircuitBreakerOpenTrigger, StageLifecycleFact,
 };
@@ -22,7 +20,7 @@ use obzenflow_core::event::{
     CommandDiscardDisposition, PipelineLifecycleEvent, ReplayLifecycleEvent,
 };
 use obzenflow_core::journal::{ArchiveStatus, StatusDerivation};
-use obzenflow_core::metrics::FlowLifecycleMetricsSnapshot;
+use obzenflow_core::metrics::{ControlSurface, FlowLifecycleMetricsSnapshot};
 use obzenflow_core::{web::SseFrame, EventId, StageId, StageKey};
 use serde::{Serialize, Serializer};
 use std::path::PathBuf;
@@ -92,6 +90,8 @@ pub(super) enum StudioMessage<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         stage_name: Option<&'a str>,
         unit: &'a str,
+        #[serde(flatten)]
+        surface: &'a ControlSurface,
         #[serde(skip_serializing_if = "Option::is_none")]
         flow_id: Option<&'a str>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -436,12 +436,6 @@ pub(super) enum CircuitBreakerUpdate<'a> {
         state_to: &'static str,
         context: CircuitTransition<'a>,
     },
-    Summary {
-        summary: CircuitSummary,
-    },
-    Measurements {
-        measurements: CircuitBreakerMeasurements,
-    },
 }
 
 #[derive(Serialize)]
@@ -473,57 +467,17 @@ pub(super) enum CircuitTransition<'a> {
 }
 
 #[derive(Serialize)]
-pub(super) struct CircuitSummary {
-    pub window_duration_s: u64,
-    #[serde(flatten)]
-    pub totals: CircuitTotals,
-}
-
-#[derive(Clone, Default, Serialize)]
-pub(super) struct CircuitTotals {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub requests_processed: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub requests_rejected: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub consecutive_failures: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub rejection_rate: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub successes_total: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub failures_total: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub opened_total: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub time_in_closed_s: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub time_in_open_s: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub time_in_half_open_s: Option<f64>,
-}
-
-#[derive(Serialize)]
 #[serde(tag = "event_type", rename_all = "snake_case")]
 pub(super) enum RateLimiterUpdate<'a> {
-    ActivityPulse {
-        window_ms: u64,
-        delayed_events: u64,
-        delay_ms_total: u64,
-        delay_ms_max: u64,
-        limit_rate: f64,
-    },
     ModeChange {
         mode_from: &'a str,
         mode_to: &'a str,
         limit_rate: f64,
     },
-    WindowUtilization {
-        #[serde(flatten)]
-        window: RateLimiterWindow,
-    },
-    Measurements {
-        measurements: RateLimiterMeasurements,
+    WaitStarted {
+        delay_ms: u64,
+        current_rate: f64,
+        limit_rate: f64,
     },
 }
 
@@ -547,16 +501,6 @@ pub(super) struct BackpressureContext {
     pub limiting_downstream_stage_id: Option<String>,
 }
 
-#[derive(Clone, Default, Serialize)]
-pub(super) struct RateLimiterWindow {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub utilization_pct: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub events_in_window: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub window_size_ms: Option<u64>,
-}
-
 #[derive(Serialize)]
 pub(super) struct MiddlewareSnapshot<'a> {
     pub timestamp_ms: u64,
@@ -577,6 +521,8 @@ pub(super) struct StageMiddlewareSnapshot<'a> {
     pub stage_name: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
+    #[serde(flatten)]
+    pub surface: ControlSurface,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub circuit_breaker: Option<&'a CircuitBreakerSnapshot>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -591,10 +537,6 @@ pub(super) struct CircuitBreakerSnapshot {
     pub revision: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state_updated_at_ms: Option<u64>,
-    #[serde(flatten, skip_serializing_if = "Option::is_none")]
-    pub totals: Option<CircuitTotals>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub totals_observed_at_ms: Option<u64>,
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -605,10 +547,6 @@ pub(super) struct RateLimiterSnapshot {
     pub revision: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state_updated_at_ms: Option<u64>,
-    #[serde(flatten, skip_serializing_if = "Option::is_none")]
-    pub window: Option<RateLimiterWindow>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub window_observed_at_ms: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]

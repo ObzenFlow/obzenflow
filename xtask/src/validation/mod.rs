@@ -341,7 +341,7 @@ fn run_native_with_preparation(
                 .filter(|lane| !options.lanes.contains(lane))
                 .filter_map(|lane| match lane.build_directory(root, None) {
                     BuildDirectory::Lane(path) => Some(path),
-                    BuildDirectory::Shared(_) | BuildDirectory::Configured(_) => None,
+                    BuildDirectory::Workspace(_) | BuildDirectory::Configured(_) => None,
                 })
                 .collect();
             disk::trim(

@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! Shared constants for metrics collection across the system
+//! This module contains the constants that metrics collection uses.
 
 /// Histogram configuration for processing time measurements
 pub mod histogram {

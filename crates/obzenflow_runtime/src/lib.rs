@@ -13,7 +13,6 @@ pub mod bootstrap;
 pub(crate) mod classified_de;
 pub mod commands;
 pub mod contracts;
-pub mod control_plane;
 pub mod effects;
 pub mod errors;
 pub mod events;

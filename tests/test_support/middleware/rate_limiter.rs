@@ -55,14 +55,18 @@ async fn rate_limiter_delayed_total_from_runtime_context(
     loop {
         match reader.next().await {
             Ok(Some(envelope)) => {
-                if let Some(limiter) = envelope
+                let attached = envelope
                     .envelope
                     .observability
-                    .as_ref()
-                    .and_then(|packet| packet.runtime.as_ref())
-                    .and_then(|runtime| runtime.rate_limiter.as_ref())
-                {
-                    delayed_total = delayed_total.max(limiter.delayed_total);
+                    .iter()
+                    .flat_map(|packet| packet.records.iter());
+                for record in attached {
+                    if let obzenflow_core::event::observability::ObservationRecord::RateLimiterMeasurements(
+                        limiter,
+                    ) = record
+                    {
+                        delayed_total = delayed_total.max(limiter.delayed_total);
+                    }
                 }
             }
             Ok(None) => return Ok(delayed_total),
@@ -839,9 +843,6 @@ async fn rate_limiter_join_stage_rejects_rate_limit_middleware() -> Result<()> {
     Ok(())
 }
 
-/// FLOWIP-115d (AC51/AC52): a built-in rate limiter on a pure-sync transform
-/// fails the build. The transform shell has no live I/O to pace, so the shared
-/// FLOWIP-120c H1 guard rejects it and names the legitimate destinations.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rate_limiter_transform_stage_rejects_rate_limit_middleware() -> Result<()> {
     let (sink, _count) = counting_sink::<RateLimiterTestEvent>();

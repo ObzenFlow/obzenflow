@@ -9,6 +9,7 @@
 
 #[doc(hidden)]
 pub mod composite;
+pub mod control_unit;
 pub mod observer;
 pub mod percentile;
 pub mod primitives;
@@ -27,12 +28,13 @@ pub use composite::{
     BoundaryMetricsView, CompositeBoundary, CompositeBoundaryEdge, CompositeBoundaryPort,
     CompositeDurationAccumulator,
 };
+pub use control_unit::{ControlSurface, ControlUnit, ControlUnitOwner};
 pub use percentile::{Percentile, PercentileExt};
 pub use primitives::{Counter, Gauge, Histogram};
 pub use snapshot_exporter::MetricsSnapshotExporter;
 pub use snapshots::{
     AiChunkingMetricsSnapshot, AppMetricsSnapshot, ContractMetricEdgeKey, ContractMetricResultKey,
-    ContractMetricViolationKey, ContractMetricsSnapshot, ContractViolationCauseLabel, ControlUnit,
+    ContractMetricViolationKey, ContractMetricsSnapshot, ContractViolationCauseLabel,
     FlowLifecycleMetricsSnapshot, FlowMetricsSnapshot, HistogramSnapshot, InfraMetricsSnapshot,
     JournalMetricsSnapshot, JournalReaderPosition, JournalWriteHealth, StageInfraMetrics,
     StageMetadata, StageMetricsSnapshot,

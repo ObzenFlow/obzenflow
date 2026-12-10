@@ -367,9 +367,6 @@ impl TestSession {
     }
 }
 
-/// The shared xtask target is independent of the following service proofs.
-/// Preserve its rejected command while retaining the established stop boundary
-/// among the resource-mutating PostgreSQL targets themselves.
 fn run_selected_targets(
     mut execute: impl FnMut(usize, &CommandSpec) -> Result<ExitStatus>,
 ) -> Result<()> {

@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 
 /// Authentication policy for ObzenFlow-managed HTTP surfaces.
 ///
-/// This is intentionally narrow and oriented around private-network deployments
-/// and webhook-style shared-secret patterns.
+/// This policy is for private-network deployments and for webhook patterns with a secret key
+/// that both sides hold.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AuthPolicy {
     /// No authentication is required.
@@ -25,7 +25,6 @@ pub enum AuthPolicy {
     },
     /// HMAC-SHA256 signature over request content for webhook-style integrity.
     HmacSha256 {
-        /// Environment variable containing the shared secret.
         secret_env: String,
         /// Header containing the signature value.
         signature_header: String,

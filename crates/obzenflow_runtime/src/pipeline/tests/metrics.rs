@@ -51,10 +51,12 @@ impl MetricsSnapshotExporter for RecordingSnapshots {
 }
 
 #[test]
-fn topology_retry_attachment_seeds_stage() {
+fn retry_attachment_topology_seeds_unit() {
+    use crate::metrics::control_fold::SeededUnits;
     use crate::metrics::MetricsStore;
-    use crate::pipeline::metrics::retry_stages;
+    use crate::pipeline::metrics::control_units;
     use obzenflow_core::event::provenance::RetryAccounting;
+    use obzenflow_core::metrics::{ControlSurface, ControlUnit, ControlUnitOwner};
     use obzenflow_topology::{
         MiddlewareAttachmentInfo, MiddlewareAttachmentKey, MiddlewareAuthoredSite,
         MiddlewareDetailsInfo, MiddlewareInfo, MiddlewareOperation,
@@ -100,15 +102,103 @@ fn topology_retry_attachment_seeds_stage() {
         .map(|id| StageId::from_topology_id(*id))
         .collect();
 
+    let unit = |stage: StageId| {
+        ControlUnit::new(
+            ControlUnitOwner::Stage(stage),
+            ControlSurface::of_call(StageType::Transform, &"payment.authorize".into()),
+        )
+    };
+    let units = control_units(&topology);
+    assert_eq!(
+        units,
+        SeededUnits {
+            breakers: [unit(stages[1])].into(),
+            limiters: Default::default(),
+            retries: [unit(stages[0])].into(),
+            several_callers: Default::default(),
+        }
+    );
+
     let mut store = MetricsStore::default();
-    store.seed_retry_stages(retry_stages(&topology));
+    store.seed_control_units(units);
+    assert_eq!(
+        store.retry_by_unit(&store.control_counts_by_unit()),
+        HashMap::from([(unit(stages[0]), RetryAccounting::default())])
+    );
+}
+
+#[test]
+fn control_units_counts_calling_stages() {
+    use crate::pipeline::metrics::control_units;
+    use obzenflow_core::metrics::{ControlSurface, ControlUnit, ControlUnitOwner};
+    use obzenflow_topology::{
+        MiddlewareAttachmentInfo, MiddlewareAttachmentKey, MiddlewareAuthoredSite,
+        MiddlewareDetailsInfo, MiddlewareInfo, MiddlewareOperation, StageSubgraphMembership,
+    };
+
+    let policies = |stage: u8, effect_type: &str| {
+        MiddlewareInfo::try_new(
+            [
+                (
+                    stage,
+                    MiddlewareDetailsInfo::CircuitBreaker(Default::default()),
+                ),
+                (
+                    stage + 100,
+                    MiddlewareDetailsInfo::Retry(Default::default()),
+                ),
+            ]
+            .into_iter()
+            .map(|(key, details)| MiddlewareAttachmentInfo {
+                key: MiddlewareAttachmentKey::from_bytes([key; 16]),
+                label: effect_type.into(),
+                authored_site: MiddlewareAuthoredSite::Effect {
+                    effect_type: effect_type.into(),
+                },
+                operation: MiddlewareOperation::Effect {
+                    effect_type: effect_type.into(),
+                },
+                details,
+            })
+            .collect(),
+        )
+        .unwrap()
+    };
+    let member = |id, name: &str, binding: &str, role: &str| {
+        StageInfo::new(id, name, TopologyStageType::Transform).with_subgraph(
+            StageSubgraphMembership::new(binding, "ai", binding, role, 0, false, false),
+        )
+    };
+    let chat = "obzenflow.ai.chat_completion";
+    let ids: Vec<_> = (1_u128..=5)
+        .map(|value| obzenflow_topology::StageId::from_bytes(value.to_be_bytes()))
+        .collect();
+    let topology = Topology::new_unvalidated(
+        vec![
+            StageInfo::new(ids[0], "authorize_payment", TopologyStageType::Transform)
+                .with_middleware(policies(1, "payment.authorize")),
+            member(ids[1], "digest__map", "digest", "map").with_middleware(policies(2, chat)),
+            member(ids[2], "digest__reduce", "digest", "reduce").with_middleware(policies(3, chat)),
+            member(ids[3], "summary__chunk", "summary", "chunk"),
+            member(ids[4], "summary__map", "summary", "map").with_middleware(policies(5, chat)),
+        ],
+        vec![
+            DirectedEdge::new(ids[3], ids[4], EdgeKind::Forward),
+            DirectedEdge::new(ids[4], ids[1], EdgeKind::Forward),
+            DirectedEdge::new(ids[1], ids[2], EdgeKind::Forward),
+            DirectedEdge::new(ids[2], ids[0], EdgeKind::Forward),
+        ],
+    )
+    .unwrap();
 
     assert_eq!(
-        store.stage_metrics[&stages[0]].retry,
-        Some(RetryAccounting::default())
+        control_units(&topology).several_callers,
+        [ControlUnit::new(
+            ControlUnitOwner::Composite("digest".into()),
+            ControlSurface::of_call(StageType::Transform, &chat.into()),
+        )]
+        .into()
     );
-    assert!(!store.stage_metrics.contains_key(&stages[1]));
-    assert!(!store.stage_metrics.contains_key(&stages[2]));
 }
 
 #[test]
@@ -116,8 +206,8 @@ fn composite_member_retries_sum_into_unit() {
     use crate::metrics::MetricsStore;
     use crate::pipeline::metrics::composite_members;
     use obzenflow_core::event::payloads::execution_payload::RetryStopReason;
-    use obzenflow_core::event::provenance::{RetryAccounting, RetryCallOutcome};
-    use obzenflow_core::metrics::ControlUnit;
+    use obzenflow_core::event::provenance::{ControlAccounting, RetryAccounting, RetryCallOutcome};
+    use obzenflow_core::metrics::{ControlSurface, ControlUnit, ControlUnitOwner};
     use obzenflow_topology::StageSubgraphMembership;
 
     let ids: Vec<_> = (1_u128..=3)
@@ -160,19 +250,29 @@ fn composite_member_retries_sum_into_unit() {
         composite_members: composite_members(&topology),
         ..MetricsStore::default()
     };
-    for (stage, accounting) in [
-        (map, retry(2, gave_up, 500)),
-        (reduce, retry(1, RetryCallOutcome::Succeeded, 250)),
-        (other, retry(1, RetryCallOutcome::Succeeded, 250)),
+    let chat =
+        ControlSurface::of_call(StageType::Transform, &"obzenflow.ai.chat_completion".into());
+    let payment = ControlSurface::of_call(StageType::Transform, &"payment.authorize".into());
+    for (stage, surface, accounting) in [
+        (map, &chat, retry(2, gave_up, 500)),
+        (reduce, &chat, retry(1, RetryCallOutcome::Succeeded, 250)),
+        (other, &payment, retry(1, RetryCallOutcome::Succeeded, 250)),
     ] {
-        store.stage_metrics.entry(stage).or_default().retry = Some(accounting);
+        let mut counts = ControlAccounting::new(surface.clone());
+        counts.retry = accounting;
+        store
+            .stage_metrics
+            .entry(stage)
+            .or_default()
+            .control_by_unit
+            .insert(surface.clone(), counts);
     }
 
     assert_eq!(
-        store.retry_by_unit(),
+        store.retry_by_unit(&store.control_counts_by_unit()),
         HashMap::from([
             (
-                ControlUnit::Composite("digest".into()),
+                ControlUnit::new(ControlUnitOwner::Composite("digest".into()), chat.clone()),
                 RetryAccounting {
                     scheduled_total: 3,
                     calls_by_outcome: [(RetryCallOutcome::Succeeded, 1), (gave_up, 1)].into(),
@@ -180,7 +280,7 @@ fn composite_member_retries_sum_into_unit() {
                 },
             ),
             (
-                ControlUnit::Stage(other),
+                ControlUnit::new(ControlUnitOwner::Stage(other), payment),
                 retry(1, RetryCallOutcome::Succeeded, 250)
             ),
         ])

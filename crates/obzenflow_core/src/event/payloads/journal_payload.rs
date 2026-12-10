@@ -9,6 +9,7 @@ use super::{ChainPayload, SystemPayload};
 use crate::event::provenance::{ChainEventProvenance, RecordProvenance, SystemEventProvenance};
 use crate::event::JournalEvent;
 use crate::journal::metrics_tail::MetricsTailKey;
+use crate::metrics::ControlUnit;
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
 
@@ -52,6 +53,9 @@ impl JournalPayload for ChainPayload {
         let stage = provenance.flow_context.stage_id;
         // Forwarded carriers cannot replace the originating stage's counters.
         if provenance.writer_id != crate::WriterId::from(stage) {
+            if provenance.replay_context.is_some() {
+                visit_transition_keys(self, provenance, visit);
+            }
             return;
         }
         if provenance.runtime.is_some() {
@@ -102,18 +106,7 @@ impl JournalPayload for ChainPayload {
                 _ => {}
             }
         }
-        if let Self::Execution(ExecutionPayload::CircuitBreaker(fact)) = self {
-            use super::execution_payload::CircuitBreakerFact;
-            if matches!(
-                fact,
-                CircuitBreakerFact::Opened { .. }
-                    | CircuitBreakerFact::Closed { .. }
-                    | CircuitBreakerFact::HalfOpen { .. }
-                    | CircuitBreakerFact::StateChanged { .. }
-            ) {
-                visit(MetricsTailKey::CircuitBreaker(stage));
-            }
-        }
+        visit_transition_keys(self, provenance, visit);
     }
 
     fn decode(provenance: &Self::Provenance, payload: Value) -> Result<Self, serde_json::Error> {
@@ -169,6 +162,38 @@ impl JournalPayload for ChainPayload {
             }
         }
         Ok(())
+    }
+}
+
+fn visit_transition_keys(
+    payload: &ChainPayload,
+    provenance: &ChainEventProvenance,
+    visit: &mut dyn FnMut(MetricsTailKey),
+) {
+    use super::execution_payload::{CircuitBreakerFact, ExecutionPayload, RateLimiterFact};
+    let stage = provenance.flow_context.stage_id;
+    let stage_name = Some(provenance.flow_context.stage_name.as_str());
+    match payload {
+        ChainPayload::Execution(ExecutionPayload::CircuitBreaker(
+            fact @ (CircuitBreakerFact::Opened { .. }
+            | CircuitBreakerFact::Closed { .. }
+            | CircuitBreakerFact::HalfOpen { .. }
+            | CircuitBreakerFact::StateChanged { .. }),
+        )) => visit(MetricsTailKey::CircuitBreaker(ControlUnit::of_fact(
+            stage,
+            stage_name,
+            fact.unit(),
+            fact.surface(),
+        ))),
+        ChainPayload::Execution(ExecutionPayload::RateLimiter(
+            fact @ RateLimiterFact::ModeChange { .. },
+        )) => visit(MetricsTailKey::RateLimiterMode(ControlUnit::of_fact(
+            stage,
+            stage_name,
+            fact.unit(),
+            fact.surface(),
+        ))),
+        _ => {}
     }
 }
 

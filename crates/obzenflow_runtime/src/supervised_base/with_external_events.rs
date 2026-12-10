@@ -2,8 +2,6 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! Shared wrapper to inject external control-plane events into supervised dispatch loops.
-
 use super::base::Supervisor;
 use super::builder::{EventReceiver, ReceivedCommand, StateWatcher};
 use super::handler_supervised::HandlerSupervised;
@@ -34,7 +32,6 @@ pub(crate) enum ExternalEventMode {
 }
 
 /// Semantic command details supplied by the owning supervisor family.
-/// The shared runner does not parse debug output or stage-specific error strings.
 pub(crate) trait ExternalControlEvent: EventVariant {
     fn discard_details(&self) -> (CommandDiscardDisposition, Option<String>);
 }

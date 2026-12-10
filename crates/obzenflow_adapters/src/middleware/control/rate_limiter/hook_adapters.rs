@@ -10,6 +10,7 @@ use crate::middleware::{
     MiddlewareContext, SourceAdmission, SourceAfterPoll, SourceBatchFacts, SourcePolicy,
     SourcePolicyCtx, SourcePollOutcome,
 };
+use obzenflow_core::event::observability::ObservationRecorder;
 use obzenflow_core::ingress::{
     IngressAdmissionDecision, IngressAdmissionOutcome, IngressAttemptContext,
     IngressBoundaryMiddleware,
@@ -27,9 +28,6 @@ impl crate::middleware::EffectPolicy for RateLimiterMiddleware {
     }
 
     async fn admit(&self, ctx: &mut MiddlewareContext) -> crate::middleware::PolicyAdmission {
-        // FLOWIP-114o: shared with the source pacing path. Replay suppression at
-        // the effect boundary happens before `admit` is consulted, so this path
-        // carries no scope guard of its own.
         self.acquire_permit_async(ctx).await;
         crate::middleware::PolicyAdmission::Admit
     }
@@ -39,8 +37,11 @@ impl crate::middleware::EffectPolicy for RateLimiterMiddleware {
         _attempt: &crate::middleware::EffectAttemptOutcome<'_>,
         ctx: &mut MiddlewareContext,
     ) {
-        self.maybe_emit_activity_pulse(ctx);
-        self.maybe_emit_summary(ctx);
+        self.observe_call(ctx);
+    }
+
+    fn install_observation_recorder(&self, recorder: Arc<dyn ObservationRecorder>) {
+        RateLimiterMiddleware::install_observation_recorder(self, recorder);
     }
 }
 
@@ -104,9 +105,11 @@ impl SourcePolicy for RateLimiterSourcePolicy {
     }
 
     fn observe(&self, _outcome: &SourcePollOutcome<'_>, ctx: &mut SourcePolicyCtx) {
-        let middleware_ctx = ctx.middleware_context_mut();
-        self.inner.maybe_emit_activity_pulse(middleware_ctx);
-        self.inner.maybe_emit_summary(middleware_ctx);
+        self.inner.observe_call(ctx.middleware_context_mut());
+    }
+
+    fn install_observation_recorder(&self, recorder: Arc<dyn ObservationRecorder>) {
+        self.inner.install_observation_recorder(recorder);
     }
 }
 
@@ -131,9 +134,11 @@ impl IngressBoundaryMiddleware for RateLimiterIngressPolicy {
         self.inner.label()
     }
 
+    fn install_observation_recorder(&self, recorder: Arc<dyn ObservationRecorder>) {
+        self.inner.install_observation_recorder(recorder);
+    }
+
     fn on_ingress(&self, attempt: &IngressAttemptContext) -> IngressAdmissionDecision {
-        // FLOWIP-115d: charge one token per validation-accepted event so `/batch`
-        // cannot bypass the shared admission scope used by `/events`.
         match self.inner.try_admit_ingress(attempt.event_count) {
             None => IngressAdmissionDecision::Accept,
             Some(retry_after) => IngressAdmissionDecision::Reject {
@@ -282,6 +287,40 @@ mod tests {
 
         let stats = limiter.core.stats_for_test().lock().unwrap();
         assert_eq!(stats.delayed_total, 1);
-        assert!(stats.delay_seconds_total > 0.0);
+        assert!(stats.first_wait_ms_total > 0);
+    }
+
+    #[tokio::test]
+    async fn source_limiter_one_poll_returns_record() {
+        use crate::middleware::control::test_support::UnitRecords;
+        use obzenflow_core::metrics::ControlSurface;
+        let stage_id = StageId::new();
+        let writer = WriterId::from(stage_id);
+        let policy = RateLimiterSourcePolicy::new(
+            Arc::new(test_middleware(stage_id, 100.0, Some(5.0), 1.0)),
+            SourceRateLimitPosition::AfterPoll,
+        );
+        let records = UnitRecords::new();
+        policy.install_observation_recorder(records.recorder(stage_id));
+        let batch = vec![ChainEventFactory::data_event(
+            writer,
+            "test.event",
+            std::num::NonZeroU32::MIN,
+            json!({ "index": 0 }),
+        )];
+        let mut ctx = SourcePolicyCtx::new(writer);
+
+        policy.admit(&mut ctx).await;
+        policy
+            .after_poll(SourceBatchFacts::from_events(&batch), &mut ctx)
+            .await;
+
+        let measured = records
+            .limiter(stage_id)
+            .expect("the source limiter offers its record");
+        assert_eq!(
+            (measured.surface, measured.events_total),
+            (ControlSurface::SourcePoll, 1)
+        );
     }
 }

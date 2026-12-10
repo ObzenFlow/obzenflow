@@ -1892,7 +1892,7 @@ async fn postgres_output_inserts_one_hn_digest() {
             },
         ))
         .await
-        .expect("the shared HN flow delivers its digest to PostgreSQL");
+        .expect("the example HN flow delivers its digest to PostgreSQL");
 
     assert_eq!(models.call_count(), 2);
 
@@ -2245,11 +2245,11 @@ async fn hn_replay_reconstructs_digest() {
             },
         ))
         .await
-        .expect("the shared production HN flow runs live");
+        .expect("the production HN flow of the example runs live");
     let live_source_requests = server.request_count();
     assert!(
         live_source_requests > 0,
-        "the live shared flow must poll the prepared HN fixture"
+        "the live example flow must poll the prepared HN fixture"
     );
 
     let live_archive = latest_run_dir(&journal_base);
@@ -2273,7 +2273,7 @@ async fn hn_replay_reconstructs_digest() {
     assert_eq!(
         live.connect_count(),
         1,
-        "map and reduce share the stage's binding"
+        "map and reduce use the one binding of the stage"
     );
     assert_eq!(live.call_count(), map_calls + 1);
     assert_completion_contract(&live_map, map_calls, "ai.map", "ollama", "llama3.1:8b");
@@ -2310,7 +2310,7 @@ async fn hn_replay_reconstructs_digest() {
             },
         ))
         .await
-        .expect("strict replay rematerialises the shared production HN flow");
+        .expect("strict replay rematerializes the production HN flow of the example");
 
     assert_eq!(replay.connect_count(), 0);
     assert_eq!(replay.call_count(), 0);
@@ -2379,7 +2379,7 @@ async fn hn_replay_reconstructs_digest() {
             ..VerifyOptions::default()
         },
     )
-    .expect("shared production run-directory verification executes");
+    .expect("verification of the production run directory of the example executes");
     let verification_details = match &verification {
         VerifyOutcome::Completed { report, .. } => {
             for stage_key in ["hn_stories", "formatter"] {
@@ -3454,7 +3454,7 @@ async fn resume_fails_an_in_doubt_call_whose_recorded_endpoint_is_gone() {
 }
 
 #[tokio::test]
-async fn a_map_outage_opens_the_shared_breaker_and_fails_the_reduce_call_fast() {
+async fn map_outage_rejects_reduce_call() {
     let temp = tempfile::tempdir().expect("temporary journal root");
     let journal_base = temp.path().join("journals");
     let models = outage_models(false);
@@ -3537,7 +3537,7 @@ async fn a_reduce_failure_opens_the_breaker_in_the_reduce_journal() {
 }
 
 #[tokio::test]
-async fn the_authored_stage_configures_the_shared_breaker_and_a_member_table_fails() {
+async fn generated_member_breaker_table_refused() {
     let config = |dir: &Path, table: &str| {
         run_config(
             dir,

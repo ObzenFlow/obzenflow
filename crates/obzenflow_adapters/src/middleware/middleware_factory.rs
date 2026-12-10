@@ -24,7 +24,7 @@ use super::carrier::{
     MiddlewareAttachmentValidationError, MiddlewareAuthorityError, MiddlewareDeclaration,
     MiddlewareMaterializationContext, MiddlewareSurfaceAttachment,
 };
-use super::control::{composition::BuiltinControlContribution, ControlMiddlewareAggregator};
+use super::control::{composition::BuiltinControlContribution, ControlPolicies};
 pub type MiddlewareFactorySource = Box<dyn StdError + Send + Sync + 'static>;
 
 #[derive(Debug, Error)]
@@ -69,17 +69,13 @@ pub enum MiddlewareBindingError {
     AuthorityCommit(String),
 }
 
-/// Complete-mediation gateway for one factory invocation. The context is
-/// bound to the declaration's sealed semantic claim, registrations remain
-/// invocation-local until the returned attachment is fully validated, and the
-/// shared aggregator changes only through one atomic batch commit.
 #[doc(hidden)]
 pub fn materialize_factory_checked(
     factory: &dyn MiddlewareFactory,
     request: MiddlewareAttachmentRequest<'_>,
     config: &StageConfig,
     stage_type: StageType,
-    control_middleware: &Arc<ControlMiddlewareAggregator>,
+    control_middleware: &Arc<ControlPolicies>,
 ) -> Result<CheckedMiddlewareSurfaceAttachment, MiddlewareBindingError> {
     let declaration = factory.declaration();
     materialize_factory_checked_with_declaration(
@@ -102,7 +98,7 @@ pub fn materialize_factory_checked_with_declaration(
     request: MiddlewareAttachmentRequest<'_>,
     config: &StageConfig,
     stage_type: StageType,
-    control_middleware: &Arc<ControlMiddlewareAggregator>,
+    control_middleware: &Arc<ControlPolicies>,
 ) -> Result<CheckedMiddlewareSurfaceAttachment, MiddlewareBindingError> {
     validate_attachment_request(declaration, &request)?;
     let context = MiddlewareMaterializationContext::new(config, stage_type, declaration, &request)
@@ -203,9 +199,8 @@ pub trait MiddlewareFactory: Send + Sync {
     }
 
     /// Materialize one typed surface attachment for one concrete protected
-    /// unit. The adapter-owned checked gateway validates the declaration before
-    /// invoking this method and validates the returned claim before committing
-    /// staged shared authority.
+    /// unit. The checked gateway validates the declaration before it calls this method. It
+    /// validates the returned claim before it commits the staged control registrations.
     fn materialize(
         &self,
         request: MiddlewareAttachmentRequest<'_>,

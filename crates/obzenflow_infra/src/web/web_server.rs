@@ -9,12 +9,14 @@ use crate::web::host_error::ManagedWebHostError;
 use obzenflow_adapters::studio::StudioProjection;
 use obzenflow_core::composite::CompositeDefinition;
 use obzenflow_core::id::{CompositeId, RoleId};
+use obzenflow_core::metrics::ControlUnit;
 use obzenflow_core::web::EndpointError;
 use obzenflow_core::web::{HttpEndpoint, HttpMethod};
-use obzenflow_core::StageId;
+use obzenflow_core::{StageId, StageKey};
 use obzenflow_runtime::pipeline::FlowHandle;
 use obzenflow_runtime::pipeline::PipelineState;
 use obzenflow_topology::Topology;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -95,6 +97,60 @@ fn composite_definitions_from_topology(
     }
 
     Ok(definitions)
+}
+
+fn several_callers_from_topology(topology: &Topology) -> BTreeSet<ControlUnit> {
+    use obzenflow_core::event::context::StageType;
+    use obzenflow_core::event::EffectType;
+    use obzenflow_core::metrics::{ControlSurface, ControlUnitOwner};
+    use obzenflow_topology::{MiddlewareFamily, MiddlewareOperation};
+    let mut callers: HashMap<ControlUnit, BTreeSet<StageId>> = HashMap::new();
+    for info in topology.stages() {
+        let (Some(membership), Some(middleware)) = (&info.subgraph, &info.middleware) else {
+            continue;
+        };
+        let owner = ControlUnitOwner::Composite(StageKey::from(membership.binding.as_str()));
+        let stage_type = match info.stage_type {
+            obzenflow_topology::StageType::FiniteSource => StageType::FiniteSource,
+            obzenflow_topology::StageType::InfiniteSource => StageType::InfiniteSource,
+            obzenflow_topology::StageType::Transform => StageType::Transform,
+            obzenflow_topology::StageType::Sink => StageType::Sink,
+            obzenflow_topology::StageType::Stateful => StageType::Stateful,
+            obzenflow_topology::StageType::Join => StageType::Join,
+            obzenflow_topology::StageType::Merge => StageType::Merge,
+        };
+        for attachment in &middleware.attachments {
+            if !matches!(
+                attachment.family(),
+                MiddlewareFamily::CircuitBreaker
+                    | MiddlewareFamily::RateLimiter
+                    | MiddlewareFamily::Retry
+            ) {
+                continue;
+            }
+            let surface = match &attachment.operation {
+                MiddlewareOperation::SourcePoll => ControlSurface::SourcePoll,
+                MiddlewareOperation::Ingress => ControlSurface::Ingress,
+                MiddlewareOperation::Effect { effect_type } => {
+                    ControlSurface::of_call(stage_type, &EffectType::new(effect_type.as_str()))
+                }
+                MiddlewareOperation::SinkDelivery
+                | MiddlewareOperation::Handler
+                | MiddlewareOperation::Stateful
+                | MiddlewareOperation::Join
+                | MiddlewareOperation::Lifecycle => continue,
+            };
+            callers
+                .entry(ControlUnit::new(owner.clone(), surface))
+                .or_default()
+                .insert(StageId::from_ulid(info.id.ulid()));
+        }
+    }
+    callers
+        .into_iter()
+        .filter(|(_, stages)| stages.len() > 1)
+        .map(|(unit, _)| unit)
+        .collect()
 }
 
 fn is_reserved_built_in_path(path: &str) -> bool {
@@ -213,6 +269,7 @@ pub(crate) async fn bind_managed_host(
     let projection = StudioProjection::new(
         composite_definitions_from_topology(&topology)?,
         super::endpoints::studio::topology::contract_boundary_aliases(&topology)?,
+        several_callers_from_topology(&topology),
     )
     .map_err(|error| ManagedWebHostError::Implementation {
         message: format!("invalid composite lifecycle projection: {error}"),
@@ -504,6 +561,82 @@ mod tests {
         assert_eq!(
             projection.status(&composite),
             Some(obzenflow_core::composite::CompositeStatus::Completed)
+        );
+    }
+
+    #[test]
+    fn several_callers_counts_calling_stages() {
+        use obzenflow_core::event::context::StageType;
+        use obzenflow_core::metrics::{ControlSurface, ControlUnitOwner};
+        use obzenflow_topology::{
+            DirectedEdge, EdgeKind, MiddlewareAttachmentInfo, MiddlewareAttachmentKey,
+            MiddlewareAuthoredSite, MiddlewareDetailsInfo, MiddlewareInfo, MiddlewareOperation,
+            StageInfo, StageType as TopologyStageType,
+        };
+
+        let policies = |stage: u8, effect_type: &str| {
+            MiddlewareInfo::try_new(
+                [
+                    (
+                        stage,
+                        MiddlewareDetailsInfo::CircuitBreaker(Default::default()),
+                    ),
+                    (
+                        stage + 100,
+                        MiddlewareDetailsInfo::Retry(Default::default()),
+                    ),
+                ]
+                .into_iter()
+                .map(|(key, details)| MiddlewareAttachmentInfo {
+                    key: MiddlewareAttachmentKey::from_bytes([key; 16]),
+                    label: effect_type.into(),
+                    authored_site: MiddlewareAuthoredSite::Effect {
+                        effect_type: effect_type.into(),
+                    },
+                    operation: MiddlewareOperation::Effect {
+                        effect_type: effect_type.into(),
+                    },
+                    details,
+                })
+                .collect(),
+            )
+            .unwrap()
+        };
+        let member = |id, name: &str, binding: &str, role: &str| {
+            StageInfo::new(id, name, TopologyStageType::Transform).with_subgraph(
+                StageSubgraphMembership::new(binding, "ai", binding, role, 0, false, false),
+            )
+        };
+        let chat = "obzenflow.ai.chat_completion";
+        let ids: Vec<_> = (1_u128..=5)
+            .map(|value| obzenflow_topology::StageId::from_bytes(value.to_be_bytes()))
+            .collect();
+        let topology = Topology::new_unvalidated(
+            vec![
+                StageInfo::new(ids[0], "authorize_payment", TopologyStageType::Transform)
+                    .with_middleware(policies(1, "payment.authorize")),
+                member(ids[1], "digest__map", "digest", "map").with_middleware(policies(2, chat)),
+                member(ids[2], "digest__reduce", "digest", "reduce")
+                    .with_middleware(policies(3, chat)),
+                member(ids[3], "summary__chunk", "summary", "chunk"),
+                member(ids[4], "summary__map", "summary", "map").with_middleware(policies(5, chat)),
+            ],
+            vec![
+                DirectedEdge::new(ids[3], ids[4], EdgeKind::Forward),
+                DirectedEdge::new(ids[4], ids[1], EdgeKind::Forward),
+                DirectedEdge::new(ids[1], ids[2], EdgeKind::Forward),
+                DirectedEdge::new(ids[2], ids[0], EdgeKind::Forward),
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(
+            several_callers_from_topology(&topology),
+            [ControlUnit::new(
+                ControlUnitOwner::Composite("digest".into()),
+                ControlSurface::of_call(StageType::Transform, &chat.into()),
+            )]
+            .into()
         );
     }
 

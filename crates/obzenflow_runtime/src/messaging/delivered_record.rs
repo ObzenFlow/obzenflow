@@ -21,8 +21,8 @@ pub(crate) fn record_descriptor(record: &JournalRecord<ChainPayload>) -> EventDe
 }
 
 /// Runtime enrichment belongs to the dispatched event, never to the committed
-/// record. Clones share the record and its view; enrichment copies the view
-/// first when another clone shares it. Journal operations always use
+/// record. All clones hold one record and one view through `Arc`. Enrichment copies the view
+/// first when another clone also holds it. Journal operations always use
 /// `record()` as their causal parent.
 #[derive(Clone, Debug)]
 pub struct DeliveredRecord<P: JournalPayload> {
@@ -58,7 +58,8 @@ impl<P: JournalPayload> DeliveredRecord<P> {
         &self.record
     }
 
-    /// The dispatched event every reader of this record shares, built on first use.
+    /// `view` returns the dispatched event of this record, built on first use. Every reader
+    /// of the record gets the same event.
     pub fn view(&self) -> &Arc<P::Event> {
         self.view.get_or_init(|| Arc::new(self.record.authored()))
     }

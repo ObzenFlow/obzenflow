@@ -110,7 +110,7 @@ pub struct SubmissionMemberResult {
     pub outcome: SubmissionMemberOutcome,
 }
 
-/// Result shape shared by single and batch requests once members are processed.
+/// `SubmissionResponse` holds the member results of a single request or a batch request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubmissionResponse {
     pub committed: usize,

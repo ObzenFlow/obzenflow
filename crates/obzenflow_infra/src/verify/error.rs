@@ -83,8 +83,8 @@ pub enum RefusalReason {
     /// (`Completed | Cancelled`, the same gate replay itself applies).
     StatusGate { run: PathBuf, status: String },
 
-    /// Effect-lane namespaces differ, so the runs do not share a replay
-    /// lineage and identity comparison is invalid.
+    /// The two runs have different effect-lane namespaces, so they belong to different
+    /// replay lineages. Identity comparison does not apply to these runs.
     LineageMismatch {
         stage: String,
         baseline_namespace: String,
@@ -146,7 +146,7 @@ impl fmt::Display for RefusalReason {
                 candidate_namespace,
             } => write!(
                 f,
-                "runs do not share a replay lineage (stage '{stage}': baseline effect namespace '{baseline_namespace}', candidate '{candidate_namespace}')"
+                "the runs have different replay lineages (stage '{stage}': baseline effect namespace '{baseline_namespace}', candidate '{candidate_namespace}')"
             ),
             Self::NoRunDirectories => {
                 write!(f, "no run directory given. List every run of the lineage.")

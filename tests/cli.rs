@@ -563,7 +563,6 @@ async fn cli_verify_exit_codes_follow_the_contract() {
     }
 
     let mut exported_records = Vec::new();
-    // Both views consume the shared projection, including settlement evidence.
     for (follow, include_runtime) in [(false, true), (true, true), (false, false), (true, false)] {
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_obzenflow"));
         command
@@ -2363,9 +2362,6 @@ mod hosted {
         let rows = dir.path().join("viewer.jsonl");
         let diagnostics = dir.path().join("viewer.stderr");
         let observer_path = if mode == "reader_error" {
-            // Share the live inodes through separate observer-only names.
-            // Replacing one of these names must not replace a required
-            // application journal, which correctly fails its own readers.
             let observer = dir.path().join("observer");
             std::fs::create_dir(&observer).unwrap();
             for entry in std::fs::read_dir(&path).unwrap() {

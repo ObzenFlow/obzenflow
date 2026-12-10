@@ -17,7 +17,7 @@ pub enum StageJournalLookupError {
 
     /// More than one stage in the topology has the given name. The handle
     /// rejects ambiguous lookups rather than returning an arbitrary match.
-    #[error("ambiguous stage name `{0}`: multiple stages share this name")]
+    #[error("ambiguous stage name `{0}`: two or more stages have this name")]
     AmbiguousStage(String),
 
     /// The stage exists in the topology but the pipeline did not register a

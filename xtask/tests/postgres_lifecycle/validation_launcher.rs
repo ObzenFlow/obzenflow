@@ -64,8 +64,6 @@ fn real_probe_and_postgres_entry_survive_build_output_replacement() {
         drop(retained);
         assert!(!path.exists());
     }
-    // Also compile/exercise capture of a running image in this integration
-    // target, so the shared module has no test-only alternate implementation.
     let current = launcher::Launcher::retain(directory.path()).unwrap();
     assert!(current.path().is_file());
 }

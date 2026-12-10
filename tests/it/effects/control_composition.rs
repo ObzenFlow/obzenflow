@@ -630,7 +630,7 @@ async fn stateful_policy_and_passive_observer_materialize_without_a_wrapper() {
 async fn controls_on_implementation_compose_with_the_sole_named_effect() {
     build(single_effect_flow!(observers: [limiter()], policy: breaker()))
         .await
-        .expect("implementation limiter and effect breaker share one operation");
+        .expect("implementation limiter and effect breaker guard one operation");
 }
 
 #[tokio::test]

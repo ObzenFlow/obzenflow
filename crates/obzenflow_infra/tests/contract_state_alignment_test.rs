@@ -10,7 +10,6 @@ use obzenflow_core::event::{ChainEvent, ChainEventFactory, ChainPayload};
 use obzenflow_core::journal::Journal;
 use obzenflow_core::{JournalOwner, StageId, WriterId};
 use obzenflow_infra::journal::{DiskJournal, MemoryJournal};
-use obzenflow_runtime::control_plane::NoControlPlane;
 use obzenflow_runtime::messaging::upstream_subscription::{
     ContractConfig, ContractsWiring, ReaderProgress, UpstreamSubscription,
 };
@@ -90,7 +89,6 @@ async fn build_subscription_with_contracts(
         contract_journal: data_journal.clone(),
         config,
         reader_stage: Some(stage_id),
-        control_plane: Arc::new(NoControlPlane),
         cycle_guard_config: None,
     });
 

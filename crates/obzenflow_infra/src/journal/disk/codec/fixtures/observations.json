@@ -63,11 +63,32 @@
             "errors_by_kind": {},
             "data_outputs_by_event_type": [],
             "data_inputs_by_upstream_event_type": [],
-            "retry": {
-              "scheduled_total": 0,
-              "calls_by_outcome": {},
-              "backoff_ms_total": 0
-            }
+            "control_by_unit": [
+              {
+                "surface": "effect",
+                "effect_type": "payments.authorize",
+                "retry": {
+                  "scheduled_total": 18446744073709551615,
+                  "calls_by_outcome": {
+                    "succeeded": 1,
+                    "attempt_limit": 2
+                  },
+                  "backoff_ms_total": 3
+                },
+                "circuit_breaker": {
+                  "opened_total": 1,
+                  "calls_by_health": {
+                    "success": 2,
+                    "transient_failure": 18446744073709551615
+                  },
+                  "slow_total": 0
+                },
+                "rate_limiter": {
+                  "delayed_total": 4,
+                  "delay_ms_total": 18446744073709551615
+                }
+              }
+            ]
           }
         },
         "composite_activations": []
@@ -125,53 +146,7 @@
             "started_at_ms": 0,
             "ended_at_ms": 18446744073709551615
           }
-        },
-        "circuit_breaker": {
-          "observed_state": "half_open",
-          "requests_total": 18446744073709551615,
-          "successes_total": 0,
-          "failures_total": 1,
-          "slow_total": 2,
-          "rejections_total": 3,
-          "opened_total": 4,
-          "time_closed_seconds": -0.0,
-          "time_open_seconds": 1.7976931348623157e+308,
-          "time_half_open_seconds": 2.2250738585072014e-308
-        },
-        "rate_limiter": {
-          "events_total": 18446744073709551615,
-          "delayed_total": 1,
-          "tokens_consumed_total": -0.0,
-          "delay_seconds_total": 0.125,
-          "bucket_tokens": 2.2250738585072014e-308,
-          "bucket_capacity": 1.7976931348623157e+308
-        },
-        "effect_circuit_breakers": [
-          {
-            "effect_type": "payments.authorise",
-            "cb_requests_total": 18446744073709551615,
-            "cb_successes_total": 1,
-            "cb_failures_total": 2,
-            "cb_slow_total": 3,
-            "cb_rejections_total": 4,
-            "cb_opened_total": 5,
-            "cb_time_closed_seconds": -0.0,
-            "cb_time_open_seconds": 0.25,
-            "cb_time_half_open_seconds": 0.5,
-            "cb_state": 0.5
-          }
-        ],
-        "effect_rate_limiters": [
-          {
-            "effect_type": "payments.authorise",
-            "rl_events_total": 18446744073709551615,
-            "rl_delayed_total": 1001,
-            "rl_tokens_consumed_total": -0.0,
-            "rl_delay_seconds_total": 2.2250738585072014e-308,
-            "rl_bucket_tokens": 12.5,
-            "rl_bucket_capacity": 100.0
-          }
-        ]
+        }
       },
       "runtime_snapshot": {
         "capture": {
@@ -249,25 +224,62 @@
           }
         },
         {
+          "observation_type": "circuit_breaker_measurements",
+          "unit": "unknown",
+          "surface": "effect",
+          "effect_type": "payments.authorize",
+          "capture": {
+            "capture_scope": {
+              "flow_id": "01M2R1P9BWGZY1Q6P6EZ0B8V8B",
+              "resume_generation": 18446744073709551615
+            },
+            "observer": {
+              "type": "Stage",
+              "id": "01M2R1P9BTCYETFDCV5JYHW1VZ"
+            },
+            "capture_seq": 18446744073709551614,
+            "capture_reason": "periodic",
+            "observed_at_ms": 18446744073709551615
+          },
+          "requests_total": 18446744073709551615,
+          "successes_total": 0,
+          "failures_total": 1,
+          "slow_total": 2,
+          "rejections_total": 3,
+          "opened_total": 4,
+          "consecutive_failures": 18446744073709551615,
+          "time_closed_seconds": -0.0,
+          "time_open_seconds": 1.7976931348623157e+308,
+          "time_half_open_seconds": 2.2250738585072014e-308
+        },
+        {
+          "observation_type": "rate_limiter_measurements",
+          "unit": "unknown",
+          "surface": "source_poll",
+          "effect_type": "",
+          "events_total": 18446744073709551615,
+          "delayed_total": 1,
+          "tokens_consumed_total": -0.0,
+          "delay_seconds_total": 0.125,
+          "bucket_tokens": 2.2250738585072014e-308,
+          "bucket_capacity": 1.7976931348623157e+308,
+          "utilization": 1.0
+        },
+        {
           "observation_type": "circuit_breaker_summary",
           "unit": "unknown",
+          "surface": "sink_delivery",
           "effect_type": "effect",
           "window_duration_s": 1,
           "requests_processed": 2,
           "requests_rejected": 3,
           "observed_state": "open",
-          "consecutive_failures": 4,
-          "rejection_rate": -0.0,
-          "successes_total": 5,
-          "failures_total": 6,
-          "opened_total": 7,
-          "time_in_closed_seconds": 0.0,
-          "time_in_open_seconds": 0.5,
-          "time_in_half_open_seconds": 0.25
+          "rejection_rate": -0.0
         },
         {
           "observation_type": "rate_limiter_activity",
           "unit": "unknown",
+          "surface": "effect",
           "effect_type": "effect",
           "window_ms": 1,
           "delayed_events": 2,
@@ -278,6 +290,8 @@
         {
           "observation_type": "rate_limiter_utilisation",
           "unit": "unknown",
+          "surface": "ingress",
+          "effect_type": "",
           "utilization_percent": 0.25,
           "events_in_window": 18446744073709551615,
           "window_size_ms": 0

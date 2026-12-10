@@ -6,9 +6,6 @@ use super::{plan::Policy, process};
 use crate::Result;
 use std::path::Path;
 
-// Offline metadata needs the locked dependencies for all platforms, not only
-// the dependencies compiled on this host. Keep Cargo's network configuration.
-// Other coordinators share the command but retain their own process ownership.
 pub(crate) const FETCH_ARGS: &[&str] = &["fetch", "--locked"];
 
 /// Prepare dependency inputs before timed correctness execution. This does not

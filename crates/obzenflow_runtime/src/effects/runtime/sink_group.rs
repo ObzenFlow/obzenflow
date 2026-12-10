@@ -5,6 +5,7 @@
 use super::*;
 use crate::messaging::DeliveredRecord;
 use crate::stages::common::handler_error::HandlerError;
+use obzenflow_core::metrics::ControlSurface;
 use obzenflow_core::TypedPayload;
 
 type Member = (AtomicCommitEntry, DeliveredRecord<ChainPayload>);
@@ -41,7 +42,7 @@ impl AffineStart {
 }
 
 impl EffectsCore {
-    fn sink_committer(&self) -> OutputCommitter<'_> {
+    fn sink_committer<'a>(&'a self, unit: Option<&'a ControlSurface>) -> OutputCommitter<'a> {
         OutputCommitter {
             data_journal: &self.ctx.stage.data_journal,
             flow_context: self.ctx.stage.flow_context.as_ref(),
@@ -50,6 +51,7 @@ impl EffectsCore {
             output_contract: Some(&self.ctx.stage.output_contract),
             backpressure_writer: Some(&self.ctx.backpressure_writer),
             observer_scope: MiddlewareExecutionScope::LiveEffectBoundary,
+            recovery_unit: unit,
         }
     }
 
@@ -57,10 +59,11 @@ impl EffectsCore {
         &self,
         prefix: &str,
         members: Vec<Member>,
+        unit: &ControlSurface,
     ) -> Result<(), EffectError> {
         if let Some((entry, _)) = members.first() {
             let id = format!("{prefix}{}", entry.event.id);
-            self.sink_committer()
+            self.sink_committer(Some(unit))
                 .commit_group_with_parents(id, members)
                 .await
                 .map_err(|e| EffectError::Journal(e.to_string()))?;
@@ -353,7 +356,9 @@ impl<C: SinkRole<In>, In: TypedPayload + Send + Sync + 'static> SinkGroup<C, In>
                             .member(sink_attempt(p.live.prior_attempts.len(), 1)?)
                         })
                         .collect::<Result<_, _>>()?;
-                    core.publish_sink_members("sink-starts:v1:", starts).await?;
+                    let unit = core.recovery_unit(&EffectType::new(C::Request::EFFECT_TYPE));
+                    core.publish_sink_members("sink-starts:v1:", starts, &unit)
+                        .await?;
                 }
                 let physical_size = if group.is_some() { admitted.len() } else { 1 };
                 let mut remaining = admitted.into_iter();
@@ -364,7 +369,7 @@ impl<C: SinkRole<In>, In: TypedPayload + Send + Sync + 'static> SinkGroup<C, In>
                         .map(|(pending, call)| (pending, call.request))
                         .unzip();
                     *input = calls[0].index;
-                    let mut physical = shared_call(
+                    let mut physical = group_call(
                         &cores,
                         &mut calls,
                         requests.into(),
@@ -478,8 +483,9 @@ impl<C: SinkRole<In>, In: TypedPayload + Send + Sync + 'static> SinkGroup<C, In>
             }
         }
         if let Some(core) = cores.first() {
+            let unit = core.recovery_unit(&EffectType::new(C::Request::EFFECT_TYPE));
             if let Err(e) = core
-                .publish_sink_members(super::super::history::SINK_OUTCOME_PREFIX, members)
+                .publish_sink_members(super::super::history::SINK_OUTCOME_PREFIX, members, &unit)
                 .await
             {
                 for (_, cursor) in &guards {
@@ -519,7 +525,7 @@ impl<C: SinkRole<In>, In: TypedPayload + Send + Sync + 'static> SinkGroup<C, In>
     }
 }
 
-struct SharedResult<T> {
+struct GroupCall<T> {
     outcome: EffectBoundaryOutcome,
     replies: std::vec::IntoIter<T>,
     controls: Vec<ChainEvent>,
@@ -561,6 +567,7 @@ impl<R: SinkRequest> PhysicalWrite<R> {
                     output_contract: None,
                     backpressure_writer: Some(&first.backpressure_writer),
                     observer_scope: MiddlewareExecutionScope::LiveEffectBoundary,
+                    recovery_unit: None,
                 };
                 committer
                     .commit_group_with_parents(id, members)
@@ -599,13 +606,13 @@ impl<R: SinkRequest> PhysicalWrite<R> {
     }
 }
 
-async fn shared_call<R: SinkRequest>(
+async fn group_call<R: SinkRequest>(
     cores: &[EffectsCore],
     pending: &mut [Pending],
     requests: Arc<[R]>,
     system: Option<Arc<dyn SinkGroupSystem<R>>>,
     prestarted: bool,
-) -> Result<SharedResult<R::Outcome>, EffectError> {
+) -> Result<GroupCall<R::Outcome>, EffectError> {
     let reservations = Mutex::new(
         pending
             .iter_mut()
@@ -640,8 +647,11 @@ async fn shared_call<R: SinkRequest>(
         published: u32::from(prestarted).into(),
         replies: Mutex::default(),
     });
-    let (holds, progress) =
-        first.effect_recovery(&identity.first.cursor, head.live.effect.committed_waits);
+    let (holds, progress) = first.effect_recovery(
+        &identity.first.cursor,
+        head.live.effect.committed_waits,
+        first.recovery_unit(&EffectType::new(R::EFFECT_TYPE)),
+    );
     let boundary = first.ctx.effect_boundary.as_ref();
     let parent = first.ctx.parent.view();
     let (outcome, controls) = if is_affine(identity.guarantee) {
@@ -732,7 +742,7 @@ async fn shared_call<R: SinkRequest>(
             ))
         }
     };
-    Ok(SharedResult {
+    Ok(GroupCall {
         outcome,
         replies: replies.into_iter(),
         controls,

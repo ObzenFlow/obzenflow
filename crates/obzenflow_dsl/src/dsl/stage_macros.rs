@@ -112,7 +112,6 @@ macro_rules! __obzenflow_row_facts {
     };
 }
 
-/// Shared proof-carrying source admission used by all four source families.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __obzenflow_admit_typed_source {
@@ -152,9 +151,6 @@ macro_rules! __obzenflow_admit_typed_source {
     }};
 }
 
-/// Shared structural admission for source placeholders. Placeholders never
-/// poll a domain dependency or author a row, so they use the classified raw
-/// substrate without exposing a raw-handler macro arm.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __obzenflow_admit_placeholder_source {

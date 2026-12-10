@@ -59,8 +59,8 @@ impl std::fmt::Display for HostedIngressAlreadyBound {
 
 impl std::error::Error for HostedIngressAlreadyBound {}
 
-/// `HostedIngressBindingSlot` is a write-once slot that the event system of a hosted
-/// ingress shares with its web surface or submission handle. All clones share one cell.
+/// `HostedIngressBindingSlot` is a write-once slot of a hosted ingress. All clones use one cell.
+/// The event system, the web surface and the submission handle of the ingress each hold a clone.
 #[derive(Clone)]
 pub struct HostedIngressBindingSlot {
     ingress_key: IngressKey,
@@ -90,7 +90,7 @@ impl HostedIngressBindingSlot {
         &self.ingress_key
     }
 
-    /// Whether two handles share the same write-once binding cell.
+    /// `same_binding` tells whether two handles use the same write-once binding cell.
     ///
     /// This is an in-memory ownership comparison for flow construction, not a
     /// durable identifier. Independently created slots remain distinct even
@@ -162,7 +162,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn binding_identity_follows_shared_cell_instead_of_ingress_key() {
+    fn same_binding_compares_cell_identity() {
         let slot = HostedIngressBindingSlot::new("orders");
         assert!(slot.same_binding(&slot.clone()));
         assert!(!slot.same_binding(&HostedIngressBindingSlot::new("orders")));

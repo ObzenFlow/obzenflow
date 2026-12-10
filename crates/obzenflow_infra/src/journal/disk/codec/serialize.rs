@@ -5,7 +5,7 @@
 //! Stream hot framework structures without building a JSON object tree first.
 //! Both paths use the same field table, defaults and scalar wire encodings.
 
-use super::layout::{DefaultValue, Field, Kind};
+use super::layout::{DefaultValue, Field, Kind, RecordKind};
 use super::primitives::{text, unsigned};
 use super::values::{self, WriteDefinitions};
 use super::{invalid, Error, Result};
@@ -27,6 +27,18 @@ pub(super) fn write<T: Serialize + ?Sized>(
 ) -> Result<u64> {
     if matches!(kind, Kind::Clock) {
         return super::clock::write(value, out, definitions);
+    }
+    if matches!(kind, Kind::Record) {
+        let record = value.serialize(RecordProbe).unwrap_or(RecordKind::Dynamic);
+        if record != RecordKind::Dynamic {
+            out.push(record as u8);
+            return value.serialize(Encode {
+                kind: record.body(),
+                default,
+                out,
+                definitions,
+            });
+        }
     }
     if matches!(
         kind,
@@ -56,6 +68,117 @@ pub(super) fn write<T: Serialize + ?Sized>(
     }
     values::write(kind, &value, out, definitions)?;
     Ok(3)
+}
+
+struct RecordProbe;
+
+macro_rules! dynamic_record {
+    ($($name:ident($ty:ty)),* $(,)?) => {$(
+        fn $name(self, _: $ty) -> Result<RecordKind> { Ok(RecordKind::Dynamic) }
+    )*};
+}
+
+impl Serializer for RecordProbe {
+    type Ok = RecordKind;
+    type Error = Error;
+    type SerializeSeq = Impossible<RecordKind, Error>;
+    type SerializeTuple = Impossible<RecordKind, Error>;
+    type SerializeTupleStruct = Impossible<RecordKind, Error>;
+    type SerializeTupleVariant = Impossible<RecordKind, Error>;
+    type SerializeMap = Impossible<RecordKind, Error>;
+    type SerializeStruct = RecordName;
+    type SerializeStructVariant = Impossible<RecordKind, Error>;
+
+    dynamic_record! {
+        serialize_bool(bool), serialize_i8(i8), serialize_i16(i16), serialize_i32(i32),
+        serialize_i64(i64), serialize_u8(u8), serialize_u16(u16), serialize_u32(u32),
+        serialize_u64(u64), serialize_f32(f32), serialize_f64(f64), serialize_char(char),
+        serialize_str(&str), serialize_bytes(&[u8]), serialize_unit_struct(&'static str),
+    }
+
+    fn serialize_none(self) -> Result<RecordKind> {
+        Ok(RecordKind::Dynamic)
+    }
+    fn serialize_some<T: Serialize + ?Sized>(self, _: &T) -> Result<RecordKind> {
+        Ok(RecordKind::Dynamic)
+    }
+    fn serialize_unit(self) -> Result<RecordKind> {
+        Ok(RecordKind::Dynamic)
+    }
+    fn serialize_unit_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+    ) -> Result<RecordKind> {
+        Ok(RecordKind::Dynamic)
+    }
+    fn serialize_newtype_struct<T: Serialize + ?Sized>(
+        self,
+        _: &'static str,
+        _: &T,
+    ) -> Result<RecordKind> {
+        Ok(RecordKind::Dynamic)
+    }
+    fn serialize_newtype_variant<T: Serialize + ?Sized>(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: &T,
+    ) -> Result<RecordKind> {
+        Ok(RecordKind::Dynamic)
+    }
+    fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq> {
+        Err(invalid("dynamic record"))
+    }
+    fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple> {
+        Err(invalid("dynamic record"))
+    }
+    fn serialize_tuple_struct(
+        self,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleStruct> {
+        Err(invalid("dynamic record"))
+    }
+    fn serialize_tuple_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleVariant> {
+        Err(invalid("dynamic record"))
+    }
+    fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap> {
+        Err(invalid("dynamic record"))
+    }
+    fn serialize_struct(self, name: &'static str, _: usize) -> Result<RecordName> {
+        Ok(RecordName(RecordKind::of_struct(name)))
+    }
+    fn serialize_struct_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeStructVariant> {
+        Err(invalid("dynamic record"))
+    }
+}
+
+struct RecordName(RecordKind);
+
+impl SerializeStruct for RecordName {
+    type Ok = RecordKind;
+    type Error = Error;
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, _: &'static str, _: &T) -> Result<()> {
+        Ok(())
+    }
+    fn end(self) -> Result<RecordKind> {
+        Ok(self.0)
+    }
 }
 
 struct Encode<'a, D> {

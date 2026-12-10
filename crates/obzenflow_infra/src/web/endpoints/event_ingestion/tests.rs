@@ -1587,6 +1587,31 @@ async fn a_hosted_rate_limiter_refuses_through_a_running_flow() {
             .unwrap(),
     );
     assert_eq!(second.status, 429);
+    let ingress_limiter = {
+        use obzenflow_core::event::observability::ObservationRecord;
+        handle
+            .observations()
+            .snapshot()
+            .into_iter()
+            .flat_map(|packet| packet.records)
+            .find_map(|record| match record {
+                ObservationRecord::RateLimiterMeasurements(measured)
+                    if measured.surface == obzenflow_core::metrics::ControlSurface::Ingress =>
+                {
+                    Some(measured)
+                }
+                _ => None,
+            })
+            .expect("the ingress limiter offers its record")
+    };
+    assert_eq!(
+        (
+            ingress_limiter.events_total,
+            ingress_limiter.delayed_total,
+            ingress_limiter.delay_seconds_total
+        ),
+        (1, 0, 0.0)
+    );
 
     let system = handle.system_journal().expect("system journal");
     handle.stop_cancel().await.expect("stop flow");

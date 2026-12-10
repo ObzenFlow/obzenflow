@@ -10,7 +10,7 @@ use super::circuit_breaker::{
     OpenForMode, OutageAdmission, Retry, DEFAULT_MAX_OUTAGE_WAIT,
 };
 use super::rate_limiter::{
-    RateLimitReservation, RateLimiter, RateLimiterConfigError, RateLimiterMiddleware,
+    RateLimitPermit, RateLimiter, RateLimiterConfigError, RateLimiterMiddleware,
 };
 use crate::middleware::context_keys::{CircuitBreakerRetryAfterMs, EffectCallDurationNanos};
 use crate::middleware::{
@@ -598,7 +598,7 @@ impl MiddlewareFactory for EffectPlanFactory {
                     e,
                 )
             })?;
-        let MiddlewareSurface::Effect(effect) = request.surface else {
+        let MiddlewareSurface::Effect(_) = request.surface else {
             unreachable!("validated effect plan")
         };
         let view = context.config_view();
@@ -622,22 +622,21 @@ impl MiddlewareFactory for EffectPlanFactory {
         })?;
         let breaker = breaker
             .as_ref()
-            .map(|value| match context.shared_breaker() {
-                Some(shared) => Ok(Arc::new(shared.handle_for(context.config.stage_id))),
+            .map(|value| match context.unit_breaker() {
+                Some(policy) => Ok(Arc::new(policy.handle_for(context.config.stage_id))),
                 None => CircuitBreakerFactory::from_effect_breaker(value)
-                    .build_middleware_keyed(
+                    .build_middleware(
                         context.config,
                         context,
                         MaterializationClaim::EffectResilience,
-                        Some(effect.effect_type.clone()),
                     )
                     .map(|(state, _)| Arc::new(state)),
             })
             .transpose()?;
         let limiter = limiter
             .map(|value| {
-                if let Some(shared) = context.shared_limiter() {
-                    return Ok(Arc::new(shared.handle_for(context.config.stage_id)));
+                if let Some(policy) = context.unit_limiter() {
+                    return Ok(Arc::new(policy.handle_for(context.config.stage_id)));
                 }
                 let config = value.validate().map_err(|e| {
                     MiddlewareFactoryError::invalid_configuration(
@@ -646,12 +645,11 @@ impl MiddlewareFactory for EffectPlanFactory {
                         e,
                     )
                 })?;
-                RateLimiterMiddleware::new_keyed(
+                RateLimiterMiddleware::new(
                     context.config.stage_id,
                     config,
                     context,
                     MaterializationClaim::EffectResilience,
-                    Some(effect.effect_type.clone()),
                 )
                 .map(Arc::new)
                 .map_err(|e| {
@@ -762,7 +760,7 @@ struct EffectRecoveryController {
     initial_breaker_epoch: Option<EffectAdmissionEpoch>,
     reservation_epoch: Option<EffectAdmissionEpoch>,
     cumulative_backoff: Duration,
-    current_reservation: Vec<RateLimitReservation>,
+    current_reservation: Vec<RateLimitPermit>,
     cancellation_state: RecoveryCancellationState,
     physical_calls: u32,
     calls_since_wait: u32,
@@ -834,7 +832,7 @@ impl EffectRecoveryController {
         self.cancellation_state = RecoveryCancellationState::WaitingForLimiter;
     }
 
-    fn install_reservation(&mut self, reservation: Vec<RateLimitReservation>) {
+    fn install_reservation(&mut self, reservation: Vec<RateLimitPermit>) {
         debug_assert!(self.current_reservation.is_empty());
         debug_assert_eq!(
             self.cancellation_state,
@@ -876,7 +874,7 @@ impl EffectRecoveryController {
     fn begin_affine_attempt(
         &mut self,
         attempt_start_window: Option<Duration>,
-    ) -> (u32, Vec<RateLimitReservation>) {
+    ) -> (u32, Vec<RateLimitPermit>) {
         let attempt = self.begin_physical_attempt_state(attempt_start_window);
         (attempt, std::mem::take(&mut self.current_reservation))
     }
@@ -1059,11 +1057,11 @@ impl Drop for AttemptSettlementGuard {
 /// began. Drop performs the same decision for cancellation.
 struct AffineLimiterSettlementGuard {
     receipt: PhysicalCallReceipt,
-    reservation: Vec<RateLimitReservation>,
+    reservation: Vec<RateLimitPermit>,
 }
 
 impl AffineLimiterSettlementGuard {
-    fn new(receipt: PhysicalCallReceipt, reservation: Vec<RateLimitReservation>) -> Self {
+    fn new(receipt: PhysicalCallReceipt, reservation: Vec<RateLimitPermit>) -> Self {
         Self {
             receipt,
             reservation,
@@ -1090,6 +1088,18 @@ impl Drop for AffineLimiterSettlementGuard {
 }
 
 impl EffectResilienceMiddleware {
+    pub(in crate::middleware::control) fn install_observation_recorder(
+        &self,
+        recorder: Arc<dyn obzenflow_core::event::observability::ObservationRecorder>,
+    ) {
+        if let Some(breaker) = &self.breaker {
+            breaker.install_observation_recorder(recorder.clone());
+        }
+        if let Some(limiter) = &self.limiter {
+            limiter.install_observation_recorder(recorder);
+        }
+    }
+
     pub(in crate::middleware::control) fn sink_admission_wait(&self) -> Duration {
         self.limiter
             .as_ref()
@@ -1107,7 +1117,7 @@ impl EffectResilienceMiddleware {
         identity: &EffectIdentity,
         previous: u32,
         ctx: &mut crate::middleware::MiddlewareContext,
-    ) -> Vec<RateLimitReservation> {
+    ) -> Vec<RateLimitPermit> {
         let mut permits = Vec::new();
         if previous == 0 && identity.additional.is_some() {
             return permits;
@@ -1123,7 +1133,7 @@ impl EffectResilienceMiddleware {
     pub(in crate::middleware::control) async fn reserve_sink(
         &self,
         ctx: &mut crate::middleware::MiddlewareContext,
-    ) -> Result<Option<RateLimitReservation>, Box<crate::middleware::MiddlewareAbortCause>> {
+    ) -> Result<Option<RateLimitPermit>, Box<crate::middleware::MiddlewareAbortCause>> {
         let epoch = self
             .breaker
             .as_ref()
@@ -1495,6 +1505,7 @@ impl EffectResilienceMiddleware {
                 CircuitBreakerAttemptSettledEventParams {
                     member_cursors: identity.member_cursors(),
                     unit: breaker.unit().clone(),
+                    surface: breaker.surface().clone(),
                     cursor: identity.first.cursor.clone(),
                     attempt: call.attempt,
                     health_classification: evidence_classification(classification.as_ref()),
@@ -1760,6 +1771,7 @@ impl EffectResilienceMiddleware {
                 CircuitBreakerAttemptSettledEventParams {
                     member_cursors: identity.member_cursors(),
                     unit: breaker.unit().clone(),
+                    surface: breaker.surface().clone(),
                     cursor: identity.first.cursor.clone(),
                     attempt,
                     health_classification: evidence_classification(classification.as_ref()),

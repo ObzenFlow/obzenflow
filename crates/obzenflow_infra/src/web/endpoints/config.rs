@@ -26,9 +26,8 @@ use obzenflow_runtime::runtime_config::{
 use serde_json::json;
 use std::sync::Arc;
 
-/// Shared read model for the config routes: the startup snapshot, the
-/// build-materialized flow view when a flow is running, and the flow
-/// identity for route validation.
+/// `ConfigReadModel` is the read model of all config routes. It holds the startup snapshot,
+/// the effective flow configuration when a flow runs, and the flow identity for route validation.
 pub struct ConfigReadModel {
     snapshot: Arc<ResolvedRuntimeConfig>,
     flow_effective: Option<Arc<FlowEffectiveConfig>>,
@@ -231,7 +230,8 @@ impl ConfigRoute {
     }
 }
 
-/// One read-only config route bound to the shared read model.
+/// `ConfigHttpEndpoint` serves one read-only config route. All config routes hold one
+/// `ConfigReadModel` in an `Arc`.
 pub struct ConfigHttpEndpoint {
     model: Arc<ConfigReadModel>,
     route: ConfigRoute,

@@ -2,9 +2,6 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! Shared latency workload: monotonic process-local stamps, exactly-once
-//! delivery by source-assigned ID and fail-closed completion.
-
 use obzenflow_benchmarks::numbers::{NextNumber, NumberFeed, Numbers};
 use obzenflow_core::TypedPayload;
 use obzenflow_runtime::commands::{perform, Perform};
@@ -95,7 +92,6 @@ impl LatencyRecorder {
 
 pub type Sink = Perform<fn(&Event) -> Event, Event, Event>;
 
-/// One flow's source, sink and the deliveries they share.
 pub struct Delivery {
     workload: Workload,
     origin: Instant,

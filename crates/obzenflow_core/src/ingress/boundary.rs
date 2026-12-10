@@ -14,6 +14,8 @@
 //! makes hosted web endpoints depend on adapter middleware).
 
 use super::admission::{IngressAdmissionDecision, IngressAdmissionOutcome, IngressAttemptContext};
+use crate::event::observability::ObservationRecorder;
+use std::sync::Arc;
 
 /// The neutral, core-owned ingress admission port.
 ///
@@ -31,4 +33,8 @@ pub trait IngressBoundaryMiddleware: Send + Sync {
 
     /// Observe the terminal admission outcome for one attempt.
     fn observe(&self, attempt: &IngressAttemptContext, outcome: IngressAdmissionOutcome);
+
+    /// `install_observation_recorder` gives the policy the observation recorder of its source
+    /// stage. The policy offers the measurements of its unit through this recorder.
+    fn install_observation_recorder(&self, _recorder: Arc<dyn ObservationRecorder>) {}
 }

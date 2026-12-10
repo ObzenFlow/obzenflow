@@ -2,8 +2,6 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! Logical JSON presence rules shared by durable domain values.
-
 use serde::{Deserialize, Deserializer};
 
 /// With `#[serde(default)]`, a missing field is `None`; an explicitly supplied

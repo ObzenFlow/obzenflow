@@ -117,10 +117,6 @@ pub(super) fn install(
     Ok(())
 }
 
-/// Cargo can consider equal-named packages fresh after another workspace has
-/// replaced their shared output. Keep a content-identified reference source
-/// and target tree separate from the candidate. Stable paths preserve warm
-/// builds; verify every file before reusing this development cache.
 pub(super) fn reference(
     root: &Path,
     extracted: &Path,

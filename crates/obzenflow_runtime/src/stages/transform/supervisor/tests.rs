@@ -1242,6 +1242,43 @@ async fn effect_records_in(
 }
 
 #[tokio::test]
+async fn sink_group_delivery_counts_processing() {
+    use crate::stages::common::heartbeat::{
+        new_liveness_snapshots, spawn_heartbeat, HeartbeatConfig, HeartbeatState,
+    };
+    use obzenflow_core::event::observability::StageActivityKind;
+    let recorded_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (mut supervisor, mut ctx, registry, s, _t, _k, upstream_journal, _data_journal) =
+        hold_sink_harness(&recorded_calls, None).await;
+    let state = HeartbeatState::new(vec![s]);
+    let resources = ctx.resources_mut().unwrap();
+    resources.heartbeat = Some(spawn_heartbeat(
+        resources.stage_id,
+        resources.stage_name.clone(),
+        Arc::new(crate::metrics::instrumentation::StageInstrumentation::new()),
+        new_liveness_snapshots(),
+        state.clone(),
+        HeartbeatConfig {
+            enabled: false,
+            ..HeartbeatConfig::default()
+        },
+        crate::execution::RuntimeExecution::new(crate::execution::RuntimeMode::Live, None),
+    ));
+    append_hold_inputs(&registry, s, &upstream_journal, 1..=2).await;
+    for _ in 0..8 {
+        if recorded_calls.load(Ordering::SeqCst) == 2 {
+            break;
+        }
+        supervisor
+            .dispatch_state(&TransformState::Running, &mut ctx)
+            .await
+            .expect("dispatch a sink input");
+    }
+    assert_eq!(recorded_calls.load(Ordering::SeqCst), 2);
+    assert!(state.activity_seconds().get(StageActivityKind::Processing) > 0.0);
+}
+
+#[tokio::test]
 async fn rebuild_open_group_commits_before_cancel() {
     use obzenflow_core::event::payloads::flow_control_payload::{EofKind, FlowControlPayload};
     let recorded_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1555,8 +1592,6 @@ async fn transport_filtered_data_completes_one_physical_credit_without_handler_d
         )
         .await;
 
-    // Two logical feed selections share the one s -> t physical reader.
-    // Neither selects the row below.
     let mut selected = HashMap::new();
     selected.insert(
         s,

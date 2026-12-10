@@ -342,7 +342,7 @@ pub(super) fn reference(root: &Path, policy: &ComparisonPolicy) -> Result<Refere
             let base = git(root, &["merge-base", "HEAD", main])?;
             if !base.status.success() {
                 return Err(error(format!(
-                    "the measured commit shares no history with {main}"
+                    "the measured commit has no merge base with {main}"
                 )));
             }
             (

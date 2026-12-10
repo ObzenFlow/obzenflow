@@ -780,7 +780,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_register_file_refused() {
+    fn held_register_file_refused() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("register.csv");
         let link = dir.path().join("register-link.csv");

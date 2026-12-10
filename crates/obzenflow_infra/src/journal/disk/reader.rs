@@ -91,7 +91,6 @@ pub struct DiskJournalReader<T: JournalEvent> {
     path: PathBuf,
     /// Whether we've reached EOF
     at_end: bool,
-    /// Shared lock to avoid reading partial writes
     read_write_lock: Arc<RwLock<()>>,
     /// Whether a live reader may create a missing empty file.
     /// Observers never turn an unfinished append into corruption by timing out.

@@ -133,7 +133,7 @@ mod tests {
             config: obzenflow_runtime::pipeline::config::StageConfig,
             resources: obzenflow_runtime::stages::StageResources,
             control_observers: std::sync::Arc<
-                obzenflow_adapters::middleware::control::ControlMiddlewareAggregator,
+                obzenflow_adapters::middleware::control::ControlPolicies,
             >,
         ) -> crate::dsl::StageCreationResult<
             obzenflow_runtime::stages::common::stage_handle::BoxedStageHandle,

@@ -38,9 +38,9 @@ impl NativeRootsStatus {
     }
 }
 
-type SharedPlatformFuture<T> = Shared<BoxFuture<'static, Result<T, HttpClientError>>>;
+type PlatformStep<T> = Shared<BoxFuture<'static, Result<T, HttpClientError>>>;
 
-static NATIVE_ROOTS_STATUS: OnceLock<SharedPlatformFuture<NativeRootsStatus>> = OnceLock::new();
+static NATIVE_ROOTS_STATUS: OnceLock<PlatformStep<NativeRootsStatus>> = OnceLock::new();
 
 async fn ensure_native_roots_for_https(url_scheme: &str) -> Result<(), HttpClientError> {
     if url_scheme != "https" {
@@ -49,7 +49,7 @@ async fn ensure_native_roots_for_https(url_scheme: &str) -> Result<(), HttpClien
 
     let status = NATIVE_ROOTS_STATUS
         .get_or_init(|| {
-            shared_platform_step("HTTP native-root discovery", || {
+            platform_step("HTTP native-root discovery", || {
                 Ok(NativeRootsStatus::load())
             })
         })
@@ -89,7 +89,7 @@ async fn ensure_native_roots_for_https(url_scheme: &str) -> Result<(), HttpClien
 
 type ClientInitResult = Result<reqwest::Client, HttpClientError>;
 type ClientInitFn = dyn Fn() -> ClientInitResult + Send + Sync + 'static;
-type ClientInitFuture = SharedPlatformFuture<reqwest::Client>;
+type ClientInitFuture = PlatformStep<reqwest::Client>;
 
 #[derive(Clone)]
 struct ClientInitializer(Arc<ClientInitFn>);
@@ -140,7 +140,7 @@ fn build_default_client() -> ClientInitResult {
     }
 }
 
-fn shared_platform_step<T, F>(operation: &'static str, step: F) -> SharedPlatformFuture<T>
+fn platform_step<T, F>(operation: &'static str, step: F) -> PlatformStep<T>
 where
     T: Clone + Send + Sync + 'static,
     F: FnOnce() -> Result<T, HttpClientError> + Send + 'static,
@@ -213,7 +213,7 @@ fn entered_tokio_runtime(operation: &str) -> Result<tokio::runtime::Handle, Http
     })
 }
 
-fn ready_platform_result<T>(result: Result<T, HttpClientError>) -> SharedPlatformFuture<T>
+fn ready_platform_result<T>(result: Result<T, HttpClientError>) -> PlatformStep<T>
 where
     T: Clone + Send + Sync + 'static,
 {
@@ -291,7 +291,7 @@ impl ReqwestHttpClient {
         self.state
             .get_or_init(|| {
                 let initializer = self.initializer.clone();
-                shared_platform_step("HTTP client initialization", move || initializer.run())
+                platform_step("HTTP client initialization", move || initializer.run())
             })
             .clone()
     }

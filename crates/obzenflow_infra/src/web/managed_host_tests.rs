@@ -395,7 +395,12 @@ async fn registered_studio_updates_survive_admission_timeout_keep_alive_and_flus
     routes
         .register_endpoint(Box::new(StudioUpdatesEndpoint::new(
             journal.clone(),
-            StudioProjection::new(vec![], ContractBoundaryAliases::default()).unwrap(),
+            StudioProjection::new(
+                vec![],
+                ContractBoundaryAliases::default(),
+                Default::default(),
+            )
+            .unwrap(),
             Some(crate::web::RuntimeInstanceId::new()),
             receiver,
         )))

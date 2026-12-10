@@ -17,29 +17,30 @@
 //! optional `Idempotency-Key` makes a retry resolve to that row instead of
 //! admitting another copy.
 
+mod admission;
 mod auth;
 mod batch_event;
 mod contract;
 mod health;
 mod http;
 mod settlement;
-mod shared;
 mod single_event;
 mod validation;
 
 #[cfg(test)]
 mod tests;
 
+pub use admission::{IngestionConfig, IngestionState};
 pub use auth::{authorize_request, AuthConfig, AuthError};
 pub use contract::{
     IngressErrorBody, IngressErrorCode, IngressOutcome, SubmissionMemberOutcome,
     SubmissionMemberResult, SubmissionResponse,
 };
-pub use shared::{IngestionConfig, IngestionState};
 pub use validation::{
     validate_submission, SchemaValidator, TypedValidator, ValidationConfig, ValidationError,
 };
 
+use admission::{admit_typed, AdmittedRequest, EdgeRefusal};
 use async_trait::async_trait;
 use obzenflow_core::event::SourceDiagnosticReason;
 use obzenflow_core::ingress::{
@@ -52,7 +53,6 @@ use obzenflow_runtime::execution::SourceExecutionPhases;
 use obzenflow_runtime::prelude::FlowHandle;
 use obzenflow_runtime::stages::common::handlers::SourceError;
 use settlement::EvidenceState;
-use shared::{admit_typed, AdmittedRequest, EdgeRefusal};
 use std::marker::PhantomData;
 use std::sync::Arc;
 use tokio::task::JoinHandle;

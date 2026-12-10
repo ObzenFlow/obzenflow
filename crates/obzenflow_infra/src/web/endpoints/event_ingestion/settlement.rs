@@ -8,8 +8,8 @@
 //! drops the duplicate or conflict evidence its answer depends on. Members are
 //! reported as duplicates or conflicts only once that evidence is recorded.
 
+use super::admission::{EvidenceRecorder, RefusalEvidence};
 use super::contract::{conflict_member, unknown_member, SubmissionMemberOutcome};
-use super::shared::{EvidenceRecorder, RefusalEvidence};
 use futures::stream::{FuturesUnordered, StreamExt};
 use obzenflow_core::ingress::{
     IngressAttemptContext, IngressOriginal, IngressReceipt, IngressRefusalReason, IngressRequestId,

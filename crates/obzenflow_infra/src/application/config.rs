@@ -34,7 +34,7 @@ pub enum CorsModeArg {
 /// Control-plane auth mode for FlowApplication's HTTP server.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 pub enum ControlPlaneAuthModeArg {
-    /// Static shared secret compared against a request header.
+    /// The server compares a static API key with a request header.
     ApiKey,
     /// HMAC-SHA256 signature over the request body.
     HmacSha256,
@@ -154,7 +154,7 @@ pub struct FlowConfig {
     #[arg(long)]
     pub control_plane_auth_value_env: Option<String>,
 
-    /// Environment variable containing the shared secret when
+    /// The server reads the HMAC secret key from this environment variable when
     /// `--control-plane-auth-mode=hmac-sha256`.
     #[arg(long)]
     pub control_plane_hmac_secret_env: Option<String>,
@@ -804,7 +804,6 @@ pub(crate) struct RawFileJournalConfig {
     pub(crate) sync: Option<String>,
 }
 
-/// `[middleware]`: shared family settings at global, flow, stage and effect scope.
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct RawFileMiddlewareConfig {

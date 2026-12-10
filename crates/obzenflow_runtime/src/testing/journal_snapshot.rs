@@ -849,8 +849,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fan_out_group_parent_event_id_distinguishes_children_even_when_correlation_id_is_shared(
-    ) {
+    async fn group_parent_id_distinguishes_fanout_children() {
         let stage = StageId::new();
         let writer = WriterId::from(stage);
 
@@ -909,7 +908,7 @@ mod tests {
         assert_eq!(
             child_a_env.correlation_id(),
             child_b_env.correlation_id(),
-            "under fan-out, multiple derived children intentionally share correlation_id"
+            "under fan-out, multiple derived children intentionally have the same correlation_id"
         );
         assert_eq!(
             child_a_env.correlation_id(),
