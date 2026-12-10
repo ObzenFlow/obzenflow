@@ -257,7 +257,7 @@ where
         for (from, to, kind) in &connections {
             if let (Some(&from_id), Some(&to_id)) =
                 (name_to_id.get(from), name_to_id.get(to)) {
-                let ports = lowering_artifacts
+                let crosses = lowering_artifacts
                     .boundary_edges
                     .iter()
                     .find(|binding| {
@@ -265,13 +265,13 @@ where
                             && binding.to_stage == *to
                             && binding.kind == *kind
                     })
-                    .map(|binding| binding.ports.clone())
+                    .map(|binding| binding.crosses.clone())
                     .unwrap_or_default();
                 topology_edges.push(DirectedEdge::new(
                     to_topology_id(from_id),
                     to_topology_id(to_id),
                     *kind,
-                ).with_composite_ports(ports));
+                ).with_crosses(crosses));
             }
         }
 
@@ -312,9 +312,6 @@ where
                 .into_iter()
                 .next()
                 .expect("Err carries at least one error");
-            // FLOWIP-128a D1 diagnostics: when the failing edge crosses a
-            // composite boundary port, say so by composite and port name
-            // instead of leaving the user to decode the mangled member stage.
             let composite_context =
                 lowering_artifacts
                     .boundaries
@@ -323,14 +320,15 @@ where
                         boundary
                             .inputs
                             .iter()
-                            .chain(boundary.outputs.iter())
-                            .find_map(|port| {
-                                if port.stage_name == first.upstream_stage
-                                    || port.stage_name == first.downstream_stage
+                            .map(|spec| ("input", spec))
+                            .chain(boundary.outputs.iter().map(|spec| ("output", spec)))
+                            .find_map(|(side, spec)| {
+                                if spec.stage_name == first.upstream_stage
+                                    || spec.stage_name == first.downstream_stage
                                 {
                                     Some(format!(
-                                        "This edge crosses composite '{binding}' boundary port '{}'. ",
-                                        port.name
+                                        "This edge crosses composite '{binding}' {side} '{}'. ",
+                                        spec.name
                                     ))
                                 } else {
                                     None
@@ -854,44 +852,38 @@ where
                 exit_stage_ids.push(to_topology_id(id));
             }
 
-            // Boundary ports resolve to member stage ids here at the
-            // name-to-id seam (FLOWIP-128a D1/D4). Payload strings use the
-            // payload-key convention (`event_type.vN`).
-            let mut boundary_ports = Vec::with_capacity(spec.boundary_ports.len());
-            for port in &spec.boundary_ports {
-                let member_id = *name_to_id.get(&port.stage_name).ok_or_else(|| {
-                    FlowBuildError::StageResourcesFailed(format!(
-                        "Lowering artifacts reference unknown stage '{}'",
-                        port.stage_name
-                    ))
-                })?;
-                let direction = match port.direction {
-                    crate::dsl::composition::PortDirection::Input => {
-                        obzenflow_topology::PortDirection::Input
-                    }
-                    crate::dsl::composition::PortDirection::Output => {
-                        obzenflow_topology::PortDirection::Output
-                    }
-                };
-                let payload_event_types = port
-                    .payloads
+            let boundary_specs = |declared: &[crate::dsl::composition::ResolvedBoundarySpec]| {
+                declared
                     .iter()
-                    .filter_map(|hint| match hint {
-                        crate::dsl::typing::TypeHint::Exact {
-                            event_type: Some(event_type),
-                            ..
-                        } => Some(event_type.clone()),
-                        _ => None,
+                    .map(|resolved| {
+                        let member_id = *name_to_id.get(&resolved.stage_name).ok_or_else(|| {
+                            FlowBuildError::StageResourcesFailed(format!(
+                                "Lowering artifacts reference unknown stage '{}'",
+                                resolved.stage_name
+                            ))
+                        })?;
+                        let payload_event_types = resolved
+                            .payloads
+                            .iter()
+                            .filter_map(|hint| match hint {
+                                crate::dsl::typing::TypeHint::Exact {
+                                    event_type: Some(event_type),
+                                    ..
+                                } => Some(event_type.clone()),
+                                _ => None,
+                            })
+                            .collect();
+                        Ok(obzenflow_topology::BoundarySpec::new(
+                            resolved.name.clone(),
+                            to_topology_id(member_id),
+                            payload_event_types,
+                            resolved.default,
+                        ))
                     })
-                    .collect();
-                boundary_ports.push(obzenflow_topology::BoundaryPortSpec::new(
-                    port.name.clone(),
-                    direction,
-                    to_topology_id(member_id),
-                    payload_event_types,
-                    port.default,
-                ));
-            }
+                    .collect::<Result<Vec<_>, FlowBuildError>>()
+            };
+            let inputs = boundary_specs(spec.inputs.as_slice())?;
+            let outputs = boundary_specs(spec.outputs.as_slice())?;
 
             let mut info = TopologySubgraphInfo::new(
                 spec.subgraph_id,
@@ -908,8 +900,11 @@ where
             if let Some(parent) = spec.parent_subgraph_id {
                 info = info.with_parent_subgraph_id(parent);
             }
-            if !boundary_ports.is_empty() {
-                info = info.with_boundary_ports(boundary_ports);
+            if !inputs.is_empty() {
+                info = info.with_inputs(inputs);
+            }
+            if !outputs.is_empty() {
+                info = info.with_outputs(outputs);
             }
             subgraphs.push(info);
         }
@@ -1551,6 +1546,7 @@ where
 
         // Structural: track final middleware stack config per stage (core StageId) - FLOWIP-059
         let mut middleware_stacks: HashMap<StageId, obzenflow_topology::MiddlewareInfo> = HashMap::new();
+        let mut stage_ports: HashMap<StageId, Vec<obzenflow_topology::ExternalPortInfo>> = HashMap::new();
 
         // We need to create wrapped descriptors that will merge middleware
         // This is done by wrapping the existing descriptors
@@ -1668,6 +1664,7 @@ where
                 }
 
                 middleware_stacks.insert(*id, attachment_plan::topology(descriptor.as_ref(), &config).map_err(FlowBuildError::from)?);
+                stage_ports.insert(*id, super::port_rows::port_rows(descriptor.as_ref()));
 
                 // Cycle protection is configured via StageConfig for transforms.
                 let handle = descriptor
@@ -1706,6 +1703,9 @@ where
                     }
                     if let Some(mw) = middleware_decoded.get(&core_id) {
                         s.middleware = Some(mw.clone());
+                    }
+                    if let Some(ports) = stage_ports.remove(&core_id) {
+                        s.ports = ports;
                     }
                     s
                 })

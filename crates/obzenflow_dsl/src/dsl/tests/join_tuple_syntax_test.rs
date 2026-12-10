@@ -182,7 +182,7 @@ fn composite_catalog_and_stream_outputs_resolve_against_their_own_role_types() {
     let lowered = lower_composites(members, vec![Connection::join("split", "split", "joined")])
         .unwrap_or_else(|error| panic!("{error}"));
     assert_eq!(lowered.join_catalogs["joined"], "split__catalog");
-    for (producer, port) in [("split__catalog", "catalog"), ("split__stream", "stream")] {
+    for (producer, output) in [("split__catalog", "catalog"), ("split__stream", "stream")] {
         assert!(lowered.connections.contains(&(
             producer.into(),
             "joined".into(),
@@ -194,8 +194,8 @@ fn composite_catalog_and_stream_outputs_resolve_against_their_own_role_types() {
             .iter()
             .find(|edge| edge.from_stage == producer)
             .unwrap();
-        assert_eq!(binding.ports.len(), 1);
-        assert_eq!(binding.ports[0].port_name, port);
+        assert_eq!(binding.crosses.len(), 1);
+        assert_eq!(binding.crosses[0].name, output);
     }
 }
 
@@ -274,7 +274,7 @@ fn join_owned_composite_inputs_fail_even_with_explicit_internal_catalog_wiring()
         let message = error.to_string();
         assert!(
             message.contains("composite 'private'")
-                && message.contains("port 'input'")
+                && message.contains("input 'input'")
                 && message.contains("join member 'private__joined'"),
             "{message}"
         );

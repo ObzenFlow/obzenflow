@@ -582,4 +582,23 @@ mod tests {
             .build()
             .is_err());
     }
+
+    #[test]
+    fn csv_source_missing_file_builds() {
+        use obzenflow_runtime::__private::AdmitSource;
+        use obzenflow_runtime::stages::common::handlers::source::SyncFiniteReads;
+        let source = CsvSource::builder(CsvRowDecoder)
+            .path("/no/such/directory/tickets.csv")
+            .build()
+            .expect("a missing file builds");
+        let admitted = <CsvSource<CsvRowDecoder> as AdmitSource<SyncFiniteReads>>::admit(source);
+        let declarations = admitted
+            .effect_declarations()
+            .expect("the read declares its query");
+        assert_eq!(declarations[0].port(), Some("CsvFile"));
+        assert_eq!(
+            admitted.system_type(),
+            "obzenflow_infra::systems::file::system::FileSystem"
+        );
+    }
 }

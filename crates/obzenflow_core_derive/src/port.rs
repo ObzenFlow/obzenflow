@@ -180,6 +180,7 @@ fn expand_trait(args: &PortArgs, mut item: ItemTrait) -> TokenStream {
     } else {
         quote!(#effects::EffectKind)
     };
+    let port_name = LitStr::new(&port.to_string(), port.span());
     quote! {
         #item
 
@@ -187,6 +188,7 @@ fn expand_trait(args: &PortArgs, mut item: ItemTrait) -> TokenStream {
 
         impl #effects::PortKind for dyn #port {
             type Kind = #kind;
+            const NAME: &'static str = #port_name;
         }
 
         impl<ObzenflowPortImpl> #effects::ServesPort<dyn #port, ObzenflowPortImpl>
@@ -341,6 +343,10 @@ fn expand_impl(args: &PortArgs, item: ItemImpl) -> TokenStream {
         Err(error) => return refused(stripped_impl(item).to_token_stream(), error),
     };
     let effects = args.effects.tokens();
+    let port_name = port.path.segments.last().map_or_else(
+        || LitStr::new("", port.span()),
+        |segment| LitStr::new(&segment.ident.to_string(), segment.ident.span()),
+    );
     let port = port.to_token_stream();
     let mut errors = Vec::new();
     let mut declared = Vec::new();
@@ -378,6 +384,7 @@ fn expand_impl(args: &PortArgs, item: ItemImpl) -> TokenStream {
 
         impl #effects::PortKind for #port {
             type Kind = #kind;
+            const NAME: &'static str = #port_name;
         }
 
         impl #effects::ServesPort<#port, #port> for #effects::PortImpl<#port> {
@@ -896,6 +903,7 @@ fn generated_request(
         .map(|version| quote!(const SCHEMA_VERSION: u32 = #version;));
     let answer = &method.answer;
     let name = &method.signature.ident;
+    let method_name = LitStr::new(&name.to_string(), name.span());
     let awaited = method.signature.asyncness.map(|_| quote!(.await));
     let cfgs = &method.cfgs;
     let guarantee = match (method.guarantee, &method.takes) {
@@ -952,6 +960,7 @@ fn generated_request(
             #[#effects::__async_trait]
             impl #effects::CallRequest for #request {
                 const EFFECT_TYPE: &'static str = #effect_type;
+                const METHOD: &'static str = #method_name;
                 #schema_version
                 type Guarantee = #effects::#guarantee;
                 type Port = #port;

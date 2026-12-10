@@ -598,6 +598,16 @@ pub trait StageDescriptor: sealed::Sealed + Send + Sync {
         Vec::new()
     }
 
+    #[doc(hidden)]
+    fn ai_model_families(&self) -> Vec<(&'static str, &'static str)> {
+        Vec::new()
+    }
+
+    #[doc(hidden)]
+    fn source_system_type(&self) -> Option<&'static str> {
+        None
+    }
+
     /// The group size and maximum wait a sink's command sets in code, `None`
     /// for a stage that sends no groups.
     fn sink_batch_defaults(&self) -> Option<obzenflow_runtime::effects::SinkBatchDefaults> {
@@ -724,6 +734,10 @@ impl<H: UnifiedAsyncFiniteSourceHandler + Send + Sync + 'static> StageDescriptor
 
     fn source_continuation(&self) -> Option<SourceContinuation> {
         Some(self.source.continuation())
+    }
+
+    fn source_system_type(&self) -> Option<&'static str> {
+        Some(self.source.system_type())
     }
 
     fn effect_declarations(&self) -> Vec<EffectDeclaration> {
@@ -883,6 +897,10 @@ impl<H: UnifiedAsyncInfiniteSourceHandler + Send + Sync + 'static> StageDescript
 
     fn source_continuation(&self) -> Option<SourceContinuation> {
         Some(self.source.continuation())
+    }
+
+    fn source_system_type(&self) -> Option<&'static str> {
+        Some(self.source.system_type())
     }
 
     fn effect_declarations(&self) -> Vec<EffectDeclaration> {
@@ -1270,6 +1288,7 @@ pub struct EffectfulTransformDescriptor<H: EffectfulTransformHandler + 'static> 
     generated_owner_kind: &'static str,
     ai_models: Vec<obzenflow_core::ai::AiModelSpec>,
     ai_sections: Vec<(&'static str, &'static str)>,
+    ai_families: Vec<(&'static str, &'static str)>,
     policy_owner: obzenflow_adapters::middleware::ProtectedUnitOwner,
     role: StageType,
     batch_defaults: Option<obzenflow_runtime::effects::SinkBatchDefaults>,
@@ -1336,6 +1355,7 @@ impl<H: EffectfulTransformHandler + 'static> EffectfulTransformDescriptor<H> {
             generated_owner_kind: "role",
             ai_models: Vec::new(),
             ai_sections: Vec::new(),
+            ai_families: Vec::new(),
             policy_owner: obzenflow_adapters::middleware::ProtectedUnitOwner::Stage,
             role: StageType::Transform,
             batch_defaults: None,
@@ -1369,6 +1389,7 @@ impl<H: EffectfulTransformHandler + 'static> EffectfulTransformDescriptor<H> {
         specs: Vec<obzenflow_core::ai::AiModelSpec>,
     ) -> Self {
         self.ai_sections.push((E::SECTION, E::EFFECT_TYPE));
+        self.ai_families.push((E::EFFECT_TYPE, E::FAMILY));
         self.ai_models.extend(specs);
         self
     }
@@ -1484,6 +1505,10 @@ impl<H: EffectfulTransformHandler + Clone + std::fmt::Debug + Send + Sync + 'sta
 
     fn ai_config_sections(&self) -> Vec<(&'static str, &'static str)> {
         self.ai_sections.clone()
+    }
+
+    fn ai_model_families(&self) -> Vec<(&'static str, &'static str)> {
+        self.ai_families.clone()
     }
 
     fn effect_declarations(&self) -> Vec<EffectDeclaration> {
@@ -2754,6 +2779,55 @@ mod tests {
             obzenflow_runtime::execution::EffectPortRegistrationPolicy::Required,
         )
         .expect("the public constructor cannot create a missing-key declaration");
+    }
+
+    fn model(effect_type: &str, endpoint: &str, model: &str) -> obzenflow_core::ai::AiModelSpec {
+        obzenflow_core::ai::AiModelSpec {
+            effect_type: effect_type.to_owned(),
+            endpoint: endpoint.to_owned(),
+            provider: obzenflow_core::ai::AiProvider::new("ollama"),
+            model: model.to_owned(),
+            binding_fingerprint: String::new(),
+            estimator: None,
+        }
+    }
+
+    #[test]
+    fn ai_row_returns_endpoint_name() {
+        let effect_type = <GuaranteeEffect<2> as Effect>::EFFECT_TYPE;
+        let rows = crate::dsl::port_rows::ai_rows(
+            &[(effect_type, "chat")],
+            &[
+                model(effect_type, "lab", "llama3.1:8b"),
+                model(effect_type, "ollama", "llama3.2:3b"),
+            ],
+            &[EffectDeclaration::named(&guarantee_binding::<2>())],
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].port, "chat");
+        assert_eq!(rows[0].system, "lab");
+        assert_eq!(rows[0].resource.as_deref(), Some("llama3.1:8b"));
+    }
+
+    #[test]
+    fn ai_row_request_records_reply() {
+        let effect_type = <GuaranteeEffect<2> as Effect>::EFFECT_TYPE;
+        let rows = crate::dsl::port_rows::ai_rows(
+            &[(effect_type, "chat")],
+            &[model(effect_type, "ollama", "llama3.1:8b")],
+            &[EffectDeclaration::named(&guarantee_binding::<2>())],
+        );
+        let request = &rows[0].requests[0];
+        assert_eq!(request.effect_type, effect_type);
+        assert_eq!(request.method, None);
+        assert_eq!(
+            request.guarantee,
+            obzenflow_topology::RequestGuarantee::AtLeastOnce
+        );
+        assert_eq!(
+            request.outcome,
+            obzenflow_topology::RequestOutcome::RecordedReply
+        );
     }
 
     #[test]

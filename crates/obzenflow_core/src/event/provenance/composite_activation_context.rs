@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! Replayable identity for one fact admitted through a composite input port.
+//! The `composite_activation_context` module holds the activation of one fact
+//! that enters a composite through an input.
 
 use crate::id::CompositeId;
 use crate::EventId;
@@ -19,7 +20,7 @@ use serde::{Deserialize, Serialize};
 pub struct CompositeActivationContext {
     pub composite_id: CompositeId,
     pub activation: EventId,
-    pub entry_port: String,
+    pub input: String,
     /// Persisted `processing_info.event_time` of the entry fact, in Unix ms.
     pub entered_at_ms: u64,
 }
@@ -28,33 +29,27 @@ impl CompositeActivationContext {
     pub fn new(
         composite_id: CompositeId,
         activation: EventId,
-        entry_port: impl Into<String>,
+        input: impl Into<String>,
         entered_at_ms: u64,
     ) -> Self {
         Self {
             composite_id,
             activation,
-            entry_port: entry_port.into(),
+            input: input.into(),
             entered_at_ms,
         }
     }
 }
 
-/// Conflicting durable entry evidence for one composite activation identity.
-///
-/// Activation identity is `(composite_id, activation, entry_port)`. Its
-/// persisted entry timestamp is therefore single-valued. Treating two
-/// timestamps for that identity as an ordinary duplicate would make union
-/// order decide the reported boundary duration.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[doc(hidden)]
 #[error(
-    "composite activation '{composite_id}' event {activation} port '{entry_port}' has conflicting entry timestamps {first_entered_at_ms} and {second_entered_at_ms}"
+    "composite activation '{composite_id}' event {activation} input '{input}' has conflicting entry timestamps {first_entered_at_ms} and {second_entered_at_ms}"
 )]
 pub struct CompositeActivationConflict {
     composite_id: CompositeId,
     activation: EventId,
-    entry_port: String,
+    input: String,
     first_entered_at_ms: u64,
     second_entered_at_ms: u64,
 }
@@ -64,7 +59,7 @@ impl CompositeActivationConflict {
         Self {
             composite_id: first.composite_id.clone(),
             activation: first.activation,
-            entry_port: first.entry_port.clone(),
+            input: first.input.clone(),
             first_entered_at_ms: first.entered_at_ms,
             second_entered_at_ms: second.entered_at_ms,
         }
@@ -74,7 +69,7 @@ impl CompositeActivationConflict {
 fn same_identity(left: &CompositeActivationContext, right: &CompositeActivationContext) -> bool {
     left.composite_id == right.composite_id
         && left.activation == right.activation
-        && left.entry_port == right.entry_port
+        && left.input == right.input
 }
 
 /// Return the canonical set union of two activation-provenance collections.
@@ -92,13 +87,13 @@ pub fn union_composite_activations(
         (
             left.composite_id.as_ref(),
             left.activation,
-            left.entry_port.as_str(),
+            left.input.as_str(),
             left.entered_at_ms,
         )
             .cmp(&(
                 right.composite_id.as_ref(),
                 right.activation,
-                right.entry_port.as_str(),
+                right.input.as_str(),
                 right.entered_at_ms,
             ))
     });
@@ -126,13 +121,13 @@ mod union_tests {
     fn activation(
         composite: &str,
         activation: u128,
-        port: &str,
+        input: &str,
         entered_at_ms: u64,
     ) -> CompositeActivationContext {
         CompositeActivationContext::new(
             CompositeId::new(composite),
             EventId::from(ulid::Ulid::from(activation)),
-            port,
+            input,
             entered_at_ms,
         )
     }

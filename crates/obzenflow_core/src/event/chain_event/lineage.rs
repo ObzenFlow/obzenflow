@@ -173,7 +173,7 @@ mod composite_activation_tests {
         assert_eq!(child.composite_activations(), entry.composite_activations());
         let json = serde_json::to_value(&child).expect("event serializes");
         assert_eq!(
-            json["envelope"]["provenance"]["event"]["composite_activations"][0]["entry_port"],
+            json["envelope"]["provenance"]["event"]["composite_activations"][0]["input"],
             "in"
         );
         assert_eq!(
@@ -181,7 +181,7 @@ mod composite_activation_tests {
             serde_json::json!({
                 "composite_id": "test:composite",
                 "activation": entry.id,
-                "entry_port": "in",
+                "input": "in",
                 "entered_at_ms": 100,
             })
         );
@@ -234,7 +234,7 @@ mod composite_activation_tests {
         let conflicting = CompositeActivationContext::new(
             activation.composite_id.clone(),
             activation.activation,
-            activation.entry_port.clone(),
+            activation.input.clone(),
             11,
         );
         let error = event

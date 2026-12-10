@@ -3,6 +3,7 @@
 // https://obzenflow.dev
 
 use crate::effects::{CallGuarantee, EffectContext, EffectError, EffectOutcomeSemantics, KeyRule};
+use crate::systems::PortKind;
 use async_trait::async_trait;
 use serde::Serialize;
 
@@ -261,11 +262,12 @@ use serde::Serialize;
 )]
 pub trait CallRequest: Clone + std::fmt::Debug + Serialize + Send + Sync + 'static {
     const EFFECT_TYPE: &'static str;
+    const METHOD: &'static str;
     const SCHEMA_VERSION: u32 = 1;
 
     type Guarantee: CallGuarantee + KeyRule<Self>;
 
-    type Port: ?Sized + Send + Sync + 'static;
+    type Port: ?Sized + PortKind + Send + Sync + 'static;
 
     type Outcome: Clone + Send + Sync + 'static;
 

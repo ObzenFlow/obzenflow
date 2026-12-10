@@ -4,6 +4,7 @@
 
 use super::{SourceContinuation, SourceError};
 use crate::commands::{AnswersEffect, StageEffectsError};
+use crate::effects::ports::SystemType;
 use crate::effects::{EffectDeclaration, EffectError, EffectsCore};
 use crate::queries::{FiniteRead, QueryCall, QueryRequest};
 use crate::systems::Port;
@@ -171,6 +172,10 @@ impl<Output: Send + Sync + 'static, L: ReadLifetime> SourceRead<Output, L> {
         self.reads.declaration()
     }
 
+    pub(crate) fn system_type(&self) -> SystemType {
+        self.reads.system_type()
+    }
+
     pub(crate) fn into_driven(self) -> DrivenRead<Output> {
         DrivenRead { reads: self.reads }
     }
@@ -249,6 +254,7 @@ pub(crate) struct Admission {
 #[async_trait]
 pub(super) trait Reads<Output>: Send + Sync {
     fn declaration(&self) -> Result<Option<EffectDeclaration>, StageEffectsError>;
+    fn system_type(&self) -> SystemType;
     fn is_continuous(&self) -> bool;
     fn has_pending(&self) -> bool;
     async fn ready(&self) -> Result<(), SourceError> {
@@ -296,6 +302,10 @@ where
 {
     fn declaration(&self) -> Result<Option<EffectDeclaration>, StageEffectsError> {
         <Port<R::Port> as AnswersEffect<QueryCall<R>>>::declaration(&self.port).map(Some)
+    }
+
+    fn system_type(&self) -> SystemType {
+        self.port.system_type()
     }
 
     fn is_continuous(&self) -> bool {

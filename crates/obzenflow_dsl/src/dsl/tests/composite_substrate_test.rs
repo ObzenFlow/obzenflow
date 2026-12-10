@@ -2,10 +2,6 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! FLOWIP-128a substrate fixtures: the two-port test composite (D1), lane
-//! and class vocabulary (D2/D3), deterministic lowering (A2), and the
-//! 128B-shaped role-addressed effect-declaration passthrough.
-
 #[cfg(test)]
 mod tests {
     use std::collections::{HashMap, HashSet};
@@ -144,9 +140,6 @@ mod tests {
         }
     }
 
-    /// Two-output-port composite: `intake -> done` on a data edge, an
-    /// `intake -> failed` status lane, ports `completed` (default, on done)
-    /// and `failed` (on the member that also carries the status feed).
     struct TestBranchComposite {
         name: String,
         with_class: bool,
@@ -298,13 +291,11 @@ mod tests {
     }
 
     #[test]
-    fn two_port_composite_rewrites_edges_by_type_and_default() {
+    fn two_output_composite_rewrites_edges() {
         let mut connections = branch_connections();
         let (stages, artifacts) =
             lower_composites(branch_members(), &mut connections).expect("lowering succeeds");
 
-        // Input edge binds the input port's member; output edges resolve by
-        // the downstream's declared input type (D1).
         assert!(connections.contains(&(
             "src".to_string(),
             "branch__intake".to_string(),
@@ -321,41 +312,35 @@ mod tests {
             EdgeKind::Forward
         )));
 
-        // The status lane is a declared feed on the member that also owns
-        // the `failed` output port.
         assert_eq!(artifacts.internal_feeds.len(), 1);
         let feed = &artifacts.internal_feeds[0];
         assert_eq!(feed.from_stage, "branch__intake");
         assert_eq!(feed.to_stage, "branch__failed");
         assert_eq!(feed.lane, "status");
 
-        // Manifest ports resolved to member stage names.
         let boundary = &artifacts.boundaries["branch"];
         assert_eq!(boundary.subgraph_id, "test_branch:branch");
         assert_eq!(boundary.input().stage_name, "branch__intake");
         assert_eq!(boundary.outputs.len(), 2);
 
-        // Type-directed port choice survives the physical edge rewrite. The
-        // runtime and Studio consume these names rather than re-inferring them
-        // from member position or type metadata (B3).
-        let bound_port = |from: &str, to: &str| {
+        let crossed = |from: &str, to: &str| {
             artifacts
                 .boundary_edges
                 .iter()
                 .find(|edge| edge.from_stage == from && edge.to_stage == to)
-                .and_then(|edge| edge.ports.first())
-                .map(|port| (port.subgraph_id.as_str(), port.port_name.as_str()))
+                .and_then(|edge| edge.crosses.first())
+                .map(|crossed| (crossed.subgraph_id.as_str(), crossed.name.as_str()))
         };
         assert_eq!(
-            bound_port("src", "branch__intake"),
+            crossed("src", "branch__intake"),
             Some(("test_branch:branch", "in"))
         );
         assert_eq!(
-            bound_port("branch__done", "ok_sink"),
+            crossed("branch__done", "ok_sink"),
             Some(("test_branch:branch", "completed"))
         );
         assert_eq!(
-            bound_port("branch__failed", "err_sink"),
+            crossed("branch__failed", "err_sink"),
             Some(("test_branch:branch", "failed"))
         );
 
@@ -497,13 +482,13 @@ mod tests {
             "unexpected: {message}"
         );
         assert!(
-            message.contains("owned by both output ports 'first' and 'second'"),
+            message.contains("owned by both outputs 'first' and 'second'"),
             "unexpected: {message}"
         );
     }
 
     #[test]
-    fn unmatched_downstream_binds_default_port() {
+    fn unmatched_downstream_binds_default_output() {
         let mut members = branch_members();
         members.insert(
             "odd_sink".to_string(),
@@ -525,9 +510,6 @@ mod tests {
         let (_stages, _artifacts) =
             lower_composites(members, &mut connections).expect("lowering succeeds");
 
-        // No port carries UnrelatedP, so the edge binds the default output
-        // port; the type mismatch then surfaces at the member level through
-        // ordinary edge validation (exercised in the flow-build tests).
         assert!(connections.contains(&(
             "branch__done".to_string(),
             "odd_sink".to_string(),
@@ -589,9 +571,9 @@ mod tests {
             .find(|edge| edge.from_stage == "alpha__done" && edge.to_stage == "beta__intake")
             .expect("rewritten boundary edge");
         let refs: HashSet<_> = edge
-            .ports
+            .crosses
             .iter()
-            .map(|port| (port.subgraph_id.as_str(), port.port_name.as_str()))
+            .map(|crossed| (crossed.subgraph_id.as_str(), crossed.name.as_str()))
             .collect();
         assert_eq!(
             refs,

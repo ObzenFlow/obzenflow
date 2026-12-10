@@ -617,6 +617,70 @@ mod tests {
     }
 
     #[test]
+    fn source_row_each_family_names_port() {
+        use obzenflow_topology::PortRelation;
+        let sync_exact = SyncExactSource;
+        let async_exact = AsyncExactSource;
+        let in_process = InProcessSource;
+        let infinite_exact = InfiniteExactSource;
+        let async_infinite_exact = AsyncInfiniteExactSource;
+        let application = obzenflow_runtime::events::subscribe(decode::<InputEvent>())
+            .through(Port::to(ApplicationInput));
+        let descriptors: [Box<dyn StageDescriptor>; 7] = [
+            crate::source!(name: "source", InputEvent => sync_exact),
+            crate::source!(name: "async_source", InputEvent => async_exact),
+            crate::source!(name: "in_process", InputEvent => in_process),
+            crate::source!(name: "infinite", InputEvent => infinite_exact),
+            crate::source!(
+                name: "async_infinite",
+                InputEvent => async_infinite_exact
+            ),
+            crate::source!(name: "application", InputEvent => application),
+            Box::new(
+                crate::dsl::stage_descriptor::AsyncFiniteSourceDescriptor::new(
+                    "placeholder",
+                    obzenflow_runtime::__private::AdmittedSource::finite_placeholder(None),
+                ),
+            ),
+        ];
+        let rows: Vec<_> = descriptors
+            .iter()
+            .map(|descriptor| crate::dsl::port_rows::port_rows(descriptor.as_ref()))
+            .collect();
+        for row in &rows {
+            assert_eq!(row.len(), 1);
+            assert!(row[0].requests.is_empty());
+            assert!(row[0].resource.is_none());
+        }
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row[0].relation, row[0].port.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (PortRelation::Reads, "ExactInput"),
+                (PortRelation::Reads, "ExactInput"),
+                (PortRelation::Reads, "ExactInput"),
+                (PortRelation::Receives, "Events"),
+                (PortRelation::Receives, "Events"),
+                (PortRelation::Receives, "Events"),
+                (PortRelation::Reads, "PlaceholderInput"),
+            ]
+        );
+    }
+
+    #[test]
+    fn push_source_row_returns_receiver_type() {
+        let live = live_input::<InputEvent>();
+        let descriptor = crate::source!(name: "live", InputEvent => live);
+        let rows = crate::dsl::port_rows::port_rows(descriptor.as_ref());
+        assert_eq!(rows[0].port, "Events");
+        assert_eq!(
+            rows[0].system,
+            "obzenflow_runtime::events::channel::SourceReceiver"
+        );
+    }
+
+    #[test]
     fn flow_evidence_console_sink_lists_at_least_once() {
         use obzenflow_core::event::EffectGuarantee;
         let console = obzenflow_adapters::sinks::ConsoleSink::<OutputEvent, _>::new(

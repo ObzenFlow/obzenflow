@@ -63,6 +63,7 @@ impl AdmittedSource<PlaceholderRows> {
                 context: None,
             },
             continuation: SourceContinuation::Refuse,
+            system_type: port.system_type(),
         }
     }
 }

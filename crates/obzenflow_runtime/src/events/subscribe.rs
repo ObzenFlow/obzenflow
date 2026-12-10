@@ -117,6 +117,7 @@ mod kind {
 
 impl PortKind for dyn Events {
     type Kind = kind::EventKind;
+    const NAME: &'static str = "Events";
 }
 
 #[doc(hidden)]

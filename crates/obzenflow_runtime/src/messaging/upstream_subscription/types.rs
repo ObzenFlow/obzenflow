@@ -20,12 +20,13 @@ use std::sync::Arc;
 
 use crate::pipeline::config::CycleGuardConfig;
 
-/// One input-port activation stamp selected from the durable topology cut
-/// (FLOWIP-128a B3). The containing map supplies the physical upstream stage.
+/// `CompositeEntrySpec` names the composite input whose activation a
+/// subscription stamps on each fact that it reads. The map that holds it is
+/// keyed by the physical upstream stage.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompositeEntrySpec {
     pub composite_id: CompositeId,
-    pub port_name: String,
+    pub input: String,
     pub event_types: Vec<EventType>,
 }
 

@@ -569,10 +569,12 @@ where
 {
     let declaration = read.declaration();
     let continuation = read.continuation();
+    let system_type = read.system_type();
     super::prepared::AdmittedSource {
         handler: handler(DrivenReads::new(read.into_driven(), deadline)),
         continuation,
         declaration,
+        system_type,
     }
 }
 

@@ -163,14 +163,37 @@ struct PendingPort {
     recipe: PortRecipe,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SystemType(&'static str);
+
+impl SystemType {
+    pub(crate) fn of<T: ?Sized>() -> Self {
+        let mut path = std::any::type_name::<T>();
+        while let Some(inner) = path.strip_prefix("alloc::sync::Arc<") {
+            path = inner;
+        }
+        let end = path.find(['<', ',', '>']).unwrap_or(path.len());
+        Self(&path[..end])
+    }
+
+    pub(crate) fn path(self) -> &'static str {
+        self.0
+    }
+}
+
 pub(crate) struct SystemPort {
     coordinate: BindingCoordinate,
     recipe: PortRecipe,
+    system_type: SystemType,
 }
 
 impl SystemPort {
     pub(crate) fn ordinal(&self) -> u64 {
         self.coordinate.ordinal()
+    }
+
+    pub(crate) fn system_type(&self) -> SystemType {
+        self.system_type
     }
 
     pub(crate) fn eager_system<P>(&self) -> Option<Arc<P>>
@@ -198,7 +221,7 @@ impl SystemPort {
             .ok_or(EffectPortResolutionError::ClientConstructionFailed)
     }
 
-    pub(crate) fn eager<P>(port: Arc<P>) -> Self
+    pub(crate) fn eager<P>(port: Arc<P>, system_type: SystemType) -> Self
     where
         P: ?Sized + Send + Sync + 'static,
     {
@@ -209,6 +232,7 @@ impl SystemPort {
                 port: Arc::new(port),
                 metadata: Arc::new(Arc::new(NoPortMetadata)),
             }),
+            system_type,
         }
     }
 
@@ -235,10 +259,11 @@ impl SystemPort {
         Self {
             coordinate: BindingCoordinate::mint(),
             recipe: PortRecipe::Deferred(erased),
+            system_type: SystemType::of::<S>(),
         }
     }
 
-    pub(crate) fn deferred<P>(resolver: EffectPortResolver<P>) -> Self
+    pub(crate) fn deferred<P>(resolver: EffectPortResolver<P>, system_type: SystemType) -> Self
     where
         P: ?Sized + Send + Sync + 'static,
     {
@@ -253,6 +278,7 @@ impl SystemPort {
         Self {
             coordinate: BindingCoordinate::mint(),
             recipe: PortRecipe::Deferred(erased),
+            system_type,
         }
     }
 }

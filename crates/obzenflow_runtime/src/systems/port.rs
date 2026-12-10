@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-use crate::effects::ports::SystemPort;
+use crate::effects::ports::{SystemPort, SystemType};
 use crate::effects::{EffectPortResolutionError, LogicalEffectBindingName};
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -84,6 +84,7 @@ impl<P: ?Sized + Send + Sync + 'static> Port<P> {
     {
         Self::over(SystemPort::eager(
             <PortImpl<S> as ServesPort<P, S>>::coerce(Arc::new(system)),
+            SystemType::of::<S>(),
         ))
     }
 
@@ -111,11 +112,14 @@ impl<P: ?Sized + Send + Sync + 'static> Port<P> {
         C: super::SystemConfig,
         PortImpl<C::System>: ServesPort<P, C::System>,
     {
-        Self::over(SystemPort::deferred::<P>(Arc::new(move || {
-            config.resolve().map(|system| {
-                <PortImpl<C::System> as ServesPort<P, C::System>>::coerce(Arc::new(system))
-            })
-        })))
+        Self::over(SystemPort::deferred::<P>(
+            Arc::new(move || {
+                config.resolve().map(|system| {
+                    <PortImpl<C::System> as ServesPort<P, C::System>>::coerce(Arc::new(system))
+                })
+            }),
+            SystemType::of::<C::System>(),
+        ))
     }
 
     #[doc(hidden)]
@@ -144,6 +148,10 @@ impl<P: ?Sized + Send + Sync + 'static> Port<P> {
         self.port.resolve_system::<P>()
     }
 
+    pub(crate) fn system_type(&self) -> SystemType {
+        self.port.system_type()
+    }
+
     pub(crate) fn binding_name(&self) -> LogicalEffectBindingName {
         LogicalEffectBindingName::new(format!("port.{}", self.port.ordinal()))
             .expect("a port coordinate forms a binding name")
@@ -166,6 +174,7 @@ pub trait ServesPort<P: ?Sized, T> {
 #[doc(hidden)]
 pub trait PortKind {
     type Kind;
+    const NAME: &'static str;
 }
 
 #[doc(hidden)]
@@ -299,5 +308,41 @@ mod tests {
             3,
             "both ports hold the one instance"
         );
+    }
+
+    struct Generic<T>(T);
+
+    impl<T: Send + Sync> EntryLedger for Generic<T> {
+        fn append(&self, _: &AppendEntry) -> Result<EntryAppended, EffectError> {
+            Ok(EntryAppended)
+        }
+    }
+
+    const LEDGER: &str = "obzenflow_runtime::systems::port::tests::Ledger";
+
+    #[test]
+    fn system_type_arc_wrapper_removed() {
+        let ledger: Port<dyn EntryLedger> = Port::to(Arc::new(Ledger));
+        assert_eq!(ledger.system_type().path(), LEDGER);
+    }
+
+    #[test]
+    fn system_type_generic_arguments_dropped() {
+        let ledger: Port<dyn EntryLedger> = Port::to(Generic(vec![Arc::new(1_u8)]));
+        assert_eq!(
+            ledger.system_type().path(),
+            "obzenflow_runtime::systems::port::tests::Generic"
+        );
+    }
+
+    #[test]
+    fn deferred_port_unresolved_returns_system_type() {
+        let built = Arc::new(AtomicUsize::new(0));
+        let feed: Port<dyn EntryFeed> = Port::deferred(LedgerSettings(Arc::clone(&built)));
+        let read = <Port<dyn EntryFeed> as AnswersEffect<QueryCall<NextEntry>>>::declaration(&feed)
+            .unwrap();
+        assert_eq!(read.system_type(), Some(LEDGER));
+        assert_eq!(read.port(), Some("EntryFeed"));
+        assert_eq!(built.load(Ordering::SeqCst), 0);
     }
 }

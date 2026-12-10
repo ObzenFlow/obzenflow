@@ -186,16 +186,31 @@ pub(crate) fn compute_flow_lifecycle_metrics(
     }
 }
 
-/// Build exact named graph cuts from durable topology edge-port bindings
-/// (FLOWIP-128a B3). `collapsible` is presentation metadata and never gates
-/// backend projection.
 pub(crate) fn composite_boundaries_from_topology(
     topology: &obzenflow_topology::Topology,
 ) -> Vec<obzenflow_core::metrics::CompositeBoundary> {
     use crate::id_conversions::StageIdExt;
     use obzenflow_core::id::{CompositeId, StageId};
     use obzenflow_core::metrics::{
-        BoundaryDirection, CompositeBoundary, CompositeBoundaryEdge, CompositeBoundaryPort,
+        BoundaryDirection, CompositeBoundary, CompositeBoundaryEdge, CompositeBoundarySpec,
+    };
+
+    let specs = |declared: &[obzenflow_topology::BoundarySpec]| {
+        let mut specs: Vec<_> = declared
+            .iter()
+            .map(|spec| CompositeBoundarySpec {
+                name: spec.name.clone(),
+                member: StageId::from_topology_id(spec.member_stage_id),
+                payload_event_types: spec
+                    .payload_event_types
+                    .iter()
+                    .cloned()
+                    .map(obzenflow_core::EventType::from)
+                    .collect(),
+            })
+            .collect();
+        specs.sort_by(|left, right| left.name.cmp(&right.name));
+        specs
     };
 
     let mut boundaries: Vec<_> = topology
@@ -208,49 +223,31 @@ pub(crate) fn composite_boundaries_from_topology(
                 .map(|id| StageId::from_topology_id(*id))
                 .collect();
 
-            let mut ports: Vec<_> = subgraph
-                .boundary_ports
-                .iter()
-                .map(|port| CompositeBoundaryPort {
-                    name: port.name.clone(),
-                    direction: match port.direction {
-                        obzenflow_topology::PortDirection::Input => BoundaryDirection::Inbound,
-                        obzenflow_topology::PortDirection::Output => BoundaryDirection::Outbound,
-                    },
-                    member: StageId::from_topology_id(port.member_stage_id),
-                    payload_event_types: port
-                        .payload_event_types
-                        .iter()
-                        .cloned()
-                        .map(obzenflow_core::EventType::from)
-                        .collect(),
-                })
-                .collect();
-            ports.sort_by(|left, right| {
-                (left.direction.as_str(), left.name.as_str())
-                    .cmp(&(right.direction.as_str(), right.name.as_str()))
-            });
+            let inputs = specs(subgraph.inputs.as_slice());
+            let outputs = specs(subgraph.outputs.as_slice());
 
             let mut edges = Vec::new();
             for edge in topology.edges() {
-                for port_ref in &edge.composite_ports {
-                    if port_ref.subgraph_id != subgraph.subgraph_id {
+                for crossed in &edge.crosses {
+                    if crossed.subgraph_id != subgraph.subgraph_id {
                         continue;
                     }
-                    let Some(port) = ports.iter().find(|port| port.name == port_ref.port_name)
-                    else {
-                        // Topology validation rejects this before runtime build.
+                    let direction = if inputs.iter().any(|input| input.name == crossed.name) {
+                        BoundaryDirection::Inbound
+                    } else if outputs.iter().any(|output| output.name == crossed.name) {
+                        BoundaryDirection::Outbound
+                    } else {
                         continue;
                     };
                     let upstream = StageId::from_topology_id(edge.from);
                     let downstream = StageId::from_topology_id(edge.to);
-                    let (member, peer) = match port.direction {
+                    let (member, peer) = match direction {
                         BoundaryDirection::Inbound => (downstream, upstream),
                         BoundaryDirection::Outbound => (upstream, downstream),
                     };
                     edges.push(CompositeBoundaryEdge {
-                        port: port.name.clone(),
-                        direction: port.direction,
+                        name: crossed.name.clone(),
+                        direction,
                         member,
                         peer,
                         upstream,
@@ -261,13 +258,13 @@ pub(crate) fn composite_boundaries_from_topology(
             edges.sort_by(|left, right| {
                 (
                     left.direction.as_str(),
-                    left.port.as_str(),
+                    left.name.as_str(),
                     left.upstream,
                     left.downstream,
                 )
                     .cmp(&(
                         right.direction.as_str(),
-                        right.port.as_str(),
+                        right.name.as_str(),
                         right.upstream,
                         right.downstream,
                     ))
@@ -276,7 +273,8 @@ pub(crate) fn composite_boundaries_from_topology(
             CompositeBoundary {
                 composite_id: CompositeId::new(subgraph.subgraph_id.clone()),
                 members,
-                ports,
+                inputs,
+                outputs,
                 edges,
             }
         })

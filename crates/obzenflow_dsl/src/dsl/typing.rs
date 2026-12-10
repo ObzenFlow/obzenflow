@@ -1540,6 +1540,14 @@ impl StageDescriptor for TypedStageDescriptor {
         self.inner.ai_config_sections()
     }
 
+    fn ai_model_families(&self) -> Vec<(&'static str, &'static str)> {
+        self.inner.ai_model_families()
+    }
+
+    fn source_system_type(&self) -> Option<&'static str> {
+        self.inner.source_system_type()
+    }
+
     fn sink_batch_defaults(&self) -> Option<obzenflow_runtime::effects::SinkBatchDefaults> {
         self.inner.sink_batch_defaults()
     }
@@ -2788,6 +2796,14 @@ impl StageDescriptor for DeterministicOrdererOverride {
 
     fn ai_config_sections(&self) -> Vec<(&'static str, &'static str)> {
         self.inner.ai_config_sections()
+    }
+
+    fn ai_model_families(&self) -> Vec<(&'static str, &'static str)> {
+        self.inner.ai_model_families()
+    }
+
+    fn source_system_type(&self) -> Option<&'static str> {
+        self.inner.source_system_type()
     }
 
     fn sink_batch_defaults(&self) -> Option<obzenflow_runtime::effects::SinkBatchDefaults> {

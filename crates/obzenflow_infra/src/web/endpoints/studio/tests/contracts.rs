@@ -20,8 +20,8 @@ use obzenflow_core::journal::Journal;
 use obzenflow_core::JournalOwner;
 use obzenflow_core::{event::journal_record::ChainJournalRecord, StageId};
 use obzenflow_topology::{
-    BoundaryPortSpec, CompositePortRef, DirectedEdge, EdgeKind, PortDirection, StageInfo,
-    StageType, Topology, TopologySubgraphInfo,
+    BoundarySpec, CompositeBoundaryRef, DirectedEdge, EdgeKind, StageInfo, StageType, Topology,
+    TopologySubgraphInfo,
 };
 
 fn dual_composite_edge() -> (
@@ -42,9 +42,8 @@ fn dual_composite_edge() -> (
         vec![checkout],
         true,
     )
-    .with_boundary_ports(vec![BoundaryPortSpec::new(
+    .with_outputs(vec![BoundarySpec::new(
         "completed",
-        PortDirection::Output,
         checkout,
         vec!["checkout.completed".to_string()],
         true,
@@ -60,9 +59,8 @@ fn dual_composite_edge() -> (
         vec![audit],
         true,
     )
-    .with_boundary_ports(vec![BoundaryPortSpec::new(
+    .with_inputs(vec![BoundarySpec::new(
         "in",
-        PortDirection::Input,
         audit,
         vec!["checkout.completed".to_string()],
         true,
@@ -73,9 +71,9 @@ fn dual_composite_edge() -> (
             StageInfo::new(audit, "audit", StageType::Transform),
         ],
         vec![
-            DirectedEdge::new(checkout, audit, EdgeKind::Forward).with_composite_ports(vec![
-                CompositePortRef::new("saga:checkout", "completed"),
-                CompositePortRef::new("audit:orders", "in"),
+            DirectedEdge::new(checkout, audit, EdgeKind::Forward).with_crosses(vec![
+                CompositeBoundaryRef::new("saga:checkout", "completed"),
+                CompositeBoundaryRef::new("audit:orders", "in"),
             ]),
         ],
     )
@@ -157,12 +155,12 @@ async fn contract_frame_keeps_one_physical_cursor_and_both_composite_aliases() {
         serde_json::json!([
             {
                 "composite_id": "audit:orders",
-                "port": "in",
+                "name": "in",
                 "direction": "inbound"
             },
             {
                 "composite_id": "saga:checkout",
-                "port": "completed",
+                "name": "completed",
                 "direction": "outbound"
             }
         ])

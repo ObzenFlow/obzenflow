@@ -187,6 +187,7 @@ impl EffectContext {
     /// # #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
     /// # struct Entry;
     /// # impl obzenflow_core::TypedPayload for Entry { const EVENT_TYPE: &'static str = "docs.transaction.entry"; }
+    /// #[obzenflow_runtime::effects::port]
     /// #[async_trait]
     /// trait LedgerPort: Send + Sync {
     ///     async fn append(&self, tx: EffectCommitHandle<Entry>) -> Result<Entry, EffectError>;
@@ -198,6 +199,7 @@ impl EffectContext {
     /// #[async_trait]
     /// impl CallRequest for AppendEntry {
     ///     const EFFECT_TYPE: &'static str = "docs.transaction.append";
+    ///     const METHOD: &'static str = "append";
     ///     type Guarantee = ExactlyOnceTransactional;
     ///     type Port = dyn LedgerPort;
     ///     type Outcome = Entry;
@@ -221,6 +223,7 @@ impl EffectContext {
     /// # #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
     /// # struct Entry;
     /// # impl obzenflow_core::TypedPayload for Entry { const EVENT_TYPE: &'static str = "docs.transaction.entry"; }
+    /// # #[obzenflow_runtime::effects::port]
     /// # #[async_trait]
     /// # trait LedgerPort: Send + Sync {
     /// #     async fn append(&self, tx: EffectCommitHandle<Entry>) -> Result<Entry, EffectError>;
@@ -230,6 +233,7 @@ impl EffectContext {
     /// #[async_trait]
     /// impl CallRequest for AppendEntry {
     ///     const EFFECT_TYPE: &'static str = "docs.transaction.append";
+    ///     const METHOD: &'static str = "append";
     ///     type Guarantee = ExactlyOnceIdempotent;
     ///     type Port = dyn LedgerPort;
     ///     type Outcome = Entry;

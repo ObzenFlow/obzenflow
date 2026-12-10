@@ -6,6 +6,7 @@ use super::hosted::{receipt_key, HostedAdmission, HostedFact, HostedMember, Rece
 use super::read::{Admission, ReadEnd, Reads, SourceOutput};
 use super::{SourceContinuation, SourceError};
 use crate::commands::StageEffectsError;
+use crate::effects::ports::SystemType;
 use crate::effects::{EffectDeclaration, EffectError, EffectsCore};
 use crate::events::{
     prove_journal_form, ArrivalKind, Events, IngressDecoder, IngressReceiptSender, IngressRecord,
@@ -100,6 +101,10 @@ impl<D: IngressDecoder> EventReads<D> {
 impl<D: IngressDecoder> Reads<D::Output> for EventReads<D> {
     fn declaration(&self) -> Result<Option<EffectDeclaration>, StageEffectsError> {
         Ok(None)
+    }
+
+    fn system_type(&self) -> SystemType {
+        self.port.system_type()
     }
 
     fn is_continuous(&self) -> bool {

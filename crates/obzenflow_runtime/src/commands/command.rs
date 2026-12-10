@@ -478,7 +478,7 @@ pub trait AnswersEffect<E: Effect> {
 
 impl<P, R> AnswersEffect<Call<R>> for Port<P>
 where
-    P: ?Sized + PortEffects + Send + Sync + 'static,
+    P: ?Sized + PortEffects + crate::systems::PortKind + Send + Sync + 'static,
     R: CallRequest<Port = P>,
 {
     fn declaration(&self) -> Result<EffectDeclaration, StageEffectsError> {
@@ -490,9 +490,13 @@ where
         )
         .bind_system(call_port_slot::<R>(), &self.port)?
         .finish()?;
-        Ok(EffectDeclaration::for_binding::<Call<R>>(
-            binding.declaration_binding(),
-        ))
+        Ok(
+            EffectDeclaration::for_binding::<Call<R>>(binding.declaration_binding()).through_port(
+                <P as crate::systems::PortKind>::NAME,
+                self.system_type(),
+                Some(R::METHOD),
+            ),
+        )
     }
 }
 

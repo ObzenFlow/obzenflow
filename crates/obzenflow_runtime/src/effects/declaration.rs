@@ -136,6 +136,14 @@ pub struct EffectDeclaration {
     /// Public facts this effect may author. Recorded replies project an empty
     /// set and therefore never enter an outcome contract.
     public_outcome_fact_types: Vec<TypedFactType>,
+    port: Option<DeclaredPort>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DeclaredPort {
+    name: &'static str,
+    system_type: super::ports::SystemType,
+    method: Option<&'static str>,
 }
 
 impl EffectDeclaration {
@@ -178,11 +186,41 @@ impl EffectDeclaration {
             public_outcome_fact_types: <<E::OutcomeSemantics as EffectOutcomeSemantics<
                 E::Outcome,
             >>::PublicFacts as Outcome>::member_fact_types(),
+            port: None,
         }
+    }
+
+    pub(crate) fn through_port(
+        mut self,
+        name: &'static str,
+        system_type: super::ports::SystemType,
+        method: Option<&'static str>,
+    ) -> Self {
+        self.port = Some(DeclaredPort {
+            name,
+            system_type,
+            method,
+        });
+        self
     }
 
     pub fn effect_type(&self) -> &'static str {
         self.effect_type
+    }
+
+    #[doc(hidden)]
+    pub fn port(&self) -> Option<&'static str> {
+        self.port.map(|port| port.name)
+    }
+
+    #[doc(hidden)]
+    pub fn system_type(&self) -> Option<&'static str> {
+        self.port.map(|port| port.system_type.path())
+    }
+
+    #[doc(hidden)]
+    pub fn method(&self) -> Option<&'static str> {
+        self.port.and_then(|port| port.method)
     }
 
     pub fn guarantee(&self) -> EffectGuarantee {

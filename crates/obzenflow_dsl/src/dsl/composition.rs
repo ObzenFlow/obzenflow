@@ -2,17 +2,6 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! First-class composite substrate (FLOWIP-128a).
-//!
-//! A composite is a named, typed graph fragment that expands into ordinary
-//! stages before topology validation and runtime build. Flows collect
-//! `FlowMember`s; `lower_composites` consumes them and returns pure stage
-//! descriptors, so post-lowering code cannot name a composite. Expansion
-//! output is validated here: role grammar and uniqueness, lane vocabulary,
-//! exact event-typed feed payloads, edge endpoints against declared roles,
-//! and boundary port rules. Nested composites are unrepresentable: members
-//! are `StageDescriptor`s and `CompositeDescriptor` is a disjoint trait.
-
 use crate::dsl::stage_descriptor::StageDescriptor;
 use crate::dsl::typing::TypeHint;
 use obzenflow_core::TypedPayload;
@@ -136,18 +125,27 @@ pub struct InternalFeedSpec {
     pub visibility: FactVisibility,
 }
 
-struct PortDecl {
+struct BoundaryDecl {
     name: String,
     role: String,
-    direction: PortDirection,
+    side: BoundarySide,
     payloads: Vec<TypeHint>,
     default: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PortDirection {
+enum BoundarySide {
     Input,
     Output,
+}
+
+impl BoundarySide {
+    fn word(self) -> &'static str {
+        match self {
+            Self::Input => "input",
+            Self::Output => "output",
+        }
+    }
 }
 
 /// Build context a composite declares itself into during `expand`.
@@ -159,7 +157,7 @@ pub struct CompositeBuildContext {
     edges: Vec<EdgeDecl>,
     joins: Vec<super::topology::AuthoredConnection>,
     feeds: Vec<InternalFeedSpec>,
-    ports: Vec<PortDecl>,
+    boundary: Vec<BoundaryDecl>,
     /// Declaration order across plain edges and feeds, preserved into the
     /// manifest's internal-edge list (presentation order is authored order).
     edge_decl_order: Vec<EdgeRef>,
@@ -182,7 +180,7 @@ impl CompositeBuildContext {
             edges: Vec::new(),
             joins: Vec::new(),
             feeds: Vec::new(),
-            ports: Vec::new(),
+            boundary: Vec::new(),
             edge_decl_order: Vec::new(),
         }
     }
@@ -306,58 +304,58 @@ pub struct BoundaryBuilder<'a> {
 }
 
 impl<'a> BoundaryBuilder<'a> {
-    pub fn input(self, name: &str, role: &str) -> PortBuilder<'a> {
-        self.push_port(name, role, PortDirection::Input)
+    pub fn input(self, name: &str, role: &str) -> BoundarySpecBuilder<'a> {
+        self.push_boundary(name, role, BoundarySide::Input)
     }
 
-    pub fn output(self, name: &str, role: &str) -> PortBuilder<'a> {
-        self.push_port(name, role, PortDirection::Output)
+    pub fn output(self, name: &str, role: &str) -> BoundarySpecBuilder<'a> {
+        self.push_boundary(name, role, BoundarySide::Output)
     }
 
-    fn push_port(self, name: &str, role: &str, direction: PortDirection) -> PortBuilder<'a> {
-        self.ctx.ports.push(PortDecl {
+    fn push_boundary(self, name: &str, role: &str, side: BoundarySide) -> BoundarySpecBuilder<'a> {
+        self.ctx.boundary.push(BoundaryDecl {
             name: name.to_string(),
             role: role.to_string(),
-            direction,
+            side,
             payloads: Vec::new(),
             default: false,
         });
-        let index = self.ctx.ports.len() - 1;
-        PortBuilder {
+        let index = self.ctx.boundary.len() - 1;
+        BoundarySpecBuilder {
             ctx: self.ctx,
             index,
         }
     }
 }
 
-pub struct PortBuilder<'a> {
+pub struct BoundarySpecBuilder<'a> {
     ctx: &'a mut CompositeBuildContext,
     index: usize,
 }
 
-impl<'a> PortBuilder<'a> {
+impl<'a> BoundarySpecBuilder<'a> {
     pub fn payload<T: TypedPayload + 'static>(self) -> Self {
-        self.ctx.ports[self.index]
+        self.ctx.boundary[self.index]
             .payloads
             .push(TypeHint::exact_payload::<T>());
         self
     }
 
     pub(crate) fn payload_hints(self, hints: Vec<TypeHint>) -> Self {
-        self.ctx.ports[self.index].payloads.extend(hints);
+        self.ctx.boundary[self.index].payloads.extend(hints);
         self
     }
 
     pub fn default(self) -> Self {
-        self.ctx.ports[self.index].default = true;
+        self.ctx.boundary[self.index].default = true;
         self
     }
 
-    pub fn input(self, name: &str, role: &str) -> PortBuilder<'a> {
+    pub fn input(self, name: &str, role: &str) -> BoundarySpecBuilder<'a> {
         BoundaryBuilder { ctx: self.ctx }.input(name, role)
     }
 
-    pub fn output(self, name: &str, role: &str) -> PortBuilder<'a> {
+    pub fn output(self, name: &str, role: &str) -> BoundarySpecBuilder<'a> {
         BoundaryBuilder { ctx: self.ctx }.output(name, role)
     }
 }
@@ -387,41 +385,35 @@ impl fmt::Debug for ExpandedMember {
     }
 }
 
-/// A boundary port resolved to its member stage name.
 #[derive(Clone, Debug)]
-pub struct ResolvedPort {
+pub struct ResolvedBoundarySpec {
     pub name: String,
     pub role: String,
     pub stage_name: String,
-    pub direction: PortDirection,
     pub payloads: Vec<TypeHint>,
     pub default: bool,
 }
 
-/// The composite boundary after expansion (FLOWIP-128a D1).
 #[derive(Clone, Debug, Default)]
 pub struct ResolvedBoundary {
     /// Stable manifest identity assigned by composite lowering.
     pub subgraph_id: String,
-    pub inputs: Vec<ResolvedPort>,
-    pub outputs: Vec<ResolvedPort>,
+    pub inputs: Vec<ResolvedBoundarySpec>,
+    pub outputs: Vec<ResolvedBoundarySpec>,
 }
 
 #[derive(Debug)]
-pub enum PortResolveError {
+pub enum OutputResolveError {
     Ambiguous {
-        ports: Vec<String>,
+        outputs: Vec<String>,
         input_display: String,
     },
-    NoDefaultPort,
+    NoDefaultOutput,
 }
 
 impl ResolvedBoundary {
-    /// The single input port (validated at expansion).
-    pub fn input(&self) -> &ResolvedPort {
-        self.inputs
-            .first()
-            .expect("expansion validated one input port")
+    pub fn input(&self) -> &ResolvedBoundarySpec {
+        self.inputs.first().expect("expansion validated one input")
     }
 
     /// D1 resolution: unique typed match wins, default fallback, ambiguity
@@ -429,19 +421,19 @@ impl ResolvedBoundary {
     pub fn resolve_output(
         &self,
         downstream_hint: Option<&TypeHint>,
-    ) -> Result<&ResolvedPort, PortResolveError> {
+    ) -> Result<&ResolvedBoundarySpec, OutputResolveError> {
         if let Some(TypeHint::Exact {
             type_id,
             display_name,
             ..
         }) = downstream_hint
         {
-            let matches: Vec<&ResolvedPort> = self
+            let matches: Vec<&ResolvedBoundarySpec> = self
                 .outputs
                 .iter()
-                .filter(|port| {
-                    port.payloads.iter().any(|payload| {
-                        matches!(payload, TypeHint::Exact { type_id: port_type, .. } if port_type == type_id)
+                .filter(|output| {
+                    output.payloads.iter().any(|payload| {
+                        matches!(payload, TypeHint::Exact { type_id: output_type, .. } if output_type == type_id)
                     })
                 })
                 .collect();
@@ -449,8 +441,8 @@ impl ResolvedBoundary {
                 [single] => return Ok(single),
                 [] => {}
                 many => {
-                    return Err(PortResolveError::Ambiguous {
-                        ports: many.iter().map(|p| p.name.clone()).collect(),
+                    return Err(OutputResolveError::Ambiguous {
+                        outputs: many.iter().map(|output| output.name.clone()).collect(),
                         input_display: display_name.clone(),
                     })
                 }
@@ -458,16 +450,15 @@ impl ResolvedBoundary {
         }
         self.outputs
             .iter()
-            .find(|port| port.default)
-            .ok_or(PortResolveError::NoDefaultPort)
+            .find(|output| output.default)
+            .ok_or(OutputResolveError::NoDefaultOutput)
     }
 
-    /// Human-readable port inventory for diagnostics.
     pub fn describe_outputs(&self) -> String {
         self.outputs
             .iter()
-            .map(|port| {
-                let payloads: Vec<&str> = port
+            .map(|output| {
+                let payloads: Vec<&str> = output
                     .payloads
                     .iter()
                     .map(|hint| match hint {
@@ -475,7 +466,7 @@ impl ResolvedBoundary {
                         TypeHint::Unspecified => "unspecified",
                     })
                     .collect();
-                format!("{} ({})", port.name, payloads.join(", "))
+                format!("{} ({})", output.name, payloads.join(", "))
             })
             .collect::<Vec<_>>()
             .join(", ")
@@ -653,54 +644,53 @@ impl CompositeBuildContext {
             }
         }
 
-        // Boundary ports (D1): reference declared roles, exact payloads,
-        // unique names, exactly one input port, exactly one default output.
-        let mut port_names = std::collections::HashSet::new();
+        let mut boundary_names = std::collections::HashSet::new();
         let mut payload_owners: std::collections::HashMap<
-            (PortDirection, std::any::TypeId),
+            (BoundarySide, std::any::TypeId),
             String,
         > = std::collections::HashMap::new();
-        for port in &self.ports {
-            if !known(&port.role) {
-                return Err(unknown_role("boundary port", &port.role));
+        for decl in &self.boundary {
+            let side = decl.side.word();
+            if !known(&decl.role) {
+                return Err(unknown_role(&format!("{side} '{}'", decl.name), &decl.role));
             }
-            if port.payloads.is_empty() || !exact_hints_only(&port.payloads) {
+            if decl.payloads.is_empty() || !exact_hints_only(&decl.payloads) {
                 return Err(CompositeBuildError::new(format!(
-                    "composite '{composite}': boundary port '{}' must declare exact event-typed payloads",
-                    port.name
+                    "composite '{composite}': {side} '{}' must declare exact event-typed payloads",
+                    decl.name
                 )));
             }
-            if !port_names.insert(port.name.clone()) {
+            if !boundary_names.insert(decl.name.clone()) {
                 return Err(CompositeBuildError::new(format!(
-                    "composite '{composite}': duplicate boundary port name '{}'",
-                    port.name
+                    "composite '{composite}': duplicate input or output name '{}'",
+                    decl.name
                 )));
             }
 
             let member = self
                 .members
                 .iter()
-                .find(|member| member.role == port.role)
+                .find(|member| member.role == decl.role)
                 .expect("boundary role validated above");
             let descriptor = member.descriptor.as_ref().expect("members validated above");
-            let member_stage = format!("{binding}__{}", port.role);
-            if port.direction == PortDirection::Input
+            let member_stage = format!("{binding}__{}", decl.role);
+            if decl.side == BoundarySide::Input
                 && descriptor.stage_type() == obzenflow_core::event::context::StageType::Join
             {
                 return Err(CompositeBuildError::new(format!(
-                    "composite '{composite}': input boundary port '{}' is owned by join member '{member_stage}'; join-owned composite inputs are not supported",
-                    port.name
+                    "composite '{composite}': input '{}' is owned by join member '{member_stage}'; join-owned composite inputs are not supported",
+                    decl.name
                 )));
             }
             let metadata = descriptor.typing_metadata().ok_or_else(|| {
                 CompositeBuildError::new(format!(
-                    "composite '{composite}': boundary port '{}' on role '{}' (member '{member_stage}') cannot be validated because the member has no typing metadata",
-                    port.name, port.role
+                    "composite '{composite}': the build cannot check {side} '{}' on role '{}' (member '{member_stage}'), because the member has no typing metadata",
+                    decl.name, decl.role
                 ))
             })?;
 
             let mut declared_ids = std::collections::HashSet::new();
-            for payload in &port.payloads {
+            for payload in &decl.payloads {
                 let TypeHint::Exact {
                     type_id,
                     display_name,
@@ -711,26 +701,21 @@ impl CompositeBuildContext {
                 };
                 if !declared_ids.insert(*type_id) {
                     return Err(CompositeBuildError::new(format!(
-                        "composite '{composite}': boundary port '{}' on role '{}' (member '{member_stage}') declares payload '{display_name}' more than once",
-                        port.name, port.role
+                        "composite '{composite}': {side} '{}' on role '{}' (member '{member_stage}') declares payload '{display_name}' more than once",
+                        decl.name, decl.role
                     )));
                 }
-                if let Some(first_port) =
-                    payload_owners.insert((port.direction, *type_id), port.name.clone())
+                if let Some(first) = payload_owners.insert((decl.side, *type_id), decl.name.clone())
                 {
                     return Err(CompositeBuildError::new(format!(
-                        "composite '{composite}': payload '{display_name}' is owned by both {} ports '{first_port}' and '{}'",
-                        match port.direction {
-                            PortDirection::Input => "input",
-                            PortDirection::Output => "output",
-                        },
-                        port.name
+                        "composite '{composite}': payload '{display_name}' is owned by both {side}s '{first}' and '{}'",
+                        decl.name
                     )));
                 }
             }
 
-            match port.direction {
-                PortDirection::Input => {
+            match decl.side {
+                BoundarySide::Input => {
                     let member_input = match &metadata.input_type {
                         exact @ TypeHint::Exact { .. } => Some(exact),
                         TypeHint::Unspecified => match &metadata.stream_type {
@@ -745,20 +730,20 @@ impl CompositeBuildContext {
                     }) = member_input
                     else {
                         return Err(CompositeBuildError::new(format!(
-                            "composite '{composite}': input boundary port '{}' on role '{}' names member '{member_stage}', which has no exact primary input contract",
-                            port.name, port.role
+                            "composite '{composite}': input '{}' on role '{}' names member '{member_stage}', which has no exact primary input contract",
+                            decl.name, decl.role
                         )));
                     };
                     if declared_ids.len() != 1 || !declared_ids.contains(member_input_id) {
                         return Err(CompositeBuildError::new(format!(
-                            "composite '{composite}': input boundary port '{}' on role '{}' (member '{member_stage}') declares [{}], but the member input contract is '{member_input_name}'",
-                            port.name,
-                            port.role,
-                            describe_hints(&port.payloads)
+                            "composite '{composite}': input '{}' on role '{}' (member '{member_stage}') declares [{}], but the member input contract is '{member_input_name}'",
+                            decl.name,
+                            decl.role,
+                            describe_hints(&decl.payloads)
                         )));
                     }
                 }
-                PortDirection::Output => {
+                BoundarySide::Output => {
                     let member_outputs: std::collections::HashSet<std::any::TypeId> = metadata
                         .output_contract
                         .iter()
@@ -767,7 +752,7 @@ impl CompositeBuildContext {
                             TypeHint::Unspecified => None,
                         })
                         .collect();
-                    for payload in &port.payloads {
+                    for payload in &decl.payloads {
                         let TypeHint::Exact {
                             type_id,
                             display_name,
@@ -778,9 +763,9 @@ impl CompositeBuildContext {
                         };
                         if !member_outputs.contains(type_id) {
                             return Err(CompositeBuildError::new(format!(
-                                "composite '{composite}': output boundary port '{}' on role '{}' (member '{member_stage}') declares payload '{display_name}', which is absent from the member output contract [{}]",
-                                port.name,
-                                port.role,
+                                "composite '{composite}': output '{}' on role '{}' (member '{member_stage}') declares payload '{display_name}', which is absent from the member output contract [{}]",
+                                decl.name,
+                                decl.role,
                                 describe_hints(&metadata.output_contract)
                             )));
                         }
@@ -789,28 +774,28 @@ impl CompositeBuildContext {
             }
         }
         let input_count = self
-            .ports
+            .boundary
             .iter()
-            .filter(|p| p.direction == PortDirection::Input)
+            .filter(|decl| decl.side == BoundarySide::Input)
             .count();
         if input_count != 1 {
             return Err(CompositeBuildError::new(format!(
-                "composite '{composite}': exactly one input boundary port is required, found {input_count}"
+                "composite '{composite}': a composite needs exactly one input, and this composite has {input_count}"
             )));
         }
         let default_outputs = self
-            .ports
+            .boundary
             .iter()
-            .filter(|p| p.direction == PortDirection::Output && p.default)
+            .filter(|decl| decl.side == BoundarySide::Output && decl.default)
             .count();
         let output_count = self
-            .ports
+            .boundary
             .iter()
-            .filter(|p| p.direction == PortDirection::Output)
+            .filter(|decl| decl.side == BoundarySide::Output)
             .count();
         if output_count == 0 || default_outputs != 1 {
             return Err(CompositeBuildError::new(format!(
-                "composite '{composite}': boundary needs at least one output port with exactly one default, found {output_count} outputs ({default_outputs} default)"
+                "composite '{composite}': a composite needs at least one output and exactly one default output, and this composite has {output_count} outputs and {default_outputs} default outputs"
             )));
         }
 
@@ -860,16 +845,16 @@ impl CompositeBuildContext {
         let stage_name = |role: &str| format!("{binding}__{role}");
 
         let entry_roles: std::collections::HashSet<&str> = self
-            .ports
+            .boundary
             .iter()
-            .filter(|p| p.direction == PortDirection::Input)
-            .map(|p| p.role.as_str())
+            .filter(|decl| decl.side == BoundarySide::Input)
+            .map(|decl| decl.role.as_str())
             .collect();
         let exit_roles: std::collections::HashSet<&str> = self
-            .ports
+            .boundary
             .iter()
-            .filter(|p| p.direction == PortDirection::Output)
-            .map(|p| p.role.as_str())
+            .filter(|decl| decl.side == BoundarySide::Output)
+            .map(|decl| decl.role.as_str())
             .collect();
 
         let mut members = Vec::with_capacity(self.members.len());
@@ -916,18 +901,17 @@ impl CompositeBuildContext {
             .collect();
 
         let mut boundary = ResolvedBoundary::default();
-        for port in self.ports {
-            let resolved = ResolvedPort {
-                stage_name: stage_name(&port.role),
-                name: port.name,
-                role: port.role,
-                direction: port.direction,
-                payloads: port.payloads,
-                default: port.default,
+        for decl in self.boundary {
+            let resolved = ResolvedBoundarySpec {
+                stage_name: stage_name(&decl.role),
+                name: decl.name,
+                role: decl.role,
+                payloads: decl.payloads,
+                default: decl.default,
             };
-            match resolved.direction {
-                PortDirection::Input => boundary.inputs.push(resolved),
-                PortDirection::Output => boundary.outputs.push(resolved),
+            match decl.side {
+                BoundarySide::Input => boundary.inputs.push(resolved),
+                BoundarySide::Output => boundary.outputs.push(resolved),
             }
         }
 
@@ -1140,8 +1124,8 @@ mod tests {
     fn boundary_requires_one_input_and_one_default_output() {
         let mut ctx = CompositeBuildContext::new("test_kind");
         ctx.member("only").descriptor(noop_descriptor("a"));
-        let err = ctx.finish("bind", 1).expect_err("no ports");
-        assert!(err.to_string().contains("exactly one input boundary port"));
+        let err = ctx.finish("bind", 1).expect_err("no inputs or outputs");
+        assert!(err.to_string().contains("needs exactly one input"));
     }
 
     #[test]
@@ -1159,14 +1143,14 @@ mod tests {
         let err = ctx.finish("bind", 1).expect_err("typing metadata required");
         assert!(
             err.to_string().contains(
-                "boundary port 'in' on role 'only' (member 'bind__only') cannot be validated because the member has no typing metadata"
+                "the build cannot check input 'in' on role 'only' (member 'bind__only'), because the member has no typing metadata"
             ),
             "{err}"
         );
     }
 
     #[test]
-    fn input_port_must_equal_owning_member_input_contract() {
+    fn input_member_contract_mismatch_refused() {
         let mut ctx = CompositeBuildContext::new("test_kind");
         ctx.member("only").descriptor(typed_noop_descriptor(
             "only",
@@ -1184,13 +1168,13 @@ mod tests {
 
         let err = ctx.finish("bind", 1).expect_err("input mismatch");
         let message = err.to_string();
-        assert!(message.contains("input boundary port 'in'"), "{message}");
+        assert!(message.contains("input 'in'"), "{message}");
         assert!(message.contains("member 'bind__only'"), "{message}");
         assert!(message.contains("member input contract"), "{message}");
     }
 
     #[test]
-    fn output_port_must_be_a_subset_of_owning_member_output_contract() {
+    fn output_outside_member_contract_refused() {
         let mut ctx = CompositeBuildContext::new("test_kind");
         ctx.member("only").descriptor(typed_noop_descriptor(
             "only",
@@ -1208,7 +1192,7 @@ mod tests {
 
         let err = ctx.finish("bind", 1).expect_err("output mismatch");
         let message = err.to_string();
-        assert!(message.contains("output boundary port 'out'"), "{message}");
+        assert!(message.contains("output 'out'"), "{message}");
         assert!(message.contains("member 'bind__only'"), "{message}");
         assert!(
             message.contains("absent from the member output contract"),
@@ -1217,7 +1201,7 @@ mod tests {
     }
 
     #[test]
-    fn output_port_may_expose_a_subset_of_a_multi_type_member_contract() {
+    fn output_member_contract_subset_accepted() {
         let mut ctx = CompositeBuildContext::new("test_kind");
         ctx.member("only").descriptor(typed_noop_descriptor(
             "only",
@@ -1279,7 +1263,6 @@ mod tests {
         assert_eq!(hit.name, "failed");
         assert_eq!(hit.stage_name, "bind__third");
 
-        // No match falls back to the default port.
         #[derive(Debug, Clone, Serialize, Deserialize)]
         struct Unrelated;
         impl TypedPayload for Unrelated {
@@ -1326,7 +1309,7 @@ mod tests {
         let err = ctx.finish("bind", 1).expect_err("duplicate ownership");
         assert!(
             err.to_string().contains(
-                "payload 'obzenflow_dsl::dsl::composition::tests::PayloadB' is owned by both output ports 'out' and 'also'"
+                "payload 'obzenflow_dsl::dsl::composition::tests::PayloadB' is owned by both outputs 'out' and 'also'"
             ),
             "{err}"
         );

@@ -2,9 +2,6 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! Finds the composite input and output ports for each connection between stages.
-//! The web host builds this lookup once and passes it to the Studio adapter.
-
 use crate::web::host_error::ManagedWebHostError;
 use obzenflow_adapters::studio::{
     ContractBoundaryAlias, ContractBoundaryAliases, ContractBoundaryDirection,
@@ -30,35 +27,41 @@ pub(crate) fn contract_boundary_aliases(
     let mut by_edge = HashMap::new();
 
     for edge in topology.edges() {
-        let mut aliases = Vec::with_capacity(edge.composite_ports.len());
-        for port_ref in &edge.composite_ports {
-            let subgraph = subgraphs
-                .get(port_ref.subgraph_id.as_str())
-                .ok_or_else(|| ManagedWebHostError::Implementation {
+        let mut aliases = Vec::with_capacity(edge.crosses.len());
+        for crossed in &edge.crosses {
+            let subgraph = subgraphs.get(crossed.subgraph_id.as_str()).ok_or_else(|| {
+                ManagedWebHostError::Implementation {
                     message: format!(
                         "edge {} -> {} references missing composite {}",
-                        edge.from, edge.to, port_ref.subgraph_id
+                        edge.from, edge.to, crossed.subgraph_id
                     ),
                     source: None,
-                })?;
-            let port = subgraph
-                .boundary_ports
+                }
+            })?;
+            let direction = if subgraph
+                .inputs
                 .iter()
-                .find(|port| port.name == port_ref.port_name)
-                .ok_or_else(|| ManagedWebHostError::Implementation {
+                .any(|input| input.name == crossed.name)
+            {
+                ContractBoundaryDirection::Inbound
+            } else if subgraph
+                .outputs
+                .iter()
+                .any(|output| output.name == crossed.name)
+            {
+                ContractBoundaryDirection::Outbound
+            } else {
+                return Err(ManagedWebHostError::Implementation {
                     message: format!(
-                        "edge {} -> {} references missing port {}.{}",
-                        edge.from, edge.to, port_ref.subgraph_id, port_ref.port_name
+                        "edge {} -> {} names input or output {}.{}, which the composite does not declare",
+                        edge.from, edge.to, crossed.subgraph_id, crossed.name
                     ),
                     source: None,
-                })?;
-            let direction = match port.direction {
-                obzenflow_topology::PortDirection::Input => ContractBoundaryDirection::Inbound,
-                obzenflow_topology::PortDirection::Output => ContractBoundaryDirection::Outbound,
+                });
             };
             aliases.push(ContractBoundaryAlias {
-                composite_id: obzenflow_core::id::CompositeId::new(port_ref.subgraph_id.clone()),
-                port: port_ref.port_name.clone(),
+                composite_id: obzenflow_core::id::CompositeId::new(crossed.subgraph_id.clone()),
+                name: crossed.name.clone(),
                 direction,
             });
         }
