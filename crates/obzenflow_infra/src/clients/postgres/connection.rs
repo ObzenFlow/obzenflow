@@ -103,6 +103,27 @@ impl PostgresConnection {
         self.operation_timeout = operation_timeout;
         self
     }
+
+    /// `PostgresConnection::table_address` gives the address of `schema.table` on the host, port
+    /// and database of this connection. When the URL names no database, PostgreSQL connects to
+    /// the database with the name of the user, and the address gives that name. The address
+    /// holds no password.
+    pub fn table_address(
+        &self,
+        schema: impl Into<String>,
+        table: impl Into<String>,
+    ) -> obzenflow_runtime::systems::SystemAddress {
+        obzenflow_runtime::systems::SystemAddress::Database {
+            host: format!("{}:{}", self.options.get_host(), self.options.get_port()),
+            database: self
+                .options
+                .get_database()
+                .unwrap_or(self.options.get_username())
+                .to_string(),
+            schema: schema.into(),
+            table: table.into(),
+        }
+    }
 }
 
 impl fmt::Debug for PostgresConnection {
@@ -192,5 +213,23 @@ mod tests {
         )
         .unwrap();
         assert!(!format!("{connection:?}").contains("sentinel"));
+    }
+
+    #[test]
+    fn table_address_without_database_returns_user() {
+        let connection = PostgresConnection::from_url(
+            "postgres://reports:sentinel@localhost:6543",
+            PostgresTransport::ExternallyProtectedPlaintext,
+        )
+        .unwrap();
+        assert_eq!(
+            connection.table_address("public", "digests"),
+            obzenflow_runtime::systems::SystemAddress::Database {
+                host: "localhost:6543".into(),
+                database: "reports".into(),
+                schema: "public".into(),
+                table: "digests".into(),
+            }
+        );
     }
 }

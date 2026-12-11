@@ -877,7 +877,7 @@ fn hn_witness_uses_materialization_and_the_ai_stage() {
         "impl AiRole<Partials<FormattedStory, HnDigestGroupSummary>> for HnDigest {",
         "PostgresStatement::insert_into(config.schema, HN_DIGEST_TABLE, HN_DIGEST_INSERT)",
         "DigestOutput::Console => Port::to(ConsoleDigest),",
-        "DigestOutput::Postgres => Port::deferred(PostgresDigest::from_env),",
+        "DigestOutput::Postgres => Port::deferred(PostgresDigestConfig::from_env()),",
         "digest_summary = sink!(HnDigestSummary => publish);",
     ] {
         assert!(

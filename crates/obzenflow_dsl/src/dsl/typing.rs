@@ -1544,8 +1544,8 @@ impl StageDescriptor for TypedStageDescriptor {
         self.inner.ai_model_families()
     }
 
-    fn source_system_type(&self) -> Option<&'static str> {
-        self.inner.source_system_type()
+    fn source_system(&self) -> Option<obzenflow_runtime::systems::BoundSystem> {
+        self.inner.source_system()
     }
 
     fn sink_batch_defaults(&self) -> Option<obzenflow_runtime::effects::SinkBatchDefaults> {
@@ -2802,8 +2802,8 @@ impl StageDescriptor for DeterministicOrdererOverride {
         self.inner.ai_model_families()
     }
 
-    fn source_system_type(&self) -> Option<&'static str> {
-        self.inner.source_system_type()
+    fn source_system(&self) -> Option<obzenflow_runtime::systems::BoundSystem> {
+        self.inner.source_system()
     }
 
     fn sink_batch_defaults(&self) -> Option<obzenflow_runtime::effects::SinkBatchDefaults> {

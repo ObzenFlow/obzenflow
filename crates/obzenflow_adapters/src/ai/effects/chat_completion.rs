@@ -265,7 +265,7 @@ impl AiEffect for ChatCompletion {
     type Resolver = dyn ChatModelResolver;
 
     const SECTION: &'static str = "ai.models";
-    const FAMILY: &'static str = "chat";
+    const FAMILY: &'static str = "ChatModel";
 
     fn effect(
         label: &'static str,

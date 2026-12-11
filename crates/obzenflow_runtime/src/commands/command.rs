@@ -493,7 +493,7 @@ where
         Ok(
             EffectDeclaration::for_binding::<Call<R>>(binding.declaration_binding()).through_port(
                 <P as crate::systems::PortKind>::NAME,
-                self.system_type(),
+                self.system(),
                 Some(R::METHOD),
             ),
         )

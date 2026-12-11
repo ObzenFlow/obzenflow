@@ -55,18 +55,30 @@ const ONE_REQUEST_KIND: &str =
 
 struct PortArgs {
     effects: EffectsPath,
+    kind: DeclaredKind,
+}
+
+enum DeclaredKind {
+    Methods,
+    Events,
 }
 
 impl PortArgs {
     fn parse(input: ParseStream<'_>, effects: EffectsPath) -> syn::Result<Self> {
-        let mut args = Self { effects };
+        let mut args = Self {
+            effects,
+            kind: DeclaredKind::Methods,
+        };
         while !input.is_empty() {
             let key: Ident = input.parse()?;
-            if key != "effects" {
+            if key == "events" {
+                args.kind = DeclaredKind::Events;
+            } else if key == "effects" {
+                input.parse::<Token![=]>()?;
+                args.effects = EffectsPath::Written(input.parse::<Path>()?);
+            } else {
                 return Err(syn::Error::new(key.span(), PORT_ARGUMENTS));
             }
-            input.parse::<Token![=]>()?;
-            args.effects = EffectsPath::Written(input.parse::<Path>()?);
             if !input.is_empty() {
                 input.parse::<Token![,]>()?;
             }
@@ -144,10 +156,12 @@ fn expand_trait(args: &PortArgs, mut item: ItemTrait) -> TokenStream {
     let mut errors = Vec::new();
     let mut answers = Vec::new();
     let mut declared = Vec::new();
+    let event_port = matches!(args.kind, DeclaredKind::Events);
     let query_port = methods
         .iter()
         .any(|(_, attrs)| attrs.iter().any(|a| a.path().is_ident("query")));
-    for &(signature, attrs) in &methods {
+    let checked: &[_] = if event_port { &[] } else { &methods };
+    for &(signature, attrs) in checked {
         if query_port {
             match query_method(&effects, &quote!(dyn #port), signature, attrs) {
                 Ok(tokens) => answers.push(tokens),
@@ -161,7 +175,7 @@ fn expand_trait(args: &PortArgs, mut item: ItemTrait) -> TokenStream {
             Err(error) => errors.push(error),
         }
     }
-    let requests = if query_port {
+    let requests = if query_port || event_port {
         Vec::new()
     } else {
         generated_requests(
@@ -174,8 +188,11 @@ fn expand_trait(args: &PortArgs, mut item: ItemTrait) -> TokenStream {
     };
     item = thread_safe(stripped_trait(item));
     let arc_impl = arc_forwarding(&effects, &item);
+    item = with_system_items(&effects, item);
     let errors = errors.into_iter().map(syn::Error::into_compile_error);
-    let kind = if query_port {
+    let kind = if event_port {
+        quote!(crate::events::subscribe::kind::EventKind)
+    } else if query_port {
         quote!(#effects::QueryKind)
     } else {
         quote!(#effects::EffectKind)
@@ -201,6 +218,16 @@ fn expand_trait(args: &PortArgs, mut item: ItemTrait) -> TokenStream {
             ) -> ::std::sync::Arc<dyn #port> {
                 port
             }
+
+            fn acks() -> #effects::Acks {
+                <ObzenflowPortImpl as #port>::acks()
+            }
+
+            fn address(
+                system: &ObzenflowPortImpl,
+            ) -> ::core::option::Option<#effects::SystemAddress> {
+                <ObzenflowPortImpl as #port>::address(system)
+            }
         }
 
         #arc_impl
@@ -224,8 +251,34 @@ fn arc_forwarding(effects: &TokenStream, item: &ItemTrait) -> TokenStream {
             ObzenflowInner: #port + ?Sized,
         {
             #(#methods)*
+
+            fn address(&self) -> ::core::option::Option<#effects::SystemAddress> {
+                (**self).address()
+            }
         }
     }
+}
+
+fn with_system_items(effects: &TokenStream, mut item: ItemTrait) -> ItemTrait {
+    item.items.push(parse_quote! {
+        /// `acks` tells whether this system acknowledges each call that it gets. A system that
+        /// writes to the output of the process gets no answer, so it returns `Acks::None`.
+        fn acks() -> #effects::Acks
+        where
+            Self: ::core::marker::Sized,
+        {
+            #effects::Acks::System
+        }
+    });
+    item.items.push(parse_quote! {
+        /// `address` tells where this system does its work, such as a file, a database table or a
+        /// server. The flow build reads the address when the flow binds the system with
+        /// `Port::to`. Studio shows the address under the name of the system.
+        fn address(&self) -> ::core::option::Option<#effects::SystemAddress> {
+            ::core::option::Option::None
+        }
+    });
+    item
 }
 
 fn forwarded_method(signature: &Signature, attrs: &[Attribute]) -> TokenStream {
@@ -280,6 +333,7 @@ fn query_method(
     let request = request_type(signature)?;
     let answer = answer_type(signature)?;
     let method = &signature.ident;
+    let method_name = LitStr::new(&method.to_string(), method.span());
     let awaited = signature.asyncness.map(|_| quote!(.await));
     let ctx = if signature.inputs.len() == 3 {
         quote!(, ctx)
@@ -292,6 +346,7 @@ fn query_method(
         #[#effects::__async_trait]
         impl #effects::__queries::QueryRequest for #request {
             const QUERY_TYPE: &'static str = #name;
+            const METHOD: &'static str = #method_name;
             type Port = #port;
             type Answer = <#answer as #effects::__queries::QueryResult>::Answer;
             async fn query(&self, port: &Self::Port, ctx: &#effects::__queries::QueryContext)
@@ -329,6 +384,10 @@ fn stripped_trait(mut item: ItemTrait) -> ItemTrait {
 }
 
 fn expand_impl(args: &PortArgs, item: ItemImpl) -> TokenStream {
+    if matches!(args.kind, DeclaredKind::Events) {
+        let error = syn::Error::new_spanned(&item.self_ty, PORT_ARGUMENTS);
+        return refused(stripped_impl(item).to_token_stream(), error);
+    }
     if item.trait_.is_some() {
         let error = syn::Error::new_spanned(
             &item.self_ty,

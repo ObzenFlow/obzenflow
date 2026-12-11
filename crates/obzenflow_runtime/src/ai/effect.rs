@@ -51,7 +51,8 @@ pub trait AiEffect:
 
     /// The configuration section that selects this family's models.
     const SECTION: &'static str;
-    /// The family's name in diagnostics.
+    /// `AiEffect::FAMILY` is the name of the model port of the effect, such as `ChatModel`. An AI
+    /// row gives it as its port, and a build with no resolver for the port names it in its error.
     const FAMILY: &'static str;
 
     /// The effect value for one prepared request on the stage's binding.

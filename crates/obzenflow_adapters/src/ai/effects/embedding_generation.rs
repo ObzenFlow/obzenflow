@@ -230,7 +230,7 @@ impl AiEffect for EmbeddingGeneration {
     type Resolver = dyn EmbeddingModelResolver;
 
     const SECTION: &'static str = "ai.embeddings";
-    const FAMILY: &'static str = "embedding";
+    const FAMILY: &'static str = "EmbeddingModel";
 
     fn effect(
         label: &'static str,

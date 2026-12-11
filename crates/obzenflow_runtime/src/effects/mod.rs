@@ -80,7 +80,9 @@ pub use crate::commands::{
     PortReply, PortServesRequest, WholePort,
 };
 #[doc(hidden)]
-pub use crate::systems::{EffectKind, Port, PortImpl, PortKind, QueryKind, ServesPort};
+pub use crate::systems::{
+    Acks, EffectKind, Port, PortImpl, PortKind, QueryKind, ServesPort, SystemAddress,
+};
 pub(crate) use actions::{
     ActionCheck, ActionDeparture, ActionRow, RecordedAction, RecordedActions,
 };

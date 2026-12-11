@@ -6,12 +6,12 @@ use super::hosted::{receipt_key, HostedAdmission, HostedFact, HostedMember, Rece
 use super::read::{Admission, ReadEnd, Reads, SourceOutput};
 use super::{SourceContinuation, SourceError};
 use crate::commands::StageEffectsError;
-use crate::effects::ports::SystemType;
 use crate::effects::{EffectDeclaration, EffectError, EffectsCore};
 use crate::events::{
     prove_journal_form, ArrivalKind, Events, IngressDecoder, IngressReceiptSender, IngressRecord,
     LineDecoder,
 };
+use crate::systems::BoundSystem;
 use crate::systems::Port;
 use async_trait::async_trait;
 use obzenflow_core::event::payloads::execution_payload::ReattachGuarantee;
@@ -103,8 +103,8 @@ impl<D: IngressDecoder> Reads<D::Output> for EventReads<D> {
         Ok(None)
     }
 
-    fn system_type(&self) -> SystemType {
-        self.port.system_type()
+    fn system(&self) -> BoundSystem {
+        self.port.system()
     }
 
     fn is_continuous(&self) -> bool {

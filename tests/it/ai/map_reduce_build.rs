@@ -593,7 +593,7 @@ async fn a_build_without_a_chat_provider_fails_naming_the_stage() {
     };
     assert!(
         error.contains(
-            "stage `digest`: this build has no chat model resolver; enable the `ai` feature or install one with FlowBuildContext::with_ai_models"
+            "stage `digest`: this build has no ChatModelResolver; enable the `ai` feature or install one with FlowBuildContext::with_ai_models"
         ),
         "{error}"
     );

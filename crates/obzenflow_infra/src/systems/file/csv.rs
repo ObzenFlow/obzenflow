@@ -597,8 +597,14 @@ mod tests {
             .expect("the read declares its query");
         assert_eq!(declarations[0].port(), Some("CsvFile"));
         assert_eq!(
-            admitted.system_type(),
+            admitted.system().type_path(),
             "obzenflow_infra::systems::file::system::FileSystem"
+        );
+        assert_eq!(
+            admitted.system().address(),
+            Some(&obzenflow_runtime::systems::SystemAddress::File(
+                "/no/such/directory/tickets.csv".into()
+            ))
         );
     }
 }

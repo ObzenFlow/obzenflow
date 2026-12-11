@@ -1546,7 +1546,7 @@ where
 
         // Structural: track final middleware stack config per stage (core StageId) - FLOWIP-059
         let mut middleware_stacks: HashMap<StageId, obzenflow_topology::MiddlewareInfo> = HashMap::new();
-        let mut stage_ports: HashMap<StageId, Vec<obzenflow_topology::ExternalPortInfo>> = HashMap::new();
+        let mut stage_rows: HashMap<StageId, Vec<super::port_rows::PortRow>> = HashMap::new();
 
         // We need to create wrapped descriptors that will merge middleware
         // This is done by wrapping the existing descriptors
@@ -1664,7 +1664,7 @@ where
                 }
 
                 middleware_stacks.insert(*id, attachment_plan::topology(descriptor.as_ref(), &config).map_err(FlowBuildError::from)?);
-                stage_ports.insert(*id, super::port_rows::port_rows(descriptor.as_ref()));
+                stage_rows.insert(*id, super::port_rows::port_rows(descriptor.as_ref()));
 
                 // Cycle protection is configured via StageConfig for transforms.
                 let handle = descriptor
@@ -1686,6 +1686,16 @@ where
         let topology = {
 
             let middleware_decoded = middleware_stacks.clone();
+            let mut stage_names: Vec<(String, StageId)> = topology
+                .stages()
+                .map(|s| (s.name.clone(), StageId::from_ulid(s.id.ulid())))
+                .collect();
+            stage_names.sort();
+            let mut numbers = super::port_rows::SystemNumbers::default();
+            let mut stage_ports: HashMap<StageId, Vec<obzenflow_topology::ExternalPortInfo>> = stage_names
+                .into_iter()
+                .filter_map(|(_, id)| stage_rows.remove(&id).map(|rows| (id, numbers.number(rows))))
+                .collect();
 
             let annotated_stages: Vec<obzenflow_topology::StageInfo> = topology
                 .stages()

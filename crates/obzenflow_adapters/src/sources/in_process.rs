@@ -398,8 +398,14 @@ mod tests {
         let declarations = admitted.effect_declarations().unwrap();
         assert_eq!(declarations[0].port(), Some("ValueFeed"));
         assert_eq!(
-            admitted.system_type(),
+            declarations[0].effect_type(),
+            "obzenflow.in_memory.values_read"
+        );
+        assert_eq!(declarations[0].method(), Some("read"));
+        assert_eq!(
+            admitted.system().type_path(),
             "obzenflow_adapters::sources::in_process::InMemory"
         );
+        assert_eq!(admitted.system().address(), None);
     }
 }

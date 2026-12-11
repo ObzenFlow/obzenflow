@@ -27,6 +27,10 @@ pub trait DiscardPort {
 struct Discard;
 
 impl DiscardPort for Discard {
+    fn acks() -> obzenflow_runtime::systems::Acks {
+        obzenflow_runtime::systems::Acks::None
+    }
+
     fn discard(&self, _: &Discarded) -> Result<(), EffectError> {
         Ok(())
     }

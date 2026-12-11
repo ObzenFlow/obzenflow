@@ -32,6 +32,7 @@ pub enum FiniteRead<Record, Next> {
 )]
 pub trait QueryRequest: Serialize + Clone + Send + Sync + 'static {
     const QUERY_TYPE: &'static str;
+    const METHOD: &'static str;
     type Port: ?Sized + crate::systems::PortKind + Send + Sync + 'static;
     type Answer: Clone + Serialize + DeserializeOwned + Send + Sync + 'static;
     async fn query(
@@ -171,8 +172,8 @@ where
             )
             .through_port(
                 <P as crate::systems::PortKind>::NAME,
-                self.system_type(),
-                None,
+                self.system(),
+                Some(R::METHOD),
             ),
         )
     }

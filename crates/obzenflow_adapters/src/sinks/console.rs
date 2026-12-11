@@ -11,10 +11,11 @@ use async_trait::async_trait;
 use obzenflow_core::event::schema::{EmptySet, WithMember};
 use obzenflow_core::TypedPayload;
 use obzenflow_runtime::effects::{
-    port, Command, DeclaredEffectSet, EffectContext, EffectError, Port, SinkBatchDefaults,
-    SinkGroupSystem, SinkRole,
+    port, Command, DeclaredEffectSet, EffectContext, EffectError, EffectPortResolutionError, Port,
+    SinkBatchDefaults, SinkGroupSystem, SinkRole,
 };
 use obzenflow_runtime::stages::common::handler_error::HandlerError;
+use obzenflow_runtime::systems::{Acks, SystemAddress};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::io::{self, Write};
@@ -527,6 +528,14 @@ struct Stdout;
 
 #[async_trait]
 impl ConsolePort for Stdout {
+    fn acks() -> Acks {
+        Acks::None
+    }
+
+    fn address(&self) -> Option<SystemAddress> {
+        stream_address(1)
+    }
+
     async fn write(&self, output: &ConsoleOutput) -> Result<(), EffectError> {
         write_output(OutputDestination::Stdout, output).await
     }
@@ -536,9 +545,68 @@ struct Stderr;
 
 #[async_trait]
 impl ConsolePort for Stderr {
+    fn acks() -> Acks {
+        Acks::None
+    }
+
+    fn address(&self) -> Option<SystemAddress> {
+        stream_address(2)
+    }
+
     async fn write(&self, output: &ConsoleOutput) -> Result<(), EffectError> {
         write_output(OutputDestination::Stderr, output).await
     }
+}
+
+#[cfg(unix)]
+fn stream_address(stream: libc::c_int) -> Option<SystemAddress> {
+    terminal_path(stream)
+        .or_else(|| file_path(stream))
+        .map(SystemAddress::File)
+}
+
+#[cfg(not(unix))]
+fn stream_address(_: i32) -> Option<SystemAddress> {
+    None
+}
+
+#[cfg(unix)]
+fn terminal_path(stream: libc::c_int) -> Option<std::path::PathBuf> {
+    let mut name = vec![0 as libc::c_char; 1024];
+    // SAFETY: `ttyname_r` writes at most `name.len()` bytes into `name`, which lives past the call.
+    let found = unsafe {
+        libc::isatty(stream) == 1 && libc::ttyname_r(stream, name.as_mut_ptr(), name.len()) == 0
+    };
+    found.then(|| zero_ended_path(&name)).flatten()
+}
+
+#[cfg(target_os = "macos")]
+fn file_path(stream: libc::c_int) -> Option<std::path::PathBuf> {
+    let mut name = vec![0 as libc::c_char; libc::MAXPATHLEN as usize];
+    // SAFETY: `F_GETPATH` writes at most `MAXPATHLEN` bytes into `name`, which lives past the call.
+    let found = unsafe { libc::fcntl(stream, libc::F_GETPATH, name.as_mut_ptr()) } != -1;
+    found.then(|| zero_ended_path(&name)).flatten()
+}
+
+#[cfg(target_os = "linux")]
+fn file_path(stream: libc::c_int) -> Option<std::path::PathBuf> {
+    std::fs::read_link(format!("/proc/self/fd/{stream}"))
+        .ok()
+        .filter(|path| path.is_absolute())
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn file_path(_: libc::c_int) -> Option<std::path::PathBuf> {
+    None
+}
+
+#[cfg(unix)]
+fn zero_ended_path(name: &[libc::c_char]) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes: Vec<u8> = name.iter().map(|&byte| byte as u8).collect();
+    let name = std::ffi::CStr::from_bytes_until_nul(&bytes).ok()?;
+    let path = std::ffi::OsStr::from_bytes(name.to_bytes());
+    (!path.is_empty()).then(|| std::path::PathBuf::from(path))
 }
 
 async fn write_output(
@@ -701,12 +769,20 @@ fn table_port(table: ConsoleTable) -> Result<Port<dyn ConsoleTablePort>, Console
         .unwrap_or_else(|e| e.into_inner());
     Ok(ports
         .entry(instance)
-        .or_insert_with(|| Port::deferred_grouped::<TableRow, _, _>(move || Ok(table.clone())))
+        .or_insert_with(|| {
+            Port::deferred_grouped::<TableRow, _>(move || {
+                Ok::<_, EffectPortResolutionError>(table.clone())
+            })
+        })
         .clone())
 }
 
 #[async_trait]
 impl ConsoleTablePort for ConsoleTable {
+    fn acks() -> Acks {
+        Acks::None
+    }
+
     async fn write_row(&self, row: &TableRow, _: &EffectContext) -> Result<(), EffectError> {
         self.render_rows(std::slice::from_ref(row)).await
     }

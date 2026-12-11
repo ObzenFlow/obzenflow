@@ -337,7 +337,7 @@ fn resolve_bindings<E: AiEffect>(
 ) -> LoweringResult<AiStageBindings<E>> {
     let resolver = build.ai_models().resolver::<E::Resolver>().ok_or_else(|| {
         ai_error(format!(
-            "stage `{stage}`: this build has no {} model resolver; enable the `ai` feature or install one with FlowBuildContext::with_ai_models",
+            "stage `{stage}`: this build has no {}Resolver; enable the `ai` feature or install one with FlowBuildContext::with_ai_models",
             E::FAMILY
         ))
     })?;

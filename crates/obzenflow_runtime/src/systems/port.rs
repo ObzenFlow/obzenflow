@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
+use super::{Acks, BoundSystem, SystemAddress};
 use crate::effects::ports::{SystemPort, SystemType};
 use crate::effects::{EffectPortResolutionError, LogicalEffectBindingName};
 use std::marker::PhantomData;
@@ -82,9 +83,14 @@ impl<P: ?Sized + Send + Sync + 'static> Port<P> {
         S: Send + Sync + 'static,
         PortImpl<S>: ServesPort<P, S>,
     {
+        let bound = BoundSystem::new(
+            SystemType::of::<S>(),
+            <PortImpl<S> as ServesPort<P, S>>::acks(),
+            <PortImpl<S> as ServesPort<P, S>>::address(&system),
+        );
         Self::over(SystemPort::eager(
             <PortImpl<S> as ServesPort<P, S>>::coerce(Arc::new(system)),
-            SystemType::of::<S>(),
+            bound,
         ))
     }
 
@@ -112,25 +118,38 @@ impl<P: ?Sized + Send + Sync + 'static> Port<P> {
         C: super::SystemConfig,
         PortImpl<C::System>: ServesPort<P, C::System>,
     {
+        let bound = BoundSystem::new(
+            SystemType::of::<C::System>(),
+            <PortImpl<C::System> as ServesPort<P, C::System>>::acks(),
+            config.address(),
+        );
         Self::over(SystemPort::deferred::<P>(
             Arc::new(move || {
                 config.resolve().map(|system| {
                     <PortImpl<C::System> as ServesPort<P, C::System>>::coerce(Arc::new(system))
                 })
             }),
-            SystemType::of::<C::System>(),
+            bound,
         ))
     }
 
     #[doc(hidden)]
-    pub fn deferred_grouped<R, T, F>(resolver: F) -> Self
+    pub fn deferred_grouped<R, C>(config: C) -> Self
     where
         R: crate::effects::SinkRequest<Port = P>,
-        T: crate::effects::SinkGroupSystem<R>,
-        PortImpl<T>: ServesPort<P, T>,
-        F: Fn() -> Result<T, EffectPortResolutionError> + Send + Sync + 'static,
+        C: super::SystemConfig,
+        C::System: crate::effects::SinkGroupSystem<R>,
+        PortImpl<C::System>: ServesPort<P, C::System>,
     {
-        Self::over(SystemPort::grouped::<P, R, T, F>(resolver))
+        let bound = BoundSystem::new(
+            SystemType::of::<C::System>(),
+            <PortImpl<C::System> as ServesPort<P, C::System>>::acks(),
+            config.address(),
+        );
+        Self::over(SystemPort::grouped::<P, R, C::System, _>(
+            move || config.resolve(),
+            bound,
+        ))
     }
 
     fn over(port: SystemPort) -> Self {
@@ -148,8 +167,8 @@ impl<P: ?Sized + Send + Sync + 'static> Port<P> {
         self.port.resolve_system::<P>()
     }
 
-    pub(crate) fn system_type(&self) -> SystemType {
-        self.port.system_type()
+    pub(crate) fn system(&self) -> BoundSystem {
+        self.port.system()
     }
 
     pub(crate) fn binding_name(&self) -> LogicalEffectBindingName {
@@ -169,6 +188,14 @@ pub struct PortImpl<T>(PhantomData<fn() -> Arc<T>>);
 )]
 pub trait ServesPort<P: ?Sized, T> {
     fn coerce(port: Arc<T>) -> Arc<P>;
+
+    fn acks() -> Acks {
+        Acks::System
+    }
+
+    fn address(_system: &T) -> Option<SystemAddress> {
+        None
+    }
 }
 
 #[doc(hidden)]
@@ -323,14 +350,14 @@ mod tests {
     #[test]
     fn system_type_arc_wrapper_removed() {
         let ledger: Port<dyn EntryLedger> = Port::to(Arc::new(Ledger));
-        assert_eq!(ledger.system_type().path(), LEDGER);
+        assert_eq!(ledger.system().type_path(), LEDGER);
     }
 
     #[test]
     fn system_type_generic_arguments_dropped() {
         let ledger: Port<dyn EntryLedger> = Port::to(Generic(vec![Arc::new(1_u8)]));
         assert_eq!(
-            ledger.system_type().path(),
+            ledger.system().type_path(),
             "obzenflow_runtime::systems::port::tests::Generic"
         );
     }
@@ -341,7 +368,7 @@ mod tests {
         let feed: Port<dyn EntryFeed> = Port::deferred(LedgerSettings(Arc::clone(&built)));
         let read = <Port<dyn EntryFeed> as AnswersEffect<QueryCall<NextEntry>>>::declaration(&feed)
             .unwrap();
-        assert_eq!(read.system_type(), Some(LEDGER));
+        assert_eq!(read.system().map(|system| system.type_path()), Some(LEDGER));
         assert_eq!(read.port(), Some("EntryFeed"));
         assert_eq!(built.load(Ordering::SeqCst), 0);
     }

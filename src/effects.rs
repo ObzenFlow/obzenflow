@@ -32,6 +32,7 @@ pub use obzenflow_runtime::effects::{
     PortEffects, PortImpl, PortKind, PortReply, PortServesRequest, QueryKind, RecordedReply,
     RequestList, ServesPort, WholePort,
 };
+pub use obzenflow_runtime::effects::{Acks, SystemAddress};
 
 /// Building blocks for simulated outside systems: a call log that answers a
 /// repeated idempotency key with its first decided response and records every

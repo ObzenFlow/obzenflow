@@ -4,6 +4,7 @@
 
 #[cfg(doc)]
 use super::port::Port;
+use super::SystemAddress;
 use crate::effects::EffectPortResolutionError;
 
 /// `SystemConfig` is the configuration of a system, for example a file and its
@@ -42,6 +43,13 @@ pub trait SystemConfig: Send + Sync + 'static {
 
     /// `resolve` builds the system for a live call.
     fn resolve(&self) -> Result<Self::System, EffectPortResolutionError>;
+
+    /// `SystemConfig::address` tells where the system does its work. The flow build reads the
+    /// address before the system exists, and Studio shows the address under the name of the
+    /// system. The provided method gives no address.
+    fn address(&self) -> Option<SystemAddress> {
+        None
+    }
 }
 
 impl<F, S> SystemConfig for F

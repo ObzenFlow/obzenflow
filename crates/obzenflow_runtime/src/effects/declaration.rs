@@ -139,10 +139,10 @@ pub struct EffectDeclaration {
     port: Option<DeclaredPort>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct DeclaredPort {
     name: &'static str,
-    system_type: super::ports::SystemType,
+    system: crate::systems::BoundSystem,
     method: Option<&'static str>,
 }
 
@@ -193,12 +193,12 @@ impl EffectDeclaration {
     pub(crate) fn through_port(
         mut self,
         name: &'static str,
-        system_type: super::ports::SystemType,
+        system: crate::systems::BoundSystem,
         method: Option<&'static str>,
     ) -> Self {
         self.port = Some(DeclaredPort {
             name,
-            system_type,
+            system,
             method,
         });
         self
@@ -210,17 +210,17 @@ impl EffectDeclaration {
 
     #[doc(hidden)]
     pub fn port(&self) -> Option<&'static str> {
-        self.port.map(|port| port.name)
+        self.port.as_ref().map(|port| port.name)
     }
 
     #[doc(hidden)]
-    pub fn system_type(&self) -> Option<&'static str> {
-        self.port.map(|port| port.system_type.path())
+    pub fn system(&self) -> Option<&crate::systems::BoundSystem> {
+        self.port.as_ref().map(|port| &port.system)
     }
 
     #[doc(hidden)]
     pub fn method(&self) -> Option<&'static str> {
-        self.port.and_then(|port| port.method)
+        self.port.as_ref().and_then(|port| port.method)
     }
 
     pub fn guarantee(&self) -> EffectGuarantee {

@@ -26,7 +26,7 @@ use obzenflow::schema::TypedPayload;
 use obzenflow::stages::sources::{ListDetail, ListDetailRead};
 use obzenflow::stages::transforms;
 use obzenflow::systems::http::HttpApi;
-use obzenflow::systems::Port;
+use obzenflow::systems::{Acks, Port, SystemAddress, SystemConfig};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -81,6 +81,10 @@ struct ConsoleDigest;
 
 #[async_trait]
 impl DigestOutputPort for ConsoleDigest {
+    fn acks() -> Acks {
+        Acks::None
+    }
+
     async fn publish(&self, digest: &HnDigestSummary) -> Result<(), EffectError> {
         println!("{}", format_digest_summary_for_console(digest));
         Ok(())
@@ -92,14 +96,33 @@ struct PostgresDigest {
     insert: PostgresStatement,
 }
 
-impl PostgresDigest {
-    fn from_env() -> Result<Self, EffectPortResolutionError> {
-        let config = HnDigestPostgresConfig::from_env().map_err(postgres_unavailable)?;
+struct PostgresDigestConfig(Result<HnDigestPostgresConfig, String>);
+
+impl PostgresDigestConfig {
+    fn from_env() -> Self {
+        Self(HnDigestPostgresConfig::from_env().map_err(|error| error.to_string()))
+    }
+}
+
+impl SystemConfig for PostgresDigestConfig {
+    type System = PostgresDigest;
+
+    fn resolve(&self) -> Result<PostgresDigest, EffectPortResolutionError> {
+        let config = self.0.clone().map_err(postgres_unavailable)?;
         let postgres = default_postgres_client(config.connection).map_err(postgres_unavailable)?;
         let insert =
             PostgresStatement::insert_into(config.schema, HN_DIGEST_TABLE, HN_DIGEST_INSERT)
                 .map_err(postgres_unavailable)?;
-        Ok(Self { postgres, insert })
+        Ok(PostgresDigest { postgres, insert })
+    }
+
+    fn address(&self) -> Option<SystemAddress> {
+        let config = self.0.as_ref().ok()?;
+        Some(
+            config
+                .connection
+                .table_address(&config.schema, HN_DIGEST_TABLE),
+        )
     }
 }
 
@@ -140,7 +163,7 @@ impl DigestOutputPort for PostgresDigest {
 fn digest_output(output: DigestOutput) -> Port<dyn DigestOutputPort> {
     match output {
         DigestOutput::Console => Port::to(ConsoleDigest),
-        DigestOutput::Postgres => Port::deferred(PostgresDigest::from_env),
+        DigestOutput::Postgres => Port::deferred(PostgresDigestConfig::from_env()),
     }
 }
 

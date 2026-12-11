@@ -1680,6 +1680,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "http",
+ "libc",
  "obzenflow-topology",
  "obzenflow_core",
  "obzenflow_runtime",

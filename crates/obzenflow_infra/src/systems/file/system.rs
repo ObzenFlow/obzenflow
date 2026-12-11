@@ -16,7 +16,7 @@ use obzenflow_runtime::effects::{EffectError, EffectPortResolutionError};
 use obzenflow_runtime::queries::{
     FiniteRead, QueryBookmark, QueryContext, QueryError, SourceRemaining,
 };
-use obzenflow_runtime::systems::SystemConfig;
+use obzenflow_runtime::systems::{SystemAddress, SystemConfig};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::Read;
@@ -91,6 +91,10 @@ impl SystemConfig for CsvFileSystem {
             format: FileFormat::Csv(self.format.clone()),
         })
     }
+
+    fn address(&self) -> Option<SystemAddress> {
+        Some(SystemAddress::File(self.path.clone()))
+    }
 }
 
 /// `YamlFileSystem` configures a [`FileSystem`] to read a YAML file at a path.
@@ -113,6 +117,10 @@ impl SystemConfig for YamlFileSystem {
             path: self.path.clone(),
             format: FileFormat::Yaml,
         })
+    }
+
+    fn address(&self) -> Option<SystemAddress> {
+        Some(SystemAddress::File(self.path.clone()))
     }
 }
 

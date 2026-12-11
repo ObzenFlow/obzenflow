@@ -604,7 +604,7 @@ pub trait StageDescriptor: sealed::Sealed + Send + Sync {
     }
 
     #[doc(hidden)]
-    fn source_system_type(&self) -> Option<&'static str> {
+    fn source_system(&self) -> Option<obzenflow_runtime::systems::BoundSystem> {
         None
     }
 
@@ -736,8 +736,8 @@ impl<H: UnifiedAsyncFiniteSourceHandler + Send + Sync + 'static> StageDescriptor
         Some(self.source.continuation())
     }
 
-    fn source_system_type(&self) -> Option<&'static str> {
-        Some(self.source.system_type())
+    fn source_system(&self) -> Option<obzenflow_runtime::systems::BoundSystem> {
+        Some(self.source.system().clone())
     }
 
     fn effect_declarations(&self) -> Vec<EffectDeclaration> {
@@ -899,8 +899,8 @@ impl<H: UnifiedAsyncInfiniteSourceHandler + Send + Sync + 'static> StageDescript
         Some(self.source.continuation())
     }
 
-    fn source_system_type(&self) -> Option<&'static str> {
-        Some(self.source.system_type())
+    fn source_system(&self) -> Option<obzenflow_runtime::systems::BoundSystem> {
+        Some(self.source.system().clone())
     }
 
     fn effect_declarations(&self) -> Vec<EffectDeclaration> {
@@ -2793,10 +2793,10 @@ mod tests {
     }
 
     #[test]
-    fn ai_row_returns_endpoint_name() {
+    fn ai_row_returns_model_address() {
         let effect_type = <GuaranteeEffect<2> as Effect>::EFFECT_TYPE;
         let rows = crate::dsl::port_rows::ai_rows(
-            &[(effect_type, "chat")],
+            &[(effect_type, "ChatModel")],
             &[
                 model(effect_type, "lab", "llama3.1:8b"),
                 model(effect_type, "ollama", "llama3.2:3b"),
@@ -2804,29 +2804,34 @@ mod tests {
             &[EffectDeclaration::named(&guarantee_binding::<2>())],
         );
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].port, "chat");
-        assert_eq!(rows[0].system, "lab");
-        assert_eq!(rows[0].resource.as_deref(), Some("llama3.1:8b"));
+        assert_eq!(rows[0].info.port, "ChatModel");
+        assert_eq!(
+            rows[0].info.address,
+            Some(obzenflow_topology::SystemAddress::Model {
+                endpoint: "lab".into(),
+                model: "llama3.1:8b".into(),
+            })
+        );
     }
 
     #[test]
     fn ai_row_request_records_reply() {
         let effect_type = <GuaranteeEffect<2> as Effect>::EFFECT_TYPE;
         let rows = crate::dsl::port_rows::ai_rows(
-            &[(effect_type, "chat")],
+            &[(effect_type, "ChatModel")],
             &[model(effect_type, "ollama", "llama3.1:8b")],
             &[EffectDeclaration::named(&guarantee_binding::<2>())],
         );
-        let request = &rows[0].requests[0];
+        let request = &rows[0].info.requests[0];
         assert_eq!(request.effect_type, effect_type);
         assert_eq!(request.method, None);
         assert_eq!(
             request.guarantee,
-            obzenflow_topology::RequestGuarantee::AtLeastOnce
+            Some(obzenflow_topology::RequestGuarantee::AtLeastOnce)
         );
         assert_eq!(
             request.outcome,
-            obzenflow_topology::RequestOutcome::RecordedReply
+            Some(obzenflow_topology::RequestOutcome::RecordedReply)
         );
     }
 

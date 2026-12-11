@@ -9,7 +9,6 @@ use crate::stages::common::handlers::source::{
 use crate::systems::{EffectKind, Port, PortKind, QueryKind};
 use async_trait::async_trait;
 use obzenflow_core::OneFactOutcome;
-use std::any::Any;
 
 /// `subscribe` starts the line that builds a push source from its decoder.
 /// `.through(port)` ends the line and returns the source handler. The decoder runs once
@@ -98,12 +97,9 @@ impl<D: IngressDecoder> PendingSubscription<D> {
     pub fn through<P>(self, port: Port<P>) -> Subscription<D::Output>
     where
         P: ?Sized + PortKind + Send + Sync + 'static,
-        P::Kind: NotQueryPort<P> + NotEffectPort<P>,
+        P::Kind: EventPortKind<P>,
     {
-        let port: Box<dyn Any> = Box::new(port);
-        let port = *port
-            .downcast::<Port<dyn Events>>()
-            .expect("only the event port is neither a query port nor an effect port");
+        let port = <P::Kind as EventPortKind<P>>::events(port);
         let decoder = self.decoder;
         Subscription {
             read: Box::new(move || SourceRead::events(port.clone(), decoder.clone())),
@@ -111,32 +107,50 @@ impl<D: IngressDecoder> PendingSubscription<D> {
     }
 }
 
-mod kind {
+pub(crate) mod kind {
     pub struct EventKind;
 }
 
-impl PortKind for dyn Events {
-    type Kind = kind::EventKind;
-    const NAME: &'static str = "Events";
+#[doc(hidden)]
+pub trait EventPortKind<P: ?Sized + Send + Sync + 'static> {
+    fn events(port: Port<P>) -> Port<dyn Events>;
 }
 
-#[doc(hidden)]
-#[diagnostic::on_unimplemented(
-    message = "`subscribe` binds an event port; `Port<{P}>` is a query port"
-)]
-pub trait NotQueryPort<P: ?Sized> {}
+impl EventPortKind<dyn Events> for kind::EventKind {
+    fn events(port: Port<dyn Events>) -> Port<dyn Events> {
+        port
+    }
+}
 
-impl<P: ?Sized> NotQueryPort<P> for kind::EventKind {}
-impl<P: ?Sized> NotQueryPort<P> for EffectKind {}
+impl<P: ?Sized + sealed::NotQueryPort> EventPortKind<P> for QueryKind {
+    fn events(port: Port<P>) -> Port<dyn Events> {
+        P::events(port)
+    }
+}
 
-#[doc(hidden)]
-#[diagnostic::on_unimplemented(
-    message = "`subscribe` binds an event port; `Port<{P}>` is an effect port"
-)]
-pub trait NotEffectPort<P: ?Sized> {}
+impl<P: ?Sized + sealed::NotEffectPort> EventPortKind<P> for EffectKind {
+    fn events(port: Port<P>) -> Port<dyn Events> {
+        P::events(port)
+    }
+}
 
-impl<P: ?Sized> NotEffectPort<P> for kind::EventKind {}
-impl<P: ?Sized> NotEffectPort<P> for QueryKind {}
+mod sealed {
+    use super::{Events, Port};
+
+    #[diagnostic::on_unimplemented(
+        message = "`subscribe` binds an event port; `Port<{Self}>` is a query port"
+    )]
+    pub trait NotQueryPort: Send + Sync + 'static {
+        fn events(port: Port<Self>) -> Port<dyn Events>;
+    }
+
+    #[diagnostic::on_unimplemented(
+        message = "`subscribe` binds an event port; `Port<{Self}>` is an effect port"
+    )]
+    pub trait NotEffectPort: Send + Sync + 'static {
+        fn events(port: Port<Self>) -> Port<dyn Events>;
+    }
+}
 
 /// `Subscription` is the source handler that a `subscribe` line builds. `source!`
 /// takes it.
