@@ -598,6 +598,11 @@ pub trait StageDescriptor: sealed::Sealed + Send + Sync {
         Vec::new()
     }
 
+    #[doc(hidden)]
+    fn source_system(&self) -> Option<obzenflow_runtime::systems::BoundSystem> {
+        None
+    }
+
     /// The group size and maximum wait a sink's command sets in code, `None`
     /// for a stage that sends no groups.
     fn sink_batch_defaults(&self) -> Option<obzenflow_runtime::effects::SinkBatchDefaults> {
@@ -663,6 +668,31 @@ fn validate_effect_declarations(
     Ok(())
 }
 
+pub(crate) fn refuse_ai_effect_outside_ai(descriptor: &dyn StageDescriptor) -> Result<(), String> {
+    use obzenflow_runtime::ai::{ChatCompletion, EmbeddingGeneration};
+    use obzenflow_runtime::effects::Effect;
+    let ai_effects = descriptor.ai_config_sections();
+    for declaration in descriptor.effect_declarations() {
+        let effect_type = declaration.effect_type();
+        let ai_effect = [
+            ChatCompletion::EFFECT_TYPE,
+            EmbeddingGeneration::EFFECT_TYPE,
+        ]
+        .contains(&effect_type);
+        if ai_effect
+            && !ai_effects
+                .iter()
+                .any(|(_, declared)| *declared == effect_type)
+        {
+            return Err(format!(
+                "Stage '{}' declares the AI effect '{effect_type}'. Only an ai! stage performs an AI effect, with the model from the [ai.*] configuration",
+                descriptor.name()
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_authored_effect_declarations(
     stage_name: &str,
     declarations: &[EffectDeclaration],
@@ -724,6 +754,10 @@ impl<H: UnifiedAsyncFiniteSourceHandler + Send + Sync + 'static> StageDescriptor
 
     fn source_continuation(&self) -> Option<SourceContinuation> {
         Some(self.source.continuation())
+    }
+
+    fn source_system(&self) -> Option<obzenflow_runtime::systems::BoundSystem> {
+        Some(self.source.system().clone())
     }
 
     fn effect_declarations(&self) -> Vec<EffectDeclaration> {
@@ -883,6 +917,10 @@ impl<H: UnifiedAsyncInfiniteSourceHandler + Send + Sync + 'static> StageDescript
 
     fn source_continuation(&self) -> Option<SourceContinuation> {
         Some(self.source.continuation())
+    }
+
+    fn source_system(&self) -> Option<obzenflow_runtime::systems::BoundSystem> {
+        Some(self.source.system().clone())
     }
 
     fn effect_declarations(&self) -> Vec<EffectDeclaration> {
@@ -2754,6 +2792,150 @@ mod tests {
             obzenflow_runtime::execution::EffectPortRegistrationPolicy::Required,
         )
         .expect("the public constructor cannot create a missing-key declaration");
+    }
+
+    #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+    struct Prompted;
+
+    impl obzenflow_core::TypedPayload for Prompted {
+        const EVENT_TYPE: &'static str = "stage_descriptor.prompted";
+    }
+
+    struct PromptRole;
+
+    impl obzenflow_runtime::ai::AiRole<Prompted> for PromptRole {
+        type Effect = obzenflow_runtime::ai::ChatCompletion;
+        type Out = Prompted;
+
+        fn prepare(
+            &self,
+            _: &Prompted,
+        ) -> Result<
+            obzenflow_core::ai::ChatRequestSpec,
+            obzenflow_runtime::stages::common::handler_error::HandlerError,
+        > {
+            Ok(obzenflow_core::ai::ChatRequestSpec::new(
+                "Summarize.",
+                "story",
+            ))
+        }
+
+        fn interpret(
+            &self,
+            input: Prompted,
+            _: obzenflow_core::ai::AiOutcome<obzenflow_core::ai::ChatCompletionReply>,
+        ) -> Result<Prompted, obzenflow_runtime::stages::common::handler_error::HandlerError>
+        {
+            Ok(input)
+        }
+    }
+
+    struct LabModel(&'static str);
+
+    #[async_trait::async_trait]
+    impl obzenflow_runtime::ai::ChatModel for LabModel {
+        fn address(&self) -> Option<obzenflow_runtime::systems::SystemAddress> {
+            Some(obzenflow_runtime::systems::SystemAddress::Model {
+                endpoint: self.0.to_owned(),
+                model: "llama3.1:8b".to_owned(),
+            })
+        }
+
+        async fn chat(
+            &self,
+            _: &obzenflow_core::ai::ChatRequest,
+        ) -> Result<obzenflow_core::ai::ChatResponse, EffectError> {
+            unreachable!("a row calls no model")
+        }
+    }
+
+    fn model_declaration(endpoint: &'static str) -> EffectDeclaration {
+        let port: obzenflow_runtime::systems::Port<dyn obzenflow_runtime::ai::ChatModel> =
+            obzenflow_runtime::systems::Port::to(LabModel(endpoint));
+        <obzenflow_runtime::systems::Port<dyn obzenflow_runtime::ai::ChatModel> as obzenflow_runtime::commands::AnswersEffect<obzenflow_runtime::ai::ChatCompletion>>::declaration(&port)
+            .expect("a model port declares its call")
+    }
+
+    fn model_rows(declaration: EffectDeclaration) -> Vec<obzenflow_topology::ExternalPortInfo> {
+        let handler = obzenflow_runtime::ai::AiInferHandler::<PromptRole, Prompted>::new(
+            Arc::new(PromptRole),
+            Arc::from(Vec::new()),
+        );
+        let descriptor = EffectfulTransformDescriptor::generated_for_surface::<Prompted>(
+            "ai!",
+            "stage",
+            "summarize",
+            handler,
+            vec![declaration],
+            Vec::new(),
+            std::num::NonZeroU64::MIN,
+        );
+        crate::dsl::port_rows::port_rows(&descriptor)
+            .into_iter()
+            .map(|row| row.info)
+            .collect()
+    }
+
+    #[test]
+    fn ai_row_returns_model_address() {
+        let rows = model_rows(model_declaration("lab"));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].port, "ChatModel");
+        assert_eq!(
+            rows[0].system,
+            "obzenflow_dsl::dsl::stage_descriptor::tests::LabModel"
+        );
+        assert_eq!(
+            rows[0].address,
+            Some(obzenflow_topology::SystemAddress::Model {
+                endpoint: "lab".into(),
+                model: "llama3.1:8b".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn ai_row_request_records_reply() {
+        let rows = model_rows(model_declaration("ollama"));
+        let request = &rows[0].requests[0];
+        assert_eq!(request.effect_type, "obzenflow.ai.chat_completion");
+        assert_eq!(request.method.as_deref(), Some("chat"));
+        assert_eq!(
+            request.guarantee,
+            Some(obzenflow_topology::RequestGuarantee::AtLeastOnce)
+        );
+        assert_eq!(
+            request.outcome,
+            Some(obzenflow_topology::RequestOutcome::RecordedReply)
+        );
+    }
+
+    #[test]
+    fn kept_model_port_adds_no_row() {
+        let kept = model_declaration("lab");
+        let rows = model_rows(model_declaration("ollama").with_kept([&kept]));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].address,
+            Some(obzenflow_topology::SystemAddress::Model {
+                endpoint: "ollama".into(),
+                model: "llama3.1:8b".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn model_port_outside_ai_refused() {
+        let deliver = obzenflow_runtime::commands::perform(|_: &Prompted| {
+            obzenflow_core::ai::ChatRequestSpec::new("Summarize.", "story").bind_target(
+                &obzenflow_core::ai::ChatTarget::new("ollama", "llama3.1:8b"),
+            )
+        })
+        .through(obzenflow_runtime::systems::Port::to(LabModel("lab")));
+        let sink = crate::sink!(name: "summaries", Prompted => deliver);
+        let error = refuse_ai_effect_outside_ai(sink.as_ref())
+            .expect_err("a sink cannot call a model port");
+        assert!(error.contains("obzenflow.ai.chat_completion"), "{error}");
     }
 
     #[test]

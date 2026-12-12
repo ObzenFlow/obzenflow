@@ -454,7 +454,7 @@ where
                         let activation = CompositeActivationContext::new(
                             spec.composite_id.clone(),
                             provenance.id,
-                            spec.port_name.clone(),
+                            spec.input.clone(),
                             provenance.processing.event_time,
                         );
                         match obzenflow_core::event::provenance::composite_activation_context::union_composite_activations(&provenance.composite_activations, &[activation]) {

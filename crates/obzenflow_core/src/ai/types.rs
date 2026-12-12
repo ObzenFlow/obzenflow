@@ -8,14 +8,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::num::NonZeroU32;
 use std::ops::Range;
-/// The sealed runtime coordinate for ObzenFlow's concrete chat capability.
-///
-/// User-facing AI syntax selects a typed effect binding lexically. It does not
-/// select or manufacture a runtime registry coordinate.
-pub const CHAT_MODEL_PORT: &str = "chat";
-
-/// The sealed runtime coordinate for ObzenFlow's concrete embedding capability.
-pub const EMBEDDING_MODEL_PORT: &str = "embedding";
 
 /// Provider identifier for AI requests.
 ///
@@ -353,6 +345,8 @@ pub struct ToolCall {
 pub struct ChatRequest {
     pub provider: AiProvider,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding_fingerprint: Option<ChatBindingFingerprint>,
     pub messages: Vec<ChatMessage>,
     #[serde(default)]
     pub params: ChatParams,
@@ -363,14 +357,13 @@ pub struct ChatRequest {
 }
 
 impl ChatRequest {
-    /// Project the existing provider and model fields as the immutable target.
-    ///
-    /// This does not add anything to the serialised request shape.
+    /// `ChatRequest::target` gives the provider, the model and the binding fingerprint of the
+    /// request as a target.
     pub fn target(&self) -> ChatTarget {
         ChatTarget {
             provider: self.provider.clone(),
             model: self.model.clone(),
-            binding_fingerprint: None,
+            binding_fingerprint: self.binding_fingerprint.clone(),
         }
     }
 
@@ -429,6 +422,7 @@ impl ChatRequestSpec {
         ChatRequest {
             provider: target.provider.clone(),
             model: target.model.clone(),
+            binding_fingerprint: target.binding_fingerprint.clone(),
             messages: self.messages.clone(),
             params: self.params.clone(),
             tools: self.tools.clone(),
@@ -679,6 +673,7 @@ impl EmbeddingRequestSpec {
         EmbeddingRequest {
             provider: target.provider.clone(),
             model: target.model.clone(),
+            binding_fingerprint: target.binding_fingerprint.clone(),
             inputs: self.inputs.clone(),
             params: self.params.clone(),
         }
@@ -689,6 +684,7 @@ impl EmbeddingRequestSpec {
 pub struct EmbeddingRequest {
     pub provider: AiProvider,
     pub model: String,
+    pub binding_fingerprint: EmbeddingBindingFingerprint,
     pub inputs: Vec<String>,
     #[serde(default)]
     pub params: EmbeddingParams,
@@ -797,6 +793,7 @@ mod tests {
         let req = ChatRequest {
             provider: AiProvider::new("ollama"),
             model: "llama3.1:8b".to_string(),
+            binding_fingerprint: None,
             messages: vec![],
             params: ChatParams::default(),
             tools: vec![],
@@ -825,6 +822,7 @@ mod tests {
 
         assert_eq!(bound.provider, target.provider);
         assert_eq!(bound.model, target.model);
+        assert_eq!(bound.binding_fingerprint, target.binding_fingerprint);
         assert_eq!(bound.messages, spec.messages);
         assert_eq!(bound.response_format, spec.response_format);
         assert_eq!(
@@ -832,6 +830,7 @@ mod tests {
             serde_json::json!({
                 "provider": "openai",
                 "model": "gpt-test",
+                "binding_fingerprint": "sha256:test",
                 "messages": [{"role": "user", "content": "hello"}],
                 "params": {},
                 "response_format": {"kind": "json_object"}

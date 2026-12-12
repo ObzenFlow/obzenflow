@@ -15,8 +15,9 @@ use obzenflow::effects::{
 use obzenflow::error::HandlerError;
 use obzenflow::schema::outcome;
 use obzenflow::stages::transforms::EffectfulTransformHandler;
+use obzenflow::systems::{SystemAddress, SystemConfig};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -221,8 +222,21 @@ impl PaymentGatewayPort for SimulatedProcessor {
 }
 
 pub fn simulated_processor(calls: &Path) -> Port<dyn PaymentGatewayPort> {
-    let calls = calls.to_path_buf();
-    Port::deferred(move || SimulatedProcessor::open(&calls).map_err(processor_unavailable))
+    Port::deferred(ProcessorCalls(calls.to_path_buf()))
+}
+
+struct ProcessorCalls(PathBuf);
+
+impl SystemConfig for ProcessorCalls {
+    type System = SimulatedProcessor;
+
+    fn resolve(&self) -> Result<SimulatedProcessor, EffectPortResolutionError> {
+        SimulatedProcessor::open(&self.0).map_err(processor_unavailable)
+    }
+
+    fn address(&self) -> Option<SystemAddress> {
+        Some(SystemAddress::File(self.0.clone()))
+    }
 }
 
 pub struct SlowAnswerProcessor {
@@ -253,12 +267,22 @@ impl PaymentGatewayPort for SlowAnswerProcessor {
 }
 
 pub fn slow_answer_processor(calls: &Path) -> Port<dyn PaymentGatewayPort> {
-    let calls = calls.to_path_buf();
-    Port::deferred(move || {
-        SimulatedProcessor::open(&calls)
-            .map(|processor| SlowAnswerProcessor { processor })
-            .map_err(processor_unavailable)
-    })
+    Port::deferred(SlowAnswerCalls(ProcessorCalls(calls.to_path_buf())))
+}
+
+struct SlowAnswerCalls(ProcessorCalls);
+
+impl SystemConfig for SlowAnswerCalls {
+    type System = SlowAnswerProcessor;
+
+    fn resolve(&self) -> Result<SlowAnswerProcessor, EffectPortResolutionError> {
+        let processor = self.0.resolve()?;
+        Ok(SlowAnswerProcessor { processor })
+    }
+
+    fn address(&self) -> Option<SystemAddress> {
+        self.0.address()
+    }
 }
 
 fn processor_unavailable(error: CallLogError) -> EffectPortResolutionError {

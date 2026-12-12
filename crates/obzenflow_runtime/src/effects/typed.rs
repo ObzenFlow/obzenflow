@@ -5,7 +5,7 @@
 //! Compiler-checked effectful stage authoring facade (FLOWIP-120z).
 
 use super::{
-    assert_distinct_effect_set, Call, CallRequest, ConfiguredEffect, DeclaredEffectSet, Effect,
+    assert_distinct_effect_set, BoundEffect, Call, CallRequest, DeclaredEffectSet, Effect,
     EffectBindingUse, EffectError, EffectInvocationContext, EffectSet, EffectsCore, NamedEffect,
     StageCompletion,
 };
@@ -196,15 +196,18 @@ where
         self.core.project_named_effect::<E>()
     }
 
+    /// `effect_for_next_cursor` gives the effect for the next cursor and the position of its
+    /// binding. It builds the effect for the binding whose descriptor the cursor recorded, or
+    /// for the current binding, which comes before each kept binding.
     #[doc(hidden)]
-    pub fn configured_effect_for_next_cursor<E, At, R>(
+    pub fn effect_for_next_cursor<E, At, R>(
         &mut self,
-        build: impl FnMut(EffectBindingUse<E>) -> Result<E, R>,
-    ) -> Result<Result<E, R>, EffectError>
+        build: impl FnMut(usize, EffectBindingUse<E>) -> Result<E, R>,
+    ) -> Result<Result<(usize, E), R>, EffectError>
     where
-        E: ConfiguredEffect + AllowedEffectsAllowEffect<AllowedEffects, At>,
+        E: BoundEffect + AllowedEffectsAllowEffect<AllowedEffects, At>,
     {
-        self.core.configured_effect_for_next_cursor::<E, R>(build)
+        self.core.effect_for_next_cursor::<E, R>(build)
     }
 
     /// Author one flat output fact declared by `Output`.

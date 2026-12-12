@@ -52,6 +52,7 @@ use obzenflow_runtime::events::{Arrival, Events, SourceReceiver};
 use obzenflow_runtime::execution::SourceExecutionPhases;
 use obzenflow_runtime::prelude::FlowHandle;
 use obzenflow_runtime::stages::common::handlers::SourceError;
+use obzenflow_runtime::systems::SystemAddress;
 use settlement::EvidenceState;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -301,6 +302,7 @@ where
         events: IngressEvents {
             rx,
             slot: state.ingress_slot(),
+            address: None,
         },
         handle: IngressHandle {
             state,
@@ -312,6 +314,7 @@ where
 pub(crate) struct IngressEvents {
     rx: SourceReceiver<Arrival>,
     slot: HostedIngressBindingSlot,
+    address: Option<SystemAddress>,
 }
 
 #[async_trait]
@@ -330,15 +333,21 @@ impl Events for IngressEvents {
     fn hosted_ingress(&self) -> Option<HostedIngressBindingSlot> {
         Some(self.slot.clone())
     }
+
+    fn address(&self) -> Option<SystemAddress> {
+        self.address.clone()
+    }
 }
 
 pub(crate) fn http_endpoint(
     config: IngestionConfig,
 ) -> (IngressEvents, IngestionState, WebSurfaceAttachment) {
     let (state, rx) = IngestionState::new(config);
+    let route = admission::join_path(&state.config.base_path, "events");
     let events = IngressEvents {
         rx,
         slot: state.ingress_slot(),
+        address: Some(SystemAddress::Route(format!("POST {route}"))),
     };
     let surface = create_ingestion_surface(state.clone());
     (events, state, surface)

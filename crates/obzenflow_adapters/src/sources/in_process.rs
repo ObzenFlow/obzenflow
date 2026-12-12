@@ -388,4 +388,24 @@ mod tests {
         assert!(items(feed.take(&ValuesRead { at: next }).unwrap()).is_none());
         assert_eq!(starts.load(Ordering::SeqCst), 1);
     }
+
+    #[test]
+    fn values_source_admitted_names_in_memory() {
+        use obzenflow_runtime::__private::AdmitSource;
+        use obzenflow_runtime::stages::common::handlers::source::SyncFiniteReads;
+        let source = ValuesSource::new(vec![Item(1), Item(2)]);
+        let admitted = <ValuesSource<Vec<Item>> as AdmitSource<SyncFiniteReads>>::admit(source);
+        let declarations = admitted.effect_declarations().unwrap();
+        assert_eq!(declarations[0].port(), Some("ValueFeed"));
+        assert_eq!(
+            declarations[0].effect_type(),
+            "obzenflow.in_memory.values_read"
+        );
+        assert_eq!(declarations[0].method(), Some("read"));
+        assert_eq!(
+            admitted.system().type_path(),
+            "obzenflow_adapters::sources::in_process::InMemory"
+        );
+        assert_eq!(admitted.system().address(), None);
+    }
 }

@@ -11,8 +11,9 @@ use obzenflow_core::event::provenance::RetryCallOutcome;
 use obzenflow_core::event::status::processing_status::ErrorKind;
 use obzenflow_core::journal::read::{RunJournal, RunJournalKind};
 use obzenflow_core::metrics::{
-    AppMetricsSnapshot, ContractMetricEdgeKey, ControlUnit, ControlUnitOwner, HistogramSnapshot,
-    InfraMetricsSnapshot, JournalMetricsSnapshot, JournalWriteHealth, StageMetadata,
+    AppMetricsSnapshot, BoundaryDirection, CompositeContract, ContractMetricEdgeKey, ControlUnit,
+    ControlUnitOwner, HistogramSnapshot, InfraMetricsSnapshot, JournalMetricsSnapshot,
+    JournalWriteHealth, StageMetadata,
 };
 use obzenflow_core::{FlowId, StageId, StageKey};
 use std::error::Error;
@@ -210,23 +211,36 @@ impl PrometheusProjection {
             writeln!(output)?;
         }
 
-        // Exact named graph-cut traffic (FLOWIP-128a B3).
-        if !snapshot.composite_port_traffic.is_empty() {
-            writeln!(
-                output,
-                "# HELP obzenflow_composite_port_events_total Logical Data facts crossing a named composite boundary port"
-            )?;
-            writeln!(
-                output,
-                "# TYPE obzenflow_composite_port_events_total counter"
-            )?;
-            for traffic in &snapshot.composite_port_traffic {
+        for (direction, family, label, help) in [
+            (
+                BoundaryDirection::Inbound,
+                "obzenflow_composite_input_events_total",
+                "input",
+                "Logical Data facts entering a composite through a named input",
+            ),
+            (
+                BoundaryDirection::Outbound,
+                "obzenflow_composite_output_events_total",
+                "output",
+                "Logical Data facts leaving a composite through a named output",
+            ),
+        ] {
+            let mut traffic = snapshot
+                .composite_boundary_traffic
+                .iter()
+                .filter(|traffic| traffic.direction == direction)
+                .peekable();
+            if traffic.peek().is_none() {
+                continue;
+            }
+            writeln!(output, "# HELP {family} {help}")?;
+            writeln!(output, "# TYPE {family} counter")?;
+            for traffic in traffic {
                 writeln!(
                     output,
-                    "obzenflow_composite_port_events_total{{composite=\"{}\",port=\"{}\",direction=\"{}\"}} {}",
+                    "{family}{{composite=\"{}\",{label}=\"{}\"}} {}",
                     escape_label(traffic.composite.as_ref()),
-                    escape_label(&traffic.port),
-                    traffic.direction.as_str(),
+                    escape_label(&traffic.name),
                     traffic.events_total
                 )?;
             }
@@ -264,29 +278,29 @@ impl PrometheusProjection {
             )?;
             for histogram in &snapshot.composite_boundary_durations {
                 let composite = escape_label(histogram.composite.as_ref());
-                let entry_port = escape_label(&histogram.entry_port);
-                let exit_port = escape_label(&histogram.exit_port);
+                let input = escape_label(&histogram.input);
+                let boundary_output = escape_label(&histogram.output);
                 for bucket in &histogram.buckets {
                     writeln!(
                         output,
-                        "obzenflow_composite_boundary_duration_seconds_bucket{{composite=\"{composite}\",entry_port=\"{entry_port}\",exit_port=\"{exit_port}\",le=\"{}\"}} {}",
+                        "obzenflow_composite_boundary_duration_seconds_bucket{{composite=\"{composite}\",input=\"{input}\",output=\"{boundary_output}\",le=\"{}\"}} {}",
                         bucket.upper_bound_seconds,
                         bucket.cumulative_count
                     )?;
                 }
                 writeln!(
                     output,
-                    "obzenflow_composite_boundary_duration_seconds_bucket{{composite=\"{composite}\",entry_port=\"{entry_port}\",exit_port=\"{exit_port}\",le=\"+Inf\"}} {}",
+                    "obzenflow_composite_boundary_duration_seconds_bucket{{composite=\"{composite}\",input=\"{input}\",output=\"{boundary_output}\",le=\"+Inf\"}} {}",
                     histogram.count
                 )?;
                 writeln!(
                     output,
-                    "obzenflow_composite_boundary_duration_seconds_count{{composite=\"{composite}\",entry_port=\"{entry_port}\",exit_port=\"{exit_port}\"}} {}",
+                    "obzenflow_composite_boundary_duration_seconds_count{{composite=\"{composite}\",input=\"{input}\",output=\"{boundary_output}\"}} {}",
                     histogram.count
                 )?;
                 writeln!(
                     output,
-                    "obzenflow_composite_boundary_duration_seconds_sum{{composite=\"{composite}\",entry_port=\"{entry_port}\",exit_port=\"{exit_port}\"}} {}",
+                    "obzenflow_composite_boundary_duration_seconds_sum{{composite=\"{composite}\",input=\"{input}\",output=\"{boundary_output}\"}} {}",
                     histogram.sum_seconds
                 )?;
             }
@@ -305,18 +319,16 @@ impl PrometheusProjection {
             for invalid in &snapshot.composite_boundary_duration_invalid {
                 if !matches!(
                     invalid.reason.as_str(),
-                    "unknown_entry_port" | "exit_precedes_entry"
+                    "unknown_input" | "exit_precedes_entry"
                 ) {
-                    // The label vocabulary is deliberately bounded. A new
-                    // reason requires an explicit exporter contract change.
                     continue;
                 }
                 writeln!(
                     output,
-                    "obzenflow_composite_boundary_duration_invalid_total{{composite=\"{}\",entry_port=\"{}\",exit_port=\"{}\",reason=\"{}\"}} {}",
+                    "obzenflow_composite_boundary_duration_invalid_total{{composite=\"{}\",input=\"{}\",output=\"{}\",reason=\"{}\"}} {}",
                     escape_label(invalid.composite.as_ref()),
-                    escape_label(&invalid.entry_port),
-                    escape_label(&invalid.exit_port),
+                    escape_label(&invalid.input),
+                    escape_label(&invalid.output),
                     escape_label(&invalid.reason),
                     invalid.total
                 )?;
@@ -324,9 +336,6 @@ impl PrometheusProjection {
             writeln!(output)?;
         }
 
-        // Composite boundary contract views, keyed by composite id (FLOWIP-128a B5).
-        // Re-keyed from the boundary members' contract facts; `peer` is the
-        // external stage on the far side, `direction` inbound/outbound.
         if !snapshot.composite_contracts.is_empty() {
             writeln!(
                 output,
@@ -343,14 +352,15 @@ impl PrometheusProjection {
                     .map(ToString::to_string)
                     .unwrap_or_default();
                 let feed_role = cc.feed_role.map(|role| role.as_str()).unwrap_or("");
+                let (input, boundary_output) = contract_boundary_labels(cc);
                 for (contract, status, count) in &cc.results {
                     writeln!(
                         output,
-                        "obzenflow_composite_contract_results_total{{composite=\"{}\",port=\"{}\",peer=\"{}\",direction=\"{}\",selected_event_type=\"{}\",feed_role=\"{}\",contract=\"{}\",status=\"{}\"}} {}",
+                        "obzenflow_composite_contract_results_total{{composite=\"{}\",input=\"{}\",output=\"{}\",peer=\"{}\",selected_event_type=\"{}\",feed_role=\"{}\",contract=\"{}\",status=\"{}\"}} {}",
                         escape_label(cc.composite.as_ref()),
-                        escape_label(&cc.port),
+                        escape_label(input),
+                        escape_label(boundary_output),
                         escape_label(&cc.peer.to_string()),
-                        cc.direction.as_str(),
                         escape_label(&selected_event_type),
                         escape_label(feed_role),
                         escape_label(contract.as_str()),
@@ -376,14 +386,15 @@ impl PrometheusProjection {
                     .map(ToString::to_string)
                     .unwrap_or_default();
                 let feed_role = cc.feed_role.map(|role| role.as_str()).unwrap_or("");
+                let (input, boundary_output) = contract_boundary_labels(cc);
                 for (contract, cause, count) in &cc.violations {
                     writeln!(
                         output,
-                        "obzenflow_composite_contract_violations_total{{composite=\"{}\",port=\"{}\",peer=\"{}\",direction=\"{}\",selected_event_type=\"{}\",feed_role=\"{}\",contract=\"{}\",cause=\"{}\"}} {}",
+                        "obzenflow_composite_contract_violations_total{{composite=\"{}\",input=\"{}\",output=\"{}\",peer=\"{}\",selected_event_type=\"{}\",feed_role=\"{}\",contract=\"{}\",cause=\"{}\"}} {}",
                         escape_label(cc.composite.as_ref()),
-                        escape_label(&cc.port),
+                        escape_label(input),
+                        escape_label(boundary_output),
                         escape_label(&cc.peer.to_string()),
-                        cc.direction.as_str(),
                         escape_label(&selected_event_type),
                         escape_label(feed_role),
                         escape_label(contract.as_str()),
@@ -410,13 +421,14 @@ impl PrometheusProjection {
                         .map(ToString::to_string)
                         .unwrap_or_default();
                     let feed_role = cc.feed_role.map(|role| role.as_str()).unwrap_or("");
+                    let (input, boundary_output) = contract_boundary_labels(cc);
                     writeln!(
                         output,
-                        "obzenflow_composite_contract_reader_seq{{composite=\"{}\",port=\"{}\",peer=\"{}\",direction=\"{}\",selected_event_type=\"{}\",feed_role=\"{}\"}} {}",
+                        "obzenflow_composite_contract_reader_seq{{composite=\"{}\",input=\"{}\",output=\"{}\",peer=\"{}\",selected_event_type=\"{}\",feed_role=\"{}\"}} {}",
                         escape_label(cc.composite.as_ref()),
-                        escape_label(&cc.port),
+                        escape_label(input),
+                        escape_label(boundary_output),
                         escape_label(&cc.peer.to_string()),
-                        cc.direction.as_str(),
                         escape_label(&selected_event_type),
                         escape_label(feed_role),
                         seq
@@ -441,13 +453,14 @@ impl PrometheusProjection {
                         .map(ToString::to_string)
                         .unwrap_or_default();
                     let feed_role = cc.feed_role.map(|role| role.as_str()).unwrap_or("");
+                    let (input, boundary_output) = contract_boundary_labels(cc);
                     writeln!(
                         output,
-                        "obzenflow_composite_contract_advertised_writer_seq{{composite=\"{}\",port=\"{}\",peer=\"{}\",direction=\"{}\",selected_event_type=\"{}\",feed_role=\"{}\"}} {}",
+                        "obzenflow_composite_contract_advertised_writer_seq{{composite=\"{}\",input=\"{}\",output=\"{}\",peer=\"{}\",selected_event_type=\"{}\",feed_role=\"{}\"}} {}",
                         escape_label(cc.composite.as_ref()),
-                        escape_label(&cc.port),
+                        escape_label(input),
+                        escape_label(boundary_output),
                         escape_label(&cc.peer.to_string()),
-                        cc.direction.as_str(),
                         escape_label(&selected_event_type),
                         escape_label(feed_role),
                         seq
@@ -2703,6 +2716,13 @@ fn escape_label(value: &str) -> String {
         .replace('\n', "\\n")
 }
 
+fn contract_boundary_labels(contract: &CompositeContract) -> (&str, &str) {
+    match contract.direction {
+        BoundaryDirection::Inbound => (contract.name.as_str(), ""),
+        BoundaryDirection::Outbound => ("", contract.name.as_str()),
+    }
+}
+
 fn format_unit_labels(unit: &ControlUnit, snapshot: &AppMetricsSnapshot) -> Option<String> {
     let owner = match &unit.owner {
         ControlUnitOwner::Stage(stage_id) => snapshot
@@ -2849,9 +2869,9 @@ mod tests {
     };
     use obzenflow_core::metrics::ControlSurface;
     use obzenflow_core::metrics::{
-        AiChunkingMetricsSnapshot, BoundaryDirection, CompositeContract, CompositeDurationBucket,
+        AiChunkingMetricsSnapshot, CompositeBoundaryTraffic, CompositeDurationBucket,
         CompositeDurationHistogram, CompositeDurationInvalid, CompositeMemberHealth,
-        CompositePortTraffic, ContractViolationCauseLabel, InfraMetricsSnapshot,
+        ContractViolationCauseLabel, InfraMetricsSnapshot,
     };
     use std::collections::HashMap;
 
@@ -3670,14 +3690,14 @@ mod tests {
         let composite = obzenflow_core::id::CompositeId::new("saga:checkout");
         let peer = StageId::new();
         let mut snapshot = AppMetricsSnapshot::default();
-        snapshot.composite_port_traffic = vec![
-            CompositePortTraffic::new(
+        snapshot.composite_boundary_traffic = vec![
+            CompositeBoundaryTraffic::new(
                 composite.clone(),
                 "commands",
                 BoundaryDirection::Inbound,
                 10,
             ),
-            CompositePortTraffic::new(
+            CompositeBoundaryTraffic::new(
                 composite.clone(),
                 "completed",
                 BoundaryDirection::Outbound,
@@ -3711,7 +3731,7 @@ mod tests {
                 composite.clone(),
                 "commands",
                 "completed",
-                "unknown_entry_port",
+                "unknown_input",
                 4,
             ),
             CompositeDurationInvalid::new(
@@ -3763,10 +3783,10 @@ mod tests {
         };
         let output = exporter.render(&view).unwrap();
         assert!(output.contains(
-            "obzenflow_composite_port_events_total{composite=\"saga:checkout\",port=\"completed\",direction=\"outbound\"} 7"
+            "obzenflow_composite_output_events_total{composite=\"saga:checkout\",output=\"completed\"} 7"
         ));
         assert!(output.contains(
-            "obzenflow_composite_port_events_total{composite=\"saga:checkout\",port=\"commands\",direction=\"inbound\"} 10"
+            "obzenflow_composite_input_events_total{composite=\"saga:checkout\",input=\"commands\"} 10"
         ));
         assert!(output
             .contains("obzenflow_composite_member_errors_total{composite=\"saga:checkout\"} 2"));
@@ -3775,41 +3795,43 @@ mod tests {
             "60", "300",
         ] {
             assert!(output.contains(&format!(
-                "obzenflow_composite_boundary_duration_seconds_bucket{{composite=\"saga:checkout\",entry_port=\"commands\",exit_port=\"completed\",le=\"{upper_bound}\"}} 3"
+                "obzenflow_composite_boundary_duration_seconds_bucket{{composite=\"saga:checkout\",input=\"commands\",output=\"completed\",le=\"{upper_bound}\"}} 3"
             )));
         }
         assert!(output.contains(
-            "obzenflow_composite_boundary_duration_seconds_bucket{composite=\"saga:checkout\",entry_port=\"commands\",exit_port=\"completed\",le=\"+Inf\"} 3"
+            "obzenflow_composite_boundary_duration_seconds_bucket{composite=\"saga:checkout\",input=\"commands\",output=\"completed\",le=\"+Inf\"} 3"
         ));
         assert!(output.contains(
-            "obzenflow_composite_boundary_duration_seconds_count{composite=\"saga:checkout\",entry_port=\"commands\",exit_port=\"completed\"} 3"
+            "obzenflow_composite_boundary_duration_seconds_count{composite=\"saga:checkout\",input=\"commands\",output=\"completed\"} 3"
         ));
         assert!(output.contains(
-            "obzenflow_composite_boundary_duration_seconds_sum{composite=\"saga:checkout\",entry_port=\"commands\",exit_port=\"completed\"} 0.7"
+            "obzenflow_composite_boundary_duration_seconds_sum{composite=\"saga:checkout\",input=\"commands\",output=\"completed\"} 0.7"
         ));
         assert!(output.contains(
-            "obzenflow_composite_boundary_duration_invalid_total{composite=\"saga:checkout\",entry_port=\"commands\",exit_port=\"failed\",reason=\"exit_precedes_entry\"} 1"
+            "obzenflow_composite_boundary_duration_invalid_total{composite=\"saga:checkout\",input=\"commands\",output=\"failed\",reason=\"exit_precedes_entry\"} 1"
         ));
         assert!(output.contains(
-            "obzenflow_composite_boundary_duration_invalid_total{composite=\"saga:checkout\",entry_port=\"commands\",exit_port=\"completed\",reason=\"unknown_entry_port\"} 4"
+            "obzenflow_composite_boundary_duration_invalid_total{composite=\"saga:checkout\",input=\"commands\",output=\"completed\",reason=\"unknown_input\"} 4"
         ));
         assert!(!output.contains("unbounded_user_text"));
         let peer = escape_label(&peer.to_string());
         assert!(output.contains(&format!(
-            "obzenflow_composite_contract_results_total{{composite=\"saga:checkout\",port=\"completed\",peer=\"{peer}\",direction=\"outbound\",selected_event_type=\"fact/checkout.completed@1\",feed_role=\"input\",contract=\"SinkContract\",status=\"passed\"}} 5"
+            "obzenflow_composite_contract_results_total{{composite=\"saga:checkout\",input=\"\",output=\"completed\",peer=\"{peer}\",selected_event_type=\"fact/checkout.completed@1\",feed_role=\"input\",contract=\"SinkContract\",status=\"passed\"}} 5"
         )));
         assert!(output.contains(&format!(
-            "obzenflow_composite_contract_violations_total{{composite=\"saga:checkout\",port=\"completed\",peer=\"{peer}\",direction=\"outbound\",selected_event_type=\"fact/checkout.completed@1\",feed_role=\"input\",contract=\"TransportContract\",cause=\"seq_divergence\"}} 2"
+            "obzenflow_composite_contract_violations_total{{composite=\"saga:checkout\",input=\"\",output=\"completed\",peer=\"{peer}\",selected_event_type=\"fact/checkout.completed@1\",feed_role=\"input\",contract=\"TransportContract\",cause=\"seq_divergence\"}} 2"
         )));
         assert!(output.contains(&format!(
-            "obzenflow_composite_contract_reader_seq{{composite=\"saga:checkout\",port=\"completed\",peer=\"{peer}\",direction=\"outbound\",selected_event_type=\"fact/checkout.completed@1\",feed_role=\"input\"}} 55"
+            "obzenflow_composite_contract_reader_seq{{composite=\"saga:checkout\",input=\"\",output=\"completed\",peer=\"{peer}\",selected_event_type=\"fact/checkout.completed@1\",feed_role=\"input\"}} 55"
         )));
         assert!(output.contains(&format!(
-            "obzenflow_composite_contract_advertised_writer_seq{{composite=\"saga:checkout\",port=\"completed\",peer=\"{peer}\",direction=\"outbound\",selected_event_type=\"fact/checkout.completed@1\",feed_role=\"input\"}} 60"
+            "obzenflow_composite_contract_advertised_writer_seq{{composite=\"saga:checkout\",input=\"\",output=\"completed\",peer=\"{peer}\",selected_event_type=\"fact/checkout.completed@1\",feed_role=\"input\"}} 60"
         )));
         assert!(output.contains(&format!(
-            "obzenflow_composite_contract_reader_seq{{composite=\"saga:checkout\",port=\"failed\",peer=\"{peer}\",direction=\"outbound\",selected_event_type=\"\",feed_role=\"\"}} 0"
+            "obzenflow_composite_contract_reader_seq{{composite=\"saga:checkout\",input=\"\",output=\"failed\",peer=\"{peer}\",selected_event_type=\"\",feed_role=\"\"}} 0"
         )));
+        assert!(!output.contains("obzenflow_composite_port_events_total"));
+        assert!(!output.contains("entry_port"));
         assert!(!output.contains("obzenflow_composite_events_out_total"));
         assert!(!output.contains("obzenflow_composite_events_in_total"));
         assert!(!output.contains("obzenflow_composite_errors_total"));

@@ -884,22 +884,22 @@ impl MetricsAggregatorResources {
         // FLOWIP-128a B3: project logical traffic from exact named graph-cut
         // edges and typed wide-event counters. Output fan-out never multiplies
         // the authored fact count.
-        use obzenflow_core::metrics::{CompositeMemberHealth, CompositePortTraffic};
-        snapshot.composite_port_traffic = self
+        use obzenflow_core::metrics::{CompositeBoundaryTraffic, CompositeMemberHealth};
+        snapshot.composite_boundary_traffic = self
             .composite_boundaries
             .iter()
-            .flat_map(|boundary| CompositePortTraffic::project(boundary, store))
+            .flat_map(|boundary| CompositeBoundaryTraffic::project(boundary, store))
             .collect();
-        snapshot.composite_port_traffic.sort_by(|left, right| {
+        snapshot.composite_boundary_traffic.sort_by(|left, right| {
             (
                 left.composite.as_str(),
                 left.direction.as_str(),
-                left.port.as_str(),
+                left.name.as_str(),
             )
                 .cmp(&(
                     right.composite.as_str(),
                     right.direction.as_str(),
-                    right.port.as_str(),
+                    right.name.as_str(),
                 ))
         });
         snapshot.composite_member_health = self
@@ -924,7 +924,7 @@ impl MetricsAggregatorResources {
             (
                 left.composite.as_str(),
                 left.direction.as_str(),
-                left.port.as_str(),
+                left.name.as_str(),
                 left.peer,
                 left.selected_event_type.as_ref(),
                 left.feed_role.map(|role| role.as_str()),
@@ -932,7 +932,7 @@ impl MetricsAggregatorResources {
                 .cmp(&(
                     right.composite.as_str(),
                     right.direction.as_str(),
-                    right.port.as_str(),
+                    right.name.as_str(),
                     right.peer,
                     right.selected_event_type.as_ref(),
                     right.feed_role.map(|role| role.as_str()),
@@ -2173,14 +2173,14 @@ mod tests {
             composite_boundaries: vec![obzenflow_core::metrics::CompositeBoundary {
                 composite_id: obzenflow_core::id::CompositeId::new("saga:checkout"),
                 members: vec![stage_id],
-                ports: vec![obzenflow_core::metrics::CompositeBoundaryPort {
+                inputs: Vec::new(),
+                outputs: vec![obzenflow_core::metrics::CompositeBoundarySpec {
                     name: "completed".to_string(),
-                    direction: obzenflow_core::metrics::BoundaryDirection::Outbound,
                     member: stage_id,
                     payload_event_types: vec![EventType::from("checkout.completed")],
                 }],
                 edges: vec![obzenflow_core::metrics::CompositeBoundaryEdge {
-                    port: "completed".to_string(),
+                    name: "completed".to_string(),
                     direction: obzenflow_core::metrics::BoundaryDirection::Outbound,
                     member: stage_id,
                     peer: downstream,
@@ -2204,8 +2204,8 @@ mod tests {
 
         // Stage metadata should be carried through.
         assert!(snapshot.stage_metadata.contains_key(&stage_id));
-        assert_eq!(snapshot.composite_port_traffic.len(), 1);
-        assert_eq!(snapshot.composite_port_traffic[0].events_total, 5);
+        assert_eq!(snapshot.composite_boundary_traffic.len(), 1);
+        assert_eq!(snapshot.composite_boundary_traffic[0].events_total, 5);
         assert_eq!(snapshot.composite_member_health.len(), 1);
         assert_eq!(snapshot.composite_member_health[0].member_errors_total, 3);
     }

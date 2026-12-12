@@ -11,6 +11,7 @@ use crate::events::{
     prove_journal_form, ArrivalKind, Events, IngressDecoder, IngressReceiptSender, IngressRecord,
     LineDecoder,
 };
+use crate::systems::BoundSystem;
 use crate::systems::Port;
 use async_trait::async_trait;
 use obzenflow_core::event::payloads::execution_payload::ReattachGuarantee;
@@ -100,6 +101,10 @@ impl<D: IngressDecoder> EventReads<D> {
 impl<D: IngressDecoder> Reads<D::Output> for EventReads<D> {
     fn declaration(&self) -> Result<Option<EffectDeclaration>, StageEffectsError> {
         Ok(None)
+    }
+
+    fn system(&self) -> BoundSystem {
+        self.port.system()
     }
 
     fn is_continuous(&self) -> bool {

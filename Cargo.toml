@@ -74,7 +74,7 @@ obzenflow_infra = { version = "=0.4.0", path = "crates/obzenflow_infra" }
 obzenflow_benchmarks = { version = "=0.4.0", path = "crates/obzenflow_benchmarks" }
 
 # External ObzenFlow crates
-obzenflow-topology = "0.8.0"
+obzenflow-topology = "0.9.0"
 obzenflow-fsm = "0.4.0"
 
 	# Async/runtime + utilities
@@ -232,6 +232,9 @@ test-support = [
     "obzenflow_adapters/test-support",
     "obzenflow_infra/test-support",
 ]
+
+[patch.crates-io]
+obzenflow-topology = { path = "../obzenflow-topology" }
 
 [profile.dev]
 debug = 0

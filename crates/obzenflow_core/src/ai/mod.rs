@@ -5,7 +5,7 @@
 //! Provider-agnostic AI contracts and utilities.
 //!
 //! This module defines the inner-layer contract surface for LLM integrations:
-//! request/response DTOs, client ports, structured output helpers, and stable
+//! request and response DTOs, structured output helpers, and stable
 //! observability/hash conventions.
 
 mod canonical;
@@ -17,7 +17,6 @@ mod map_reduce;
 mod model_profile;
 mod observability;
 mod outcome;
-mod ports;
 mod provider;
 mod structured_output;
 mod token_estimation;
@@ -53,7 +52,6 @@ pub use observability::{
     LlmObservability,
 };
 pub use outcome::{AiOutcome, AiProviderFailureKind, AiUnavailable, AiUnavailableCause};
-pub use ports::{ChatModel, ChatModelResolver, EmbeddingModel, EmbeddingModelResolver};
 pub use provider::{
     AiEndpoint, AiModelSpec, AiResolutionError, ChatModelDescription, EmbeddingModelDescription,
 };
@@ -69,8 +67,7 @@ pub use types::{
     ChatResponseFormat, ChatRole, ChatTarget, EmbeddingBindingFingerprint, EmbeddingDimensions,
     EmbeddingDimensionsError, EmbeddingGenerationOutcome, EmbeddingGenerationReply,
     EmbeddingParams, EmbeddingRequest, EmbeddingRequestSpec, EmbeddingResponse, EmbeddingTarget,
-    SystemPrompt, ToolCall, ToolDefinition, Usage, UsageSource, UserPrompt, CHAT_MODEL_PORT,
-    EMBEDDING_MODEL_PORT,
+    SystemPrompt, ToolCall, ToolDefinition, Usage, UsageSource, UserPrompt,
 };
 pub use windowing::{
     AiKey, Chunk, GroupClosedBy, GroupOrdinal, Partials, ReduceTrigger, WindowOrdinal,

@@ -211,7 +211,7 @@ async fn a_rolling_trigger_reduces_once_per_k_chunks_and_the_remainder_at_end_of
 }
 
 #[tokio::test]
-async fn boundary_type_mismatch_diagnostic_names_composite_and_port() {
+async fn boundary_type_mismatch_names_output() {
     let result = FlowDefinition::materialize(|_| {
         let items = ValuesSource::new(Vec::<BuildOnlyItem>::new());
         let wrong = DiscardSink::<BuildOnlyItem>::new();
@@ -245,8 +245,8 @@ async fn boundary_type_mismatch_diagnostic_names_composite_and_port() {
         "error should name the member stage: {message}"
     );
     assert!(
-        message.contains("composite 'digest' boundary port 'out'"),
-        "error should name the composite and port: {message}"
+        message.contains("composite 'digest' output 'out'"),
+        "error should name the composite and its output: {message}"
     );
 }
 
@@ -293,7 +293,7 @@ impl TypedJoinHandler for LocalNoopJoin {
 }
 
 #[tokio::test]
-async fn join_reference_resolves_through_composite_boundary_port() {
+async fn join_reference_composite_input_resolves() {
     let result = FlowDefinition::materialize(|_| {
         let items = ValuesSource::new(Vec::<BuildOnlyItem>::new());
         let stream_handler = ValuesSource::new(Vec::<JoinStreamP>::new());
@@ -323,9 +323,7 @@ async fn join_reference_resolves_through_composite_boundary_port() {
     .await;
 
     result.unwrap_or_else(|err| {
-        panic!(
-            "a join referencing the ai! stage must resolve through its typed output port: {err:?}"
-        )
+        panic!("the join on the ai! stage did not resolve through its typed output: {err:?}")
     });
 }
 
@@ -393,15 +391,15 @@ async fn built_flow_serializes_canonical_boundary_payload_types_exactly_once() {
         .find(|subgraph| subgraph.subgraph_id == "ai_map_reduce:digest")
         .expect("digest subgraph");
     let input = digest
-        .boundary_ports
+        .inputs
         .iter()
-        .find(|port| port.name == "in")
-        .expect("input port");
+        .find(|input| input.name == "in")
+        .expect("input");
     let output = digest
-        .boundary_ports
+        .outputs
         .iter()
-        .find(|port| port.name == "out")
-        .expect("output port");
+        .find(|output| output.name == "out")
+        .expect("output");
 
     assert_eq!(
         input.payload_event_types,
@@ -595,7 +593,7 @@ async fn a_build_without_a_chat_provider_fails_naming_the_stage() {
     };
     assert!(
         error.contains(
-            "stage `digest`: this build has no chat model resolver; enable the `ai` feature or install one with FlowBuildContext::with_ai_models"
+            "stage `digest`: this build has no ChatModelResolver; enable the `ai` feature or install one with FlowBuildContext::with_ai_models"
         ),
         "{error}"
     );

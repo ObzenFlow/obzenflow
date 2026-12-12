@@ -464,7 +464,7 @@ mod tests {
         assert!(matches!(typing.input_type, TypeHintInfo::Mixed { .. }));
         assert_eq!(
             typing.input_type.display_name().as_deref(),
-            Some("{ Order, Promotion }")
+            Some("{ Order | Promotion }")
         );
         assert!(matches!(typing.output_type, TypeHintInfo::Exact { .. }));
         match &typing.output_type {

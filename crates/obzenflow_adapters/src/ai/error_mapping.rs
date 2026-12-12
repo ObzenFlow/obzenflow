@@ -7,7 +7,9 @@ use obzenflow_core::ai::{AiProviderError, AiResolutionError};
 use obzenflow_core::event::{EffectFailureCode, EffectFailureSource, RetryDisposition};
 use obzenflow_runtime::effects::{EffectError, EffectPortResolutionError};
 
-pub(crate) fn ai_provider_error_to_effect_error(
+/// `ai_provider_error_to_effect_error` gives the effect error of a model call that failed with
+/// `error`, with `failure_source` as the source of the failure.
+pub fn ai_provider_error_to_effect_error(
     error: AiProviderError,
     failure_source: &'static str,
 ) -> EffectError {
@@ -35,7 +37,8 @@ pub(crate) fn ai_provider_error_to_effect_error(
     }
 }
 
-pub(crate) fn resolution_error_to_port(error: AiResolutionError) -> EffectPortResolutionError {
+/// `resolution_error_to_port` gives the port error of a model that its resolver cannot build.
+pub fn resolution_error_to_port(error: AiResolutionError) -> EffectPortResolutionError {
     match error {
         AiResolutionError::CredentialUnavailable { .. } => {
             EffectPortResolutionError::CredentialUnavailable

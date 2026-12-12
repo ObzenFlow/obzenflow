@@ -48,7 +48,7 @@ use obzenflow_adapters::middleware::{circuit_breaker, CircuitBreaker};
 use obzenflow_core::ai::{
     AiMapReduceChunkFailed, AiMapReduceGroupingEnded, AiMapReduceMapInput, AiMapReduceReduceFailed,
     AiMapReduceRoleFailure, AiMapReduceTaggedPartial, AiMapReduceWindowFailed, AiProviderError,
-    AiProviderFailureKind, AiUnavailableCause, ChatResponseFormat, ChatTarget,
+    AiProviderFailureKind, AiUnavailableCause, ChatResponseFormat,
 };
 use obzenflow_core::event::chain_event::ChainEvent;
 use obzenflow_core::event::journal_record::JournalRecord;
@@ -122,7 +122,10 @@ struct MapRole {
     instructions: Option<&'static str>,
     prepare_calls: Option<Arc<AtomicUsize>>,
     response_format: Option<ChatResponseFormat>,
+    replies: Option<ReceivedReplies>,
 }
+
+type ReceivedReplies = Arc<Mutex<Vec<(String, Vec<u64>)>>>;
 
 impl AiRole<Chunk<DigestItem>> for MapRole {
     type Effect = ChatCompletion;
@@ -153,7 +156,18 @@ impl AiRole<Chunk<DigestItem>> for MapRole {
         if self.convert_unavailable && call.unavailable().is_some() {
             return Ok(DigestPartial { value: 0 });
         }
-        call.replied()?;
+        let reply = call.replied()?;
+        if let Some(replies) = &self.replies {
+            replies.lock().unwrap().push((
+                reply.text().to_string(),
+                reply
+                    .observability
+                    .removed_citations
+                    .iter()
+                    .copied()
+                    .collect(),
+            ));
+        }
         if self.fail_interpret {
             return Err(HandlerError::Domain(
                 "fixture interpretation failure".to_string(),
@@ -694,13 +708,7 @@ fn assert_atomic_completion_groups(envelopes: &[JournalRecord<ChainPayload>], ex
     }
 }
 
-fn assert_completion_contract(
-    envelopes: &[JournalRecord<ChainPayload>],
-    expected: usize,
-    expected_label: &str,
-    expected_provider: &str,
-    expected_model: &str,
-) {
+fn assert_completion_contract(envelopes: &[JournalRecord<ChainPayload>], expected: usize) {
     let completions = envelopes
         .iter()
         .filter_map(|envelope| {
@@ -716,35 +724,21 @@ fn assert_completion_contract(
             .effect_provenance
             .as_ref()
             .expect("completion carries effect provenance");
-        assert_eq!(provenance.descriptor.label.as_str(), expected_label);
         assert_eq!(
-            provenance.descriptor.schema_version, 3,
-            "recorded-reply storage is the ChatCompletion v3 schema"
-        );
-        let observability = &completion["observability"];
-        assert_eq!(observability["provider"], expected_provider);
-        assert_eq!(observability["model"], expected_model);
-        assert_eq!(
-            observability["hashes"]["version"],
-            obzenflow_core::ai::LLM_HASH_VERSION_SHA256_V1
-        );
-        assert!(!observability["hashes"]["prompt_hash"]
-            .as_str()
-            .unwrap_or_default()
-            .is_empty());
-        assert!(!observability["hashes"]["params_hash"]
-            .as_str()
-            .unwrap_or_default()
-            .is_empty());
-        assert!(!observability["estimated_input_tokens"].is_null());
-        assert_eq!(
-            observability["estimated_input_resolution"]["model"],
-            expected_model
+            provenance.descriptor.label.as_str(),
+            CHAT_COMPLETION_EFFECT_TYPE
         );
         assert_eq!(
-            observability.get("usage"),
-            completion["response"].get("usage"),
-            "the durable observation retains the exact returned usage, including None"
+            provenance.descriptor.schema_version, 4,
+            "recorded-reply storage is the ChatModel::chat v4 schema"
+        );
+        assert!(
+            completion["text"].is_string(),
+            "the record holds the reply that the model gave"
+        );
+        assert!(
+            completion.get("observability").is_none(),
+            "the role computes the observation from the recorded reply"
         );
     }
     assert!(
@@ -877,7 +871,7 @@ fn hn_witness_uses_materialization_and_the_ai_stage() {
         "impl AiRole<Partials<FormattedStory, HnDigestGroupSummary>> for HnDigest {",
         "PostgresStatement::insert_into(config.schema, HN_DIGEST_TABLE, HN_DIGEST_INSERT)",
         "DigestOutput::Console => Port::to(ConsoleDigest),",
-        "DigestOutput::Postgres => Port::deferred(PostgresDigest::from_env),",
+        "DigestOutput::Postgres => Port::deferred(PostgresDigestConfig::from_env()),",
         "digest_summary = sink!(HnDigestSummary => publish);",
     ] {
         assert!(
@@ -1028,13 +1022,7 @@ async fn map_failure_branches_preserve_their_distinct_durable_contracts() {
         }
     )));
     assert_eq!(interpretation_models.call_count(), GROUPS);
-    assert_completion_contract(
-        &interpretation_map,
-        GROUPS,
-        "ai.map",
-        "ollama",
-        "deterministic",
-    );
+    assert_completion_contract(&interpretation_map, GROUPS);
     assert!(interpretation_outputs.lock().unwrap().is_empty());
 
     let provider_temp = tempfile::tempdir().expect("temporary provider-failure journal root");
@@ -1169,8 +1157,8 @@ async fn live_history_replays_without_connecting_or_invoking_chat() {
     assert_eq!(attempt_starts(&live_reduce), 1);
     assert_atomic_completion_groups(&live_map, groups);
     assert_atomic_completion_groups(&live_reduce, 1);
-    assert_completion_contract(&live_map, groups, "ai.map", "ollama", "deterministic");
-    assert_completion_contract(&live_reduce, 1, "ai.reduce", "ollama", "deterministic");
+    assert_completion_contract(&live_map, groups);
+    assert_completion_contract(&live_reduce, 1);
     let live_map_ids = effect_evidence_ids(&live_map);
     let live_reduce_ids = effect_evidence_ids(&live_reduce);
 
@@ -1368,22 +1356,15 @@ async fn live_history_replays_without_connecting_or_invoking_chat() {
     println!("HN omission/replay proof: {}", proof.display());
 }
 
-fn recorded_citations(envelopes: &[JournalRecord<ChainPayload>]) -> Vec<(String, Vec<u64>)> {
+fn recorded_texts(envelopes: &[JournalRecord<ChainPayload>]) -> Vec<String> {
     envelopes
         .iter()
         .filter_map(|envelope| chat_completion_reply(&envelope.authored()))
         .map(|reply| {
-            let removed = reply["observability"]
-                .get("removed_citations")
-                .cloned()
-                .unwrap_or_else(|| json!([]));
-            (
-                reply["response"]["text"]
-                    .as_str()
-                    .expect("recorded reply text")
-                    .to_string(),
-                serde_json::from_value(removed).expect("removed citation numbers"),
-            )
+            reply["text"]
+                .as_str()
+                .expect("recorded reply text")
+                .to_string()
         })
         .collect()
 }
@@ -1392,7 +1373,9 @@ fn recorded_citations(envelopes: &[JournalRecord<ChainPayload>]) -> Vec<(String,
 async fn removed_citation_replay_unchanged() {
     let temp = tempfile::tempdir().expect("temporary journal root");
     let journal_base = temp.path().join("journals");
-    let live = FakeChatModels::replying(|_| "story [^1], other [^99]".to_string());
+    let model_text = "story [^1], other [^99]";
+    let live = FakeChatModels::replying(move |_| model_text.to_string());
+    let live_replies = Arc::new(Mutex::new(Vec::new()));
 
     enforced_app(&journal_base, &live)
         .with_cli_args(["obzenflow"])
@@ -1400,7 +1383,10 @@ async fn removed_citation_replay_unchanged() {
             journal_base.clone(),
             Arc::new(Mutex::new(Vec::new())),
             2,
-            MapRole::default(),
+            MapRole {
+                replies: Some(live_replies.clone()),
+                ..MapRole::default()
+            },
         ))
         .await
         .expect("live map-reduce run succeeds");
@@ -1408,26 +1394,30 @@ async fn removed_citation_replay_unchanged() {
     let live_archive = latest_run_dir(&journal_base);
     let live_map = stage_envelopes(&live_archive, "digest__map").await;
     let live_reduce = stage_envelopes(&live_archive, "digest__reduce").await;
+    assert_eq!(recorded_texts(&live_map), vec![model_text; 2]);
+    assert_eq!(recorded_texts(&live_reduce), vec![model_text]);
+    let mut received = live_replies.lock().unwrap().clone();
+    received.sort();
     assert_eq!(
-        recorded_citations(&live_map),
+        received,
         vec![
             ("story [^1], other".to_string(), vec![99]),
             ("story, other".to_string(), vec![1, 99]),
         ]
     );
-    assert_eq!(
-        recorded_citations(&live_reduce),
-        vec![("story [^1], other".to_string(), vec![99])]
-    );
 
     let replay = FakeChatModels::forbidden();
+    let replay_replies = Arc::new(Mutex::new(Vec::new()));
     enforced_app(&journal_base, &replay)
         .with_cli_args(replay_args(&live_archive))
         .run_async(build_flow(
             journal_base.clone(),
             Arc::new(Mutex::new(Vec::new())),
             2,
-            MapRole::default(),
+            MapRole {
+                replies: Some(replay_replies.clone()),
+                ..MapRole::default()
+            },
         ))
         .await
         .expect("strict replay reads the recorded replies");
@@ -1435,10 +1425,10 @@ async fn removed_citation_replay_unchanged() {
     assert_eq!(replay.call_count(), 0);
     let replay_archive = latest_run_dir(&journal_base);
     let replay_map = stage_envelopes(&replay_archive, "digest__map").await;
-    assert_eq!(
-        recorded_citations(&replay_map),
-        recorded_citations(&live_map)
-    );
+    assert_eq!(recorded_texts(&replay_map), recorded_texts(&live_map));
+    let mut replayed = replay_replies.lock().unwrap().clone();
+    replayed.sort();
+    assert_eq!(replayed, received);
     let verification = verify_run_dirs(
         &live_archive,
         &replay_archive,
@@ -1457,6 +1447,7 @@ async fn constrained_reply_citation_unchanged() {
     let journal_base = temp.path().join("journals");
     let reply = "{\"summary\": \"story [^99]\"}";
     let live = FakeChatModels::replying(move |_| reply.to_string());
+    let replies = Arc::new(Mutex::new(Vec::new()));
 
     enforced_app(&journal_base, &live)
         .with_cli_args(["obzenflow"])
@@ -1466,6 +1457,7 @@ async fn constrained_reply_citation_unchanged() {
             1,
             MapRole {
                 response_format: Some(ChatResponseFormat::JsonObject),
+                replies: Some(replies.clone()),
                 ..MapRole::default()
             },
         ))
@@ -1473,8 +1465,9 @@ async fn constrained_reply_citation_unchanged() {
         .expect("live map-reduce run succeeds");
 
     let map = stage_envelopes(&latest_run_dir(&journal_base), "digest__map").await;
+    assert_eq!(recorded_texts(&map), vec![reply]);
     assert_eq!(
-        recorded_citations(&map),
+        *replies.lock().unwrap(),
         vec![(reply.to_string(), Vec::new())]
     );
 }
@@ -2276,8 +2269,8 @@ async fn hn_replay_reconstructs_digest() {
         "map and reduce use the one binding of the stage"
     );
     assert_eq!(live.call_count(), map_calls + 1);
-    assert_completion_contract(&live_map, map_calls, "ai.map", "ollama", "llama3.1:8b");
-    assert_completion_contract(&live_reduce, 1, "ai.reduce", "ollama", "llama3.1:8b");
+    assert_completion_contract(&live_map, map_calls);
+    assert_completion_contract(&live_reduce, 1);
     let manifest = archive_manifest(&live_archive);
     assert_eq!(
         manifest["stages"]["digest__map"]["ai_models"][0]["model"],
@@ -2552,68 +2545,6 @@ async fn one_attempt_ordinal_does_not_claim_downstream_retry_cardinality() {
         ]),
         "the passed-through grouping end plus three rows per call are the complete Data set; \
          internal downstream retries allocate no ordinal, resilience settlement, or durable row"
-    );
-}
-
-#[tokio::test]
-async fn resolved_client_target_mismatch_is_fatal_before_start_or_chat() {
-    let temp = tempfile::tempdir().expect("temporary journal root");
-    let journal_base = temp.path().join("journals");
-    let models =
-        FakeChatModels::with_client_target(ChatTarget::new("ollama", "wrong-client-model"));
-    let result = enforced_app(&journal_base, &models)
-        .with_cli_args(["obzenflow"])
-        .run_async(build_flow(
-            journal_base.clone(),
-            Arc::new(Mutex::new(Vec::new())),
-            5,
-            MapRole::default(),
-        ))
-        .await;
-
-    assert!(
-        result.is_err(),
-        "a connected client for another target must terminate the stage"
-    );
-    assert_eq!(
-        models.connect_count(),
-        1,
-        "port authority and its metadata snapshot come from one connect"
-    );
-    assert_eq!(
-        models.call_count(),
-        0,
-        "target validation must precede ChatModel::chat"
-    );
-
-    let archive = latest_run_dir(&journal_base);
-    let map = stage_envelopes(&archive, "digest__map").await;
-    assert!(
-        !map.iter().any(|envelope| {
-            EffectAttemptStarted::matches_event_type(&envelope.event_type())
-                || chat_completion_reply(&envelope.authored()).is_some()
-                || matches!(
-                    &envelope.payload,
-                    ChainPayload::Execution(ExecutionPayload::EffectRecord(_))
-                )
-        }),
-        "client target validation must precede the attempt boundary"
-    );
-    assert!(
-        !map.iter().any(|envelope| matches!(
-            &envelope.payload,
-            ChainPayload::Execution(
-                ExecutionPayload::CircuitBreaker(_)
-                    | ExecutionPayload::Recovery(_)
-                    | ExecutionPayload::RateLimiter(_)
-                    | ExecutionPayload::Backpressure(_)
-            )
-        )),
-        "client target validation must precede policy observation"
-    );
-    assert!(
-        chunk_failures(&map).is_empty(),
-        "configuration fatals are not group failures"
     );
 }
 
@@ -3169,7 +3100,7 @@ async fn bumping_only_the_reduce_version_refuses_replay_at_the_reduce_members_fi
         .to_string();
     assert!(
         error.contains("effect digest__reduce#")
-            && error.contains("the stage logic version differs from the recording; model matches"),
+            && error.contains("the stage logic version differs from the recording"),
         "{error}"
     );
     assert_eq!(replay.connect_count() + replay.call_count(), 0);
@@ -3289,7 +3220,7 @@ async fn strict_replay_names_the_request_when_a_prompt_changed() {
         .expect_err("a changed prompt cannot replay its recording");
     assert!(
         error.to_string().contains(
-            "effect digest__map#1/0: the request differs from the recording (prompt or parameters changed); model and stage logic version match"
+            "effect digest__map#1/0: the request differs from the recording; stage logic version matches"
         ),
         "{error}"
     );

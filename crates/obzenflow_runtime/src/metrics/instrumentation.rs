@@ -478,9 +478,10 @@ impl StageInstrumentation {
         self.events_emitted_total.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Note a Data output routed to the error journal. It remains an emitted
-    /// stage event for existing lifecycle accounting, but it is deliberately
-    /// absent from the typed data-journal counters used by composite ports.
+    /// `StageInstrumentation::record_error_journal_output_event` counts a Data
+    /// output that goes to the error journal as an emitted event of the stage.
+    /// The typed counters of the data journal, which composite inputs and
+    /// outputs read, do not count it.
     pub fn record_error_journal_output_event(&self, record: &JournalRecord<ChainPayload>) {
         self.record_emitted(record);
         self.events_emitted_total.fetch_add(1, Ordering::Relaxed);

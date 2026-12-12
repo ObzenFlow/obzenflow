@@ -65,11 +65,6 @@ pub struct Named<B: EffectBindingEvidence>(PhantomData<fn() -> B>);
 
 impl<B: EffectBindingEvidence> private::Sealed for Named<B> {}
 
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Configured<B: EffectBindingEvidence>(PhantomData<fn() -> B>);
-
-impl<B: EffectBindingEvidence> private::Sealed for Configured<B> {}
-
 /// Observable name of a binding, such as the system a stage names, chosen by
 /// the trusted composition root.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -381,8 +376,8 @@ pub(super) struct BoundEffectPortSlot {
     pub(super) coordinate: BindingCoordinate,
 }
 
-/// The binding for one effect, either a named binding a stage's handler holds
-/// in a `#[port]` field or a configured binding an `ai!` stage resolves.
+/// `EffectBinding` is the named binding of one effect, which a stage's handler holds in a
+/// `#[port]` field.
 #[derive(Clone)]
 pub struct EffectBinding<E: BoundEffect> {
     logical_name: LogicalEffectBindingName,
@@ -527,16 +522,6 @@ impl<E> NamedEffect for E where
 {
 }
 
-pub trait ConfiguredEffect:
-    BoundEffect + Effect<BindingMode = Configured<<Self as BoundEffect>::BindingEvidence>>
-{
-}
-
-impl<E> ConfiguredEffect for E where
-    E: BoundEffect + Effect<BindingMode = Configured<<E as BoundEffect>::BindingEvidence>>
-{
-}
-
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct EffectInvocationBinding {
@@ -645,18 +630,6 @@ where
     E: BoundEffect<BindingEvidence = B>,
 {
     const DRIFT_BINDING: super::DriftBinding = super::DriftBinding::Named;
-
-    fn invocation_binding(effect: &E) -> EffectInvocationBinding {
-        effect.binding_use().erased()
-    }
-}
-
-impl<E, B> EffectBindingMode<E> for Configured<B>
-where
-    B: EffectBindingEvidence,
-    E: BoundEffect<BindingEvidence = B>,
-{
-    const DRIFT_BINDING: super::DriftBinding = super::DriftBinding::Model;
 
     fn invocation_binding(effect: &E) -> EffectInvocationBinding {
         effect.binding_use().erased()

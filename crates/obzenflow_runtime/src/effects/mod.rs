@@ -80,17 +80,18 @@ pub use crate::commands::{
     PortReply, PortServesRequest, WholePort,
 };
 #[doc(hidden)]
-pub use crate::systems::{EffectKind, Port, PortImpl, PortKind, QueryKind, ServesPort};
+pub use crate::systems::{
+    Acks, EffectKind, Port, PortImpl, PortKind, QueryKind, ServesPort, SystemAddress,
+};
 pub(crate) use actions::{
     ActionCheck, ActionDeparture, ActionRow, RecordedAction, RecordedActions,
 };
 pub use binding::{BindingIdentifierError, EffectBinding};
 #[doc(hidden)]
 pub use binding::{
-    BoundEffect, Configured, ConfiguredEffect, DescriptorEvidence, EffectBindingEvidence,
-    EffectBindingMode, EffectBindingUse, EffectInvocationBinding, EffectPortSlot,
-    EffectPortSlotLabel, EffectPortSlotSet, LogicalEffectBindingName, Named, NamedEffect,
-    NoPortMetadata, SystemPortEvidence,
+    BoundEffect, DescriptorEvidence, EffectBindingEvidence, EffectBindingMode, EffectBindingUse,
+    EffectInvocationBinding, EffectPortSlot, EffectPortSlotLabel, EffectPortSlotSet,
+    LogicalEffectBindingName, Named, NamedEffect, NoPortMetadata, SystemPortEvidence,
 };
 pub(crate) use boundary::SingleUseEffectBoundaryOutcome;
 pub use boundary::{

@@ -11,9 +11,9 @@ use obzenflow_core::event::payloads::system_payload::SystemFeedRole;
 use obzenflow_core::event::provenance::CompositeActivationContext;
 use obzenflow_core::id::{CompositeId, RoleId, StageId};
 use obzenflow_core::metrics::{
-    AppMetricsSnapshot, BoundaryDirection, CompositeContract, CompositeDurationBucket,
-    CompositeDurationHistogram, CompositeDurationInvalid, CompositeMemberHealth,
-    CompositePortTraffic,
+    AppMetricsSnapshot, BoundaryDirection, CompositeBoundaryTraffic, CompositeContract,
+    CompositeDurationBucket, CompositeDurationHistogram, CompositeDurationInvalid,
+    CompositeMemberHealth,
 };
 use obzenflow_core::EventId;
 
@@ -43,10 +43,10 @@ fn stable_facade_and_exporter_dtos_are_constructible_from_an_external_crate() {
     ));
 
     let activation = CompositeActivationContext::new(composite.clone(), EventId::new(), "in", 100);
-    assert_eq!(activation.entry_port, "in");
+    assert_eq!(activation.input, "in");
 
     let traffic =
-        CompositePortTraffic::new(composite.clone(), "out", BoundaryDirection::Outbound, 0);
+        CompositeBoundaryTraffic::new(composite.clone(), "out", BoundaryDirection::Outbound, 0);
     let health = CompositeMemberHealth::new(composite.clone(), 0);
     let histogram = CompositeDurationHistogram::new(
         composite.clone(),
@@ -72,7 +72,7 @@ fn stable_facade_and_exporter_dtos_are_constructible_from_an_external_crate() {
     );
 
     let mut snapshot = AppMetricsSnapshot::default();
-    snapshot.composite_port_traffic.push(traffic);
+    snapshot.composite_boundary_traffic.push(traffic);
     snapshot.composite_member_health.push(health);
     snapshot.composite_boundary_durations.push(histogram);
     snapshot.composite_boundary_duration_invalid.push(invalid);
@@ -114,7 +114,7 @@ fn extensible_and_hidden_surface_lists_are_source_guarded() {
 
     let metrics = include_str!("../src/metrics/composite.rs");
     for declaration in [
-        "pub struct CompositePortTraffic",
+        "pub struct CompositeBoundaryTraffic",
         "pub struct CompositeMemberHealth",
         "pub struct CompositeContract",
         "pub struct CompositeDurationBucket",
@@ -124,7 +124,7 @@ fn extensible_and_hidden_surface_lists_are_source_guarded() {
         assert_attribute_before(metrics, declaration, "#[non_exhaustive]");
     }
     for declaration in [
-        "pub struct CompositeBoundaryPort",
+        "pub struct CompositeBoundarySpec",
         "pub struct CompositeBoundaryEdge",
         "pub struct CompositeBoundary",
         "pub trait BoundaryMetricsView",

@@ -4,10 +4,10 @@
 
 //! Exact composite boundary metrics (FLOWIP-128a B3).
 //!
-//! A composite boundary is a named graph cut. Physical topology edges carry
-//! the port they cross, while wide stage events carry exact Data input and
-//! output counts. The projection in this module never guesses a boundary from
-//! a first entry/exit member, stage names, payload heuristics, or display state.
+//! A composite boundary is a named graph cut. Each physical edge of the
+//! topology names the input or output that it crosses, and each stage event
+//! carries exact counts of Data inputs and outputs. This module never guesses
+//! a boundary from members, stage names, payloads or display state.
 
 use crate::event::payloads::system_payload::{
     ContractName, ContractResultStatusLabel, SystemFeedRole,
@@ -38,17 +38,15 @@ impl BoundaryDirection {
     }
 }
 
-/// One declared named boundary port.
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CompositeBoundaryPort {
+pub struct CompositeBoundarySpec {
     pub name: String,
-    pub direction: BoundaryDirection,
     pub member: StageId,
     pub payload_event_types: Vec<EventType>,
 }
 
-impl CompositeBoundaryPort {
+impl CompositeBoundarySpec {
     pub fn accepts(&self, event_type: &str) -> bool {
         self.payload_event_types
             .iter()
@@ -56,11 +54,10 @@ impl CompositeBoundaryPort {
     }
 }
 
-/// One physical graph-cut edge bound to a named port.
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompositeBoundaryEdge {
-    pub port: String,
+    pub name: String,
     pub direction: BoundaryDirection,
     pub member: StageId,
     pub peer: StageId,
@@ -68,20 +65,29 @@ pub struct CompositeBoundaryEdge {
     pub downstream: StageId,
 }
 
-/// A composite's exact named graph cut, derived from the topology manifest and
-/// persisted edge-port bindings.
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompositeBoundary {
     pub composite_id: CompositeId,
     pub members: Vec<StageId>,
-    pub ports: Vec<CompositeBoundaryPort>,
+    pub inputs: Vec<CompositeBoundarySpec>,
+    pub outputs: Vec<CompositeBoundarySpec>,
     pub edges: Vec<CompositeBoundaryEdge>,
 }
 
-/// Read-only view of the cumulative Data counters needed by the graph-cut
-/// projection. Inputs retain the physical upstream dimension so internal
-/// member traffic cannot leak into an input-port count.
+impl CompositeBoundary {
+    fn declared(&self) -> impl Iterator<Item = (BoundaryDirection, &CompositeBoundarySpec)> {
+        self.inputs
+            .iter()
+            .map(|spec| (BoundaryDirection::Inbound, spec))
+            .chain(
+                self.outputs
+                    .iter()
+                    .map(|spec| (BoundaryDirection::Outbound, spec)),
+            )
+    }
+}
+
 #[doc(hidden)]
 pub trait BoundaryMetricsView {
     fn data_inputs(&self, member: StageId, upstream: StageId, event_type: &EventType) -> u64;
@@ -89,85 +95,83 @@ pub trait BoundaryMetricsView {
     fn errors(&self, member: StageId) -> u64;
 }
 
-/// Logical throughput at one named boundary port.
+/// `CompositeBoundaryTraffic` counts the Data facts that cross one input or
+/// one output of a composite.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
-pub struct CompositePortTraffic {
+pub struct CompositeBoundaryTraffic {
     pub composite: CompositeId,
-    pub port: String,
+    pub name: String,
     pub direction: BoundaryDirection,
     pub events_total: u64,
 }
 
-impl CompositePortTraffic {
-    /// Construct one exporter-facing named-port traffic snapshot.
+impl CompositeBoundaryTraffic {
+    /// `CompositeBoundaryTraffic::new` makes the count of one input or one
+    /// output for an exporter.
     pub fn new(
         composite: CompositeId,
-        port: impl Into<String>,
+        name: impl Into<String>,
         direction: BoundaryDirection,
         events_total: u64,
     ) -> Self {
         Self {
             composite,
-            port: port.into(),
+            name: name.into(),
             direction,
             events_total,
         }
     }
 
-    /// Project one counter per connected named port. Fan-out does not multiply
-    /// output traffic: the member/event-type counter is read once per port.
     #[doc(hidden)]
     pub fn project(boundary: &CompositeBoundary, metrics: &impl BoundaryMetricsView) -> Vec<Self> {
         let mut projected = Vec::new();
 
-        for port in &boundary.ports {
+        for (direction, spec) in boundary.declared() {
             let edges: Vec<_> = boundary
                 .edges
                 .iter()
-                .filter(|edge| edge.port == port.name && edge.direction == port.direction)
+                .filter(|edge| edge.name == spec.name && edge.direction == direction)
                 .collect();
 
-            // An unbound or legacy port has no graph-cut traffic identity. Do
-            // not manufacture a zero from member-wide counters.
             if edges.is_empty() {
                 continue;
             }
 
-            let events_total = match port.direction {
+            let events_total = match direction {
                 BoundaryDirection::Inbound => {
                     let unique_upstreams: HashSet<StageId> =
                         edges.iter().map(|edge| edge.upstream).collect();
                     unique_upstreams
                         .into_iter()
                         .flat_map(|upstream| {
-                            port.payload_event_types
+                            spec.payload_event_types
                                 .iter()
                                 .map(move |event_type| (upstream, event_type))
                         })
                         .map(|(upstream, event_type)| {
-                            metrics.data_inputs(port.member, upstream, event_type)
+                            metrics.data_inputs(spec.member, upstream, event_type)
                         })
                         .fold(0, u64::saturating_add)
                 }
-                BoundaryDirection::Outbound => port
+                BoundaryDirection::Outbound => spec
                     .payload_event_types
                     .iter()
-                    .map(|event_type| metrics.data_outputs(port.member, event_type))
+                    .map(|event_type| metrics.data_outputs(spec.member, event_type))
                     .fold(0, u64::saturating_add),
             };
 
             projected.push(Self {
                 composite: boundary.composite_id.clone(),
-                port: port.name.clone(),
-                direction: port.direction,
+                name: spec.name.clone(),
+                direction,
                 events_total,
             });
         }
 
         projected.sort_by(|left, right| {
-            (left.direction.as_str(), left.port.as_str())
-                .cmp(&(right.direction.as_str(), right.port.as_str()))
+            (left.direction.as_str(), left.name.as_str())
+                .cmp(&(right.direction.as_str(), right.name.as_str()))
         });
         projected
     }
@@ -204,13 +208,14 @@ impl CompositeMemberHealth {
     }
 }
 
-/// One composite boundary edge's contract facts, re-keyed without discarding
-/// its named port, selected event type, or logical feed role.
+/// `CompositeContract` holds the contract facts of one composite boundary
+/// edge, with the name of its input or output, its selected event type and its
+/// logical feed role.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct CompositeContract {
     pub composite: CompositeId,
-    pub port: String,
+    pub name: String,
     pub peer: StageId,
     pub direction: BoundaryDirection,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -237,7 +242,7 @@ impl CompositeContract {
     /// populated through the public fields or serde.
     pub fn new(
         composite: CompositeId,
-        port: impl Into<String>,
+        name: impl Into<String>,
         peer: StageId,
         direction: BoundaryDirection,
         selected_event_type: Option<crate::EventDescriptor>,
@@ -245,7 +250,7 @@ impl CompositeContract {
     ) -> Self {
         Self {
             composite,
-            port: port.into(),
+            name: name.into(),
             peer,
             direction,
             selected_event_type,
@@ -262,7 +267,7 @@ impl CompositeContract {
             composite,
             peer: key.0,
             direction: key.1,
-            port: key.2.clone(),
+            name: key.2.clone(),
             selected_event_type: key.3.clone(),
             feed_role: key.4,
             results: Vec::new(),
@@ -281,15 +286,15 @@ impl CompositeContract {
                 .edges
                 .iter()
                 .find(|edge| edge.upstream == upstream && edge.downstream == downstream)
-                .map(|edge| (edge.peer, edge.direction, edge.port.clone()))
+                .map(|edge| (edge.peer, edge.direction, edge.name.clone()))
         };
 
         let key_for = |edge: &crate::metrics::snapshots::ContractMetricEdgeKey| {
-            let (peer, direction, port) = classify(edge.upstream, edge.downstream)?;
+            let (peer, direction, name) = classify(edge.upstream, edge.downstream)?;
             Some((
                 peer,
                 direction,
-                port,
+                name,
                 edge.selected_event_type.clone(),
                 edge.feed_role,
             ))
@@ -352,14 +357,14 @@ impl CompositeContract {
         result.sort_by(|left, right| {
             (
                 left.direction.as_str(),
-                left.port.as_str(),
+                left.name.as_str(),
                 left.peer,
                 left.selected_event_type.as_ref(),
                 left.feed_role.map(SystemFeedRole::as_str),
             )
                 .cmp(&(
                     right.direction.as_str(),
-                    right.port.as_str(),
+                    right.name.as_str(),
                     right.peer,
                     right.selected_event_type.as_ref(),
                     right.feed_role.map(SystemFeedRole::as_str),
@@ -386,13 +391,14 @@ impl CompositeDurationBucket {
     }
 }
 
-/// Exact paired boundary-duration histogram for one entry-port/exit-port pair.
+/// `CompositeDurationHistogram` holds, as a histogram, the durations from one
+/// input to one output of a composite.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct CompositeDurationHistogram {
     pub composite: CompositeId,
-    pub entry_port: String,
-    pub exit_port: String,
+    pub input: String,
+    pub output: String,
     pub buckets: Vec<CompositeDurationBucket>,
     pub count: u64,
     pub sum_seconds: f64,
@@ -401,16 +407,16 @@ pub struct CompositeDurationHistogram {
 impl CompositeDurationHistogram {
     pub fn new(
         composite: CompositeId,
-        entry_port: impl Into<String>,
-        exit_port: impl Into<String>,
+        input: impl Into<String>,
+        output: impl Into<String>,
         buckets: Vec<CompositeDurationBucket>,
         count: u64,
         sum_seconds: f64,
     ) -> Self {
         Self {
             composite,
-            entry_port: entry_port.into(),
-            exit_port: exit_port.into(),
+            input: input.into(),
+            output: output.into(),
             buckets,
             count,
             sum_seconds,
@@ -424,8 +430,8 @@ impl CompositeDurationHistogram {
 #[non_exhaustive]
 pub struct CompositeDurationInvalid {
     pub composite: CompositeId,
-    pub entry_port: String,
-    pub exit_port: String,
+    pub input: String,
+    pub output: String,
     pub reason: String,
     pub total: u64,
 }
@@ -433,15 +439,15 @@ pub struct CompositeDurationInvalid {
 impl CompositeDurationInvalid {
     pub fn new(
         composite: CompositeId,
-        entry_port: impl Into<String>,
-        exit_port: impl Into<String>,
+        input: impl Into<String>,
+        output: impl Into<String>,
         reason: impl Into<String>,
         total: u64,
     ) -> Self {
         Self {
             composite,
-            entry_port: entry_port.into(),
-            exit_port: exit_port.into(),
+            input: input.into(),
+            output: output.into(),
             reason: reason.into(),
             total,
         }
@@ -451,8 +457,8 @@ impl CompositeDurationInvalid {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct DurationSeriesKey {
     composite: CompositeId,
-    entry_port: String,
-    exit_port: String,
+    input: String,
+    output: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -546,21 +552,20 @@ impl CompositeDurationAccumulator {
         let event_type = &event.event_type;
 
         for boundary in boundaries {
-            let output_ports: Vec<_> = boundary
-                .ports
+            let outputs: Vec<_> = boundary
+                .outputs
                 .iter()
-                .filter(|port| {
-                    port.direction == BoundaryDirection::Outbound
-                        && port.member == journal_stage
-                        && port.accepts(event_type)
+                .filter(|output| {
+                    output.member == journal_stage
+                        && output.accepts(event_type)
                         && boundary.edges.iter().any(|edge| {
                             edge.direction == BoundaryDirection::Outbound
-                                && edge.port == port.name
+                                && edge.name == output.name
                                 && edge.member == journal_stage
                         })
                 })
                 .collect();
-            if output_ports.is_empty() {
+            if outputs.is_empty() {
                 continue;
             }
 
@@ -569,23 +574,21 @@ impl CompositeDurationAccumulator {
                 .iter()
                 .filter(|activation| activation.composite_id == boundary.composite_id)
             {
-                let declared_entry = boundary.ports.iter().any(|port| {
-                    port.direction == BoundaryDirection::Inbound
-                        && port.name == activation.entry_port
-                });
+                let declared_input = boundary
+                    .inputs
+                    .iter()
+                    .any(|input| input.name == activation.input);
 
-                for output_port in &output_ports {
-                    let entry_port = if declared_entry {
-                        activation.entry_port.clone()
+                for output in &outputs {
+                    let input = if declared_input {
+                        activation.input.clone()
                     } else {
-                        // Keep Prometheus label cardinality topology-bounded for
-                        // malformed historical metadata.
                         "<unknown>".to_string()
                     };
                     let series = DurationSeriesKey {
                         composite: boundary.composite_id.clone(),
-                        entry_port,
-                        exit_port: output_port.name.clone(),
+                        input,
+                        output: output.name.clone(),
                     };
                     let observation = DurationObservationKey {
                         series: series.clone(),
@@ -596,12 +599,12 @@ impl CompositeDurationAccumulator {
                         continue;
                     }
 
-                    if !declared_entry {
+                    if !declared_input {
                         let total = self
                             .invalid
                             .entry(InvalidDurationKey {
                                 series,
-                                reason: "unknown_entry_port",
+                                reason: "unknown_input",
                             })
                             .or_insert(0);
                         *total = total.saturating_add(1);
@@ -653,8 +656,8 @@ impl CompositeDurationAccumulator {
             .iter()
             .map(|(key, state)| CompositeDurationHistogram {
                 composite: key.composite.clone(),
-                entry_port: key.entry_port.clone(),
-                exit_port: key.exit_port.clone(),
+                input: key.input.clone(),
+                output: key.output.clone(),
                 buckets: self
                     .bucket_upper_bounds_seconds
                     .iter()
@@ -673,13 +676,13 @@ impl CompositeDurationAccumulator {
         snapshots.sort_by(|left, right| {
             (
                 left.composite.as_str(),
-                left.entry_port.as_str(),
-                left.exit_port.as_str(),
+                left.input.as_str(),
+                left.output.as_str(),
             )
                 .cmp(&(
                     right.composite.as_str(),
-                    right.entry_port.as_str(),
-                    right.exit_port.as_str(),
+                    right.input.as_str(),
+                    right.output.as_str(),
                 ))
         });
         snapshots
@@ -691,8 +694,8 @@ impl CompositeDurationAccumulator {
             .iter()
             .map(|(key, total)| CompositeDurationInvalid {
                 composite: key.series.composite.clone(),
-                entry_port: key.series.entry_port.clone(),
-                exit_port: key.series.exit_port.clone(),
+                input: key.series.input.clone(),
+                output: key.series.output.clone(),
                 reason: key.reason.to_string(),
                 total: *total,
             })
@@ -700,14 +703,14 @@ impl CompositeDurationAccumulator {
         snapshots.sort_by(|left, right| {
             (
                 left.composite.as_str(),
-                left.entry_port.as_str(),
-                left.exit_port.as_str(),
+                left.input.as_str(),
+                left.output.as_str(),
                 left.reason.as_str(),
             )
                 .cmp(&(
                     right.composite.as_str(),
-                    right.entry_port.as_str(),
-                    right.exit_port.as_str(),
+                    right.input.as_str(),
+                    right.output.as_str(),
                     right.reason.as_str(),
                 ))
         });
@@ -769,29 +772,26 @@ mod tests {
             CompositeBoundary {
                 composite_id,
                 members: vec![input, success, failed],
-                ports: vec![
-                    CompositeBoundaryPort {
-                        name: "commands".into(),
-                        direction: BoundaryDirection::Inbound,
-                        member: input,
-                        payload_event_types: vec![EventType::from("checkout.command")],
-                    },
-                    CompositeBoundaryPort {
+                inputs: vec![CompositeBoundarySpec {
+                    name: "commands".into(),
+                    member: input,
+                    payload_event_types: vec![EventType::from("checkout.command")],
+                }],
+                outputs: vec![
+                    CompositeBoundarySpec {
                         name: "completed".into(),
-                        direction: BoundaryDirection::Outbound,
                         member: success,
                         payload_event_types: vec![EventType::from("checkout.completed")],
                     },
-                    CompositeBoundaryPort {
+                    CompositeBoundarySpec {
                         name: "failed".into(),
-                        direction: BoundaryDirection::Outbound,
                         member: failed,
                         payload_event_types: vec![EventType::from("checkout.failed")],
                     },
                 ],
                 edges: vec![
                     CompositeBoundaryEdge {
-                        port: "commands".into(),
+                        name: "commands".into(),
                         direction: BoundaryDirection::Inbound,
                         member: input,
                         peer: producer,
@@ -799,7 +799,7 @@ mod tests {
                         downstream: input,
                     },
                     CompositeBoundaryEdge {
-                        port: "completed".into(),
+                        name: "completed".into(),
                         direction: BoundaryDirection::Outbound,
                         member: success,
                         peer: consumer,
@@ -807,7 +807,7 @@ mod tests {
                         downstream: consumer,
                     },
                     CompositeBoundaryEdge {
-                        port: "failed".into(),
+                        name: "failed".into(),
                         direction: BoundaryDirection::Outbound,
                         member: failed,
                         peer: consumer,
@@ -825,7 +825,7 @@ mod tests {
     }
 
     #[test]
-    fn named_ports_use_exact_cut_counters_and_distinct_output_members() {
+    fn boundary_traffic_counts_exact_cut() {
         let (boundary, input, success, failed, producer, _) = boundary();
         let mut metrics = FakeMetrics::default();
         metrics
@@ -841,13 +841,13 @@ mod tests {
             .outputs
             .insert((failed, EventType::from("checkout.failed")), 4);
 
-        let projected = CompositePortTraffic::project(&boundary, &metrics);
+        let projected = CompositeBoundaryTraffic::project(&boundary, &metrics);
         assert_eq!(projected.len(), 3);
-        assert_eq!(projected[0].port, "commands");
+        assert_eq!(projected[0].name, "commands");
         assert_eq!(projected[0].events_total, 11);
-        assert_eq!(projected[1].port, "completed");
+        assert_eq!(projected[1].name, "completed");
         assert_eq!(projected[1].events_total, 7);
-        assert_eq!(projected[2].port, "failed");
+        assert_eq!(projected[2].name, "failed");
         assert_eq!(projected[2].events_total, 4);
     }
 
@@ -856,7 +856,7 @@ mod tests {
         let (mut boundary, _, success, _, _, consumer) = boundary();
         let second_consumer = StageId::new();
         boundary.edges.push(CompositeBoundaryEdge {
-            port: "completed".into(),
+            name: "completed".into(),
             direction: BoundaryDirection::Outbound,
             member: success,
             peer: second_consumer,
@@ -867,9 +867,9 @@ mod tests {
         metrics
             .outputs
             .insert((success, EventType::from("checkout.completed")), 7);
-        let completed = CompositePortTraffic::project(&boundary, &metrics)
+        let completed = CompositeBoundaryTraffic::project(&boundary, &metrics)
             .into_iter()
-            .find(|metric| metric.port == "completed")
+            .find(|metric| metric.name == "completed")
             .unwrap();
         assert_eq!(completed.events_total, 7);
         assert_ne!(consumer, boundary.edges.last().unwrap().peer);
@@ -880,7 +880,7 @@ mod tests {
         let (mut boundary, input, _, _, producer, _) = boundary();
         let second_producer = StageId::new();
         boundary.edges.push(CompositeBoundaryEdge {
-            port: "commands".into(),
+            name: "commands".into(),
             direction: BoundaryDirection::Inbound,
             member: input,
             peer: second_producer,
@@ -900,9 +900,9 @@ mod tests {
             .inputs
             .insert((input, second_producer, event_type.event_type), 6);
 
-        let commands = CompositePortTraffic::project(&boundary, &metrics)
+        let commands = CompositeBoundaryTraffic::project(&boundary, &metrics)
             .into_iter()
-            .find(|metric| metric.port == "commands")
+            .find(|metric| metric.name == "commands")
             .unwrap();
         assert_eq!(commands.events_total, 10);
     }
@@ -945,7 +945,7 @@ mod tests {
 
         let projected = CompositeContract::project(&boundary, &contracts);
         assert_eq!(projected.len(), 1);
-        assert_eq!(projected[0].port, "commands");
+        assert_eq!(projected[0].name, "commands");
         assert_eq!(projected[0].peer, producer);
         assert_eq!(
             projected[0].selected_event_type,
@@ -1010,8 +1010,8 @@ mod tests {
 
         let histograms = accumulator.histograms();
         assert_eq!(histograms.len(), 1);
-        assert_eq!(histograms[0].entry_port, "commands");
-        assert_eq!(histograms[0].exit_port, "completed");
+        assert_eq!(histograms[0].input, "commands");
+        assert_eq!(histograms[0].output, "completed");
         assert_eq!(histograms[0].count, 2);
         assert!((histograms[0].sum_seconds - 0.55).abs() < f64::EPSILON * 4.0);
         assert_eq!(
@@ -1025,7 +1025,7 @@ mod tests {
 
         let invalid = accumulator.invalid_evidence();
         assert_eq!(invalid.len(), 1);
-        assert_eq!(invalid[0].exit_port, "failed");
+        assert_eq!(invalid[0].output, "failed");
         assert_eq!(invalid[0].reason, "exit_precedes_entry");
         assert_eq!(invalid[0].total, 1);
     }

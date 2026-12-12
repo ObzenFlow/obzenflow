@@ -4,14 +4,12 @@
 
 use super::{IngressReceiptSender, SourceReceiver};
 use crate::stages::common::handlers::source::SourceError;
-use crate::systems::{PortImpl, ServesPort};
 use async_trait::async_trait;
 use obzenflow_core::event::schema::TypedFact;
 use obzenflow_core::event::SourceDiagnosticReason;
 use obzenflow_core::ingress::{HostedIngressBindingSlot, IngressContext};
 use serde::Serialize;
 use std::fmt;
-use std::sync::Arc;
 
 /// `Events` is the framework's event port. Its system holds the events that senders
 /// pushed. The source stage takes them one at a time.
@@ -45,6 +43,7 @@ use std::sync::Arc;
 /// let (_tx, rx) = source_channel(16);
 /// let bus = subscribe(DebitIngress).through(Port::to(DebitBus { rx }));
 /// ```
+#[crate::effects::port(events)]
 #[async_trait]
 pub trait Events: Send + Sync {
     /// `ready` waits until the system holds an event. It takes no event. An error stops
@@ -132,26 +131,5 @@ impl<T: Serialize + Send + 'static> Events for SourceReceiver<T> {
                 kind: ArrivalKind::Unrepresentable(error.to_string()),
             },
         })
-    }
-}
-
-#[async_trait]
-impl<T: Events + ?Sized> Events for Arc<T> {
-    async fn ready(&self) -> Result<(), SourceError> {
-        (**self).ready().await
-    }
-
-    fn take(&self) -> Option<Arrival> {
-        (**self).take()
-    }
-
-    fn hosted_ingress(&self) -> Option<HostedIngressBindingSlot> {
-        (**self).hosted_ingress()
-    }
-}
-
-impl<T: Events + 'static> ServesPort<dyn Events, T> for PortImpl<T> {
-    fn coerce(port: Arc<T>) -> Arc<dyn Events> {
-        port
     }
 }

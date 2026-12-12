@@ -12,8 +12,6 @@ pub use obzenflow_core::assert_distinct_outcome_facts;
 pub use obzenflow_core::event::schema::{EmptySet, WithMember};
 pub use obzenflow_core::Outcome;
 pub use obzenflow_runtime::commands::assert_command;
-pub use obzenflow_runtime::commands::assert_handler_performs_no_ai_effect;
-pub use obzenflow_runtime::commands::assert_stateful_handler_performs_no_ai_effect;
 pub use obzenflow_runtime::commands::effectful_stateful_effects;
 pub use obzenflow_runtime::commands::effectful_transform_effects;
 pub use obzenflow_runtime::run_context::FlowBuildContext;

@@ -136,6 +136,14 @@ pub struct EffectDeclaration {
     /// Public facts this effect may author. Recorded replies project an empty
     /// set and therefore never enter an outcome contract.
     public_outcome_fact_types: Vec<TypedFactType>,
+    port: Option<DeclaredPort>,
+}
+
+#[derive(Debug, Clone)]
+struct DeclaredPort {
+    name: &'static str,
+    system: crate::systems::BoundSystem,
+    method: Option<&'static str>,
 }
 
 impl EffectDeclaration {
@@ -178,11 +186,41 @@ impl EffectDeclaration {
             public_outcome_fact_types: <<E::OutcomeSemantics as EffectOutcomeSemantics<
                 E::Outcome,
             >>::PublicFacts as Outcome>::member_fact_types(),
+            port: None,
         }
+    }
+
+    pub(crate) fn through_port(
+        mut self,
+        name: &'static str,
+        system: crate::systems::BoundSystem,
+        method: Option<&'static str>,
+    ) -> Self {
+        self.port = Some(DeclaredPort {
+            name,
+            system,
+            method,
+        });
+        self
     }
 
     pub fn effect_type(&self) -> &'static str {
         self.effect_type
+    }
+
+    #[doc(hidden)]
+    pub fn port(&self) -> Option<&'static str> {
+        self.port.as_ref().map(|port| port.name)
+    }
+
+    #[doc(hidden)]
+    pub fn system(&self) -> Option<&crate::systems::BoundSystem> {
+        self.port.as_ref().map(|port| &port.system)
+    }
+
+    #[doc(hidden)]
+    pub fn method(&self) -> Option<&'static str> {
+        self.port.as_ref().and_then(|port| port.method)
     }
 
     pub fn guarantee(&self) -> EffectGuarantee {
@@ -202,28 +240,15 @@ impl EffectDeclaration {
         super::binding::validate_effect_type(self.effect_type)
     }
 
+    /// `with_kept` gives the declaration with the bindings of `kept` beside its own. A resume
+    /// keeps them for cursors with history, and a kept binding adds no port to the stage.
     #[doc(hidden)]
-    pub fn configured<E>(binding: &EffectBinding<E>) -> Self
-    where
-        E: ConfiguredEffect,
-    {
-        Self::for_binding::<E>(binding.declaration_binding())
-    }
-
-    #[doc(hidden)]
-    pub fn configured_with_recorded<'a, E>(
-        binding: &EffectBinding<E>,
-        recorded: impl IntoIterator<Item = &'a EffectBinding<E>>,
-    ) -> Self
-    where
-        E: ConfiguredEffect,
-    {
-        let mut declaration = Self::configured(binding);
-        declaration.recorded = recorded
+    pub fn with_kept<'a>(mut self, kept: impl IntoIterator<Item = &'a EffectDeclaration>) -> Self {
+        self.recorded = kept
             .into_iter()
-            .map(EffectBinding::declaration_binding)
+            .map(|declaration| declaration.binding.clone())
             .collect();
-        declaration
+        self
     }
 
     pub(crate) fn binding_identity(&self) -> obzenflow_core::EffectBindingIdentity {

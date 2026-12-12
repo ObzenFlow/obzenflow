@@ -20,12 +20,12 @@ pub mod throughput;
 pub use throughput::{ThroughputMeasurement, ThroughputSnapshot, ThroughputSource};
 
 pub use composite::{
-    BoundaryDirection, CompositeContract, CompositeDurationBucket, CompositeDurationHistogram,
-    CompositeDurationInvalid, CompositeMemberHealth, CompositePortTraffic,
+    BoundaryDirection, CompositeBoundaryTraffic, CompositeContract, CompositeDurationBucket,
+    CompositeDurationHistogram, CompositeDurationInvalid, CompositeMemberHealth,
 };
 #[doc(hidden)]
 pub use composite::{
-    BoundaryMetricsView, CompositeBoundary, CompositeBoundaryEdge, CompositeBoundaryPort,
+    BoundaryMetricsView, CompositeBoundary, CompositeBoundaryEdge, CompositeBoundarySpec,
     CompositeDurationAccumulator,
 };
 pub use control_unit::{ControlSurface, ControlUnit, ControlUnitOwner};

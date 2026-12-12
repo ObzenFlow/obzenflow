@@ -11,7 +11,7 @@ use obzenflow_core::event::{SourceDiagnostic, SourceDiagnosticReason, SourceErro
 use obzenflow_core::http_client::{HttpClient, HttpClientError, HttpRequest, HttpResponse, Url};
 use obzenflow_runtime::effects::EffectPortResolutionError;
 use obzenflow_runtime::queries::{QueryContext, QueryError};
-use obzenflow_runtime::systems::SystemConfig;
+use obzenflow_runtime::systems::{SystemAddress, SystemConfig};
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -166,6 +166,14 @@ impl SystemConfig for JsonEndpoint {
             .map_err(|_| EffectPortResolutionError::ClientConstructionFailed)?;
         Ok(HttpApi::with_client(base.clone(), client))
     }
+
+    fn address(&self) -> Option<SystemAddress> {
+        let host = self.base.host_str()?;
+        Some(SystemAddress::Server(match self.base.port() {
+            Some(port) => format!("{}://{host}:{port}", self.base.scheme()),
+            None => format!("{}://{host}", self.base.scheme()),
+        }))
+    }
 }
 
 impl JsonEndpoint {
@@ -214,6 +222,10 @@ mod list_detail {
                 list: self.list.clone(),
                 detail: Arc::clone(&self.detail),
             })
+        }
+
+        fn address(&self) -> Option<obzenflow_runtime::systems::SystemAddress> {
+            self.endpoint.address()
         }
     }
 
@@ -325,6 +337,17 @@ mod tests {
         assert_eq!(status_code(&failure).as_deref(), Some("200"));
         let text = format!("{} {:?}", failure.diagnostic, failure.diagnostic);
         assert!(!text.contains("not json"), "{text}");
+    }
+
+    #[test]
+    fn http_api_address_omits_credentials() {
+        let base = Url::parse("https://reader:secret@api.example.com:8443/v0/?key=value").unwrap();
+        assert_eq!(
+            HttpApi::json(base).address(),
+            Some(SystemAddress::Server(
+                "https://api.example.com:8443".to_string()
+            ))
+        );
     }
 
     #[tokio::test]
