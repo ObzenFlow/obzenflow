@@ -189,7 +189,7 @@ pub enum DescriptorComponent {
     Contract,
     /// The canonical request.
     Request,
-    /// The binding, which for an AI effect is its model.
+    /// The binding.
     Binding,
     StageLogicVersion,
 }
@@ -197,29 +197,11 @@ pub enum DescriptorComponent {
 /// The kind of binding a drifted effect has, which words its diagnostic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DriftBinding {
-    /// A model chosen by configuration, as an AI effect has.
-    Model,
     /// A named binding the stage's handler holds.
     Named,
     /// `Portless` means that the effect records no binding, for example a call
     /// through the port of a system. A replay compares no binding for it.
     Portless,
-}
-
-impl DriftBinding {
-    fn noun(self) -> &'static str {
-        match self {
-            Self::Model => "model",
-            Self::Named | Self::Portless => "binding",
-        }
-    }
-
-    fn request_changed(self) -> &'static str {
-        match self {
-            Self::Model => "the request differs from the recording (prompt or parameters changed)",
-            Self::Named | Self::Portless => "the request differs from the recording",
-        }
-    }
 }
 
 /// Which recorded descriptor components an offered call changed.
@@ -270,9 +252,11 @@ impl std::fmt::Display for DescriptorDrift {
                     "the effect's type, label or schema version differs from the recording"
                         .to_string()
                 }
-                DescriptorComponent::Request => self.binding.request_changed().to_string(),
+                DescriptorComponent::Request => {
+                    "the request differs from the recording".to_string()
+                }
                 DescriptorComponent::Binding => {
-                    format!("the {} differs from the recording", self.binding.noun())
+                    "the binding differs from the recording".to_string()
                 }
                 DescriptorComponent::StageLogicVersion => {
                     "the stage logic version differs from the recording".to_string()
@@ -280,7 +264,7 @@ impl std::fmt::Display for DescriptorDrift {
             })
             .collect::<Vec<_>>();
         let matching = [
-            (DescriptorComponent::Binding, self.binding.noun()),
+            (DescriptorComponent::Binding, "binding"),
             (
                 DescriptorComponent::StageLogicVersion,
                 "stage logic version",

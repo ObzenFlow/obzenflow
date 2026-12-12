@@ -2,18 +2,14 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! AI effects and the handler values `ai!` stages are built from.
+//! The AI effects, the handler values `ai!` stages are built from, and the errors of a model.
 
-pub mod effects;
 mod error_mapping;
 mod shapes;
-mod unreachable;
 
-pub use effects::{
-    ChatBindingEvidence, ChatBindingEvidenceBuildError, ChatCompletion, ChatCompletionBuildError,
-    EmbeddingBindingEvidence, EmbeddingBindingEvidenceBuildError, EmbeddingGeneration,
-    EmbeddingGenerationBuildError, CHAT_MODEL, EMBEDDING_MODEL,
-};
+#[doc(hidden)]
+pub use error_mapping::{ai_provider_error_to_effect_error, resolution_error_to_port};
+pub use obzenflow_runtime::ai::{ChatCompletion, EmbeddingGeneration};
 pub use shapes::{infer, map, Chunked, Infer, Keyed, Map, MapReduce, TriggeredMapReduce, Unkeyed};
 #[doc(hidden)]
 pub use shapes::{AiKeySpec, AiTrigger, InferHasNoKey, KeyByBeforeChunks};

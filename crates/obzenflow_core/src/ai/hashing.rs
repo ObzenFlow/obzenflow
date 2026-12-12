@@ -272,6 +272,7 @@ mod tests {
         let req_a = ChatRequest {
             provider: AiProvider::new("ollama"),
             model: "llama3.1:8b".to_string(),
+            binding_fingerprint: None,
             messages: vec![ChatMessage {
                 role: ChatRole::user(),
                 content: "prompt A".to_string(),
@@ -329,6 +330,7 @@ mod tests {
         let mut req = ChatRequest {
             provider: AiProvider::new("openai"),
             model: "gpt-4.1-mini".to_string(),
+            binding_fingerprint: None,
             messages: vec![ChatMessage {
                 role: ChatRole::user(),
                 content: "summarize".to_string(),

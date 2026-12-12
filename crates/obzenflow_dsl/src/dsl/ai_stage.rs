@@ -286,10 +286,17 @@ struct AiStageBindings<E: AiEffect> {
 
 impl<E: AiEffect> AiStageBindings<E> {
     fn declaration(&self) -> EffectDeclaration {
-        EffectDeclaration::configured_with_recorded(
-            &self.current.binding,
-            self.recorded.iter().map(|recorded| &recorded.binding),
-        )
+        self.current
+            .declaration
+            .clone()
+            .with_kept(self.recorded.iter().map(|recorded| &recorded.declaration))
+    }
+
+    fn models(&self) -> Arc<[E::Description]> {
+        std::iter::once(&self.current)
+            .chain(&self.recorded)
+            .map(|binding| binding.description.clone())
+            .collect()
     }
 
     fn specs(&self) -> Vec<AiModelSpec> {
@@ -316,10 +323,6 @@ fn archived_specs(members: &[String], effect_type: &str) -> Vec<AiModelSpec> {
         }
     }
     specs
-}
-
-fn recorded_binding_name(stage: &str, index: usize) -> String {
-    format!("{stage}.recorded.{}", index + 1)
 }
 
 fn bind<E: AiEffect>(
@@ -360,7 +363,6 @@ fn resolve_bindings<E: AiEffect>(
     let current = bind::<E>(
         stage,
         AiModelSource::Configured {
-            stage: stage.to_string(),
             endpoint: resolved.endpoint,
             model: resolved.model,
             request_timeout,
@@ -408,18 +410,15 @@ fn recorded_bindings<E: AiEffect>(
     let current = bind::<E>(
         stage,
         AiModelSource::Recorded {
-            stage: stage.to_string(),
             spec: current,
             resolver: resolver.clone(),
         },
     )?;
     let recorded = specs
-        .enumerate()
-        .map(|(index, spec)| {
+        .map(|spec| {
             bind::<E>(
                 stage,
                 AiModelSource::Recorded {
-                    stage: recorded_binding_name(stage, index),
                     spec,
                     resolver: resolver.clone(),
                 },
@@ -463,8 +462,7 @@ fn kept_bindings<E: AiEffect>(
         );
     }
     kept.into_iter()
-        .enumerate()
-        .map(|(index, spec)| {
+        .map(|spec| {
             let endpoint = build
                 .runtime_config()
                 .ai_endpoints()
@@ -474,7 +472,6 @@ fn kept_bindings<E: AiEffect>(
             bind::<E>(
                 stage,
                 AiModelSource::Kept {
-                    stage: recorded_binding_name(stage, index),
                     spec,
                     endpoint,
                     request_timeout,
@@ -629,7 +626,7 @@ where
             AI_SURFACE,
             "stage",
             stage.name,
-            AiInferHandler::<R, In>::new(Arc::new(self.role)),
+            AiInferHandler::<R, In>::new(Arc::new(self.role), bindings.models()),
             vec![bindings.declaration()],
             Vec::new(),
             DIRECT_FACT_BOUND,
@@ -775,7 +772,7 @@ where
             AI_SURFACE,
             "stage",
             "map",
-            AiMapHandler::<R, T>::new(self.role),
+            AiMapHandler::<R, T>::new(self.role, self.bindings.models()),
             vec![self.bindings.declaration()],
             Vec::new(),
             DIRECT_FACT_BOUND,
@@ -972,7 +969,7 @@ where
             AiMapReduceGroupingEnded,
         >(
             "map",
-            AiPartialMapHandler::<R, T>::new(self.map),
+            AiPartialMapHandler::<R, T>::new(self.map, self.map_binding.models()),
             vec![self.map_binding.declaration()],
             Vec::new(),
             DIRECT_FACT_BOUND,
@@ -1015,7 +1012,7 @@ where
 
         let reduce = EffectfulTransformDescriptor::generated::<AiMapReduceReduceInput<T, R::Out>>(
             "reduce",
-            AiReduceHandler::<S, T, R::Out>::new(self.reduce),
+            AiReduceHandler::<S, T, R::Out>::new(self.reduce, self.reduce_binding.models()),
             vec![self.reduce_binding.declaration()],
             Vec::new(),
             DIRECT_FACT_BOUND,

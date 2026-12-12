@@ -1062,7 +1062,7 @@ mod tests {
     struct TriageRole;
 
     impl obzenflow_runtime::ai::AiRole<InputEvent> for TriageRole {
-        type Effect = obzenflow_adapters::ai::ChatCompletion;
+        type Effect = obzenflow_runtime::ai::ChatCompletion;
         type Out = outcome![OutputEvent | AlternateEvent];
 
         fn prepare(

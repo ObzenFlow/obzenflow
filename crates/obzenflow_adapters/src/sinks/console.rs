@@ -572,11 +572,13 @@ fn stream_address(_: i32) -> Option<SystemAddress> {
 
 #[cfg(unix)]
 fn terminal_path(stream: libc::c_int) -> Option<std::path::PathBuf> {
+    // SAFETY: `isatty` reads only the number of the descriptor.
+    if unsafe { libc::isatty(stream) } != 1 {
+        return None;
+    }
     let mut name = vec![0 as libc::c_char; 1024];
     // SAFETY: `ttyname_r` writes at most `name.len()` bytes into `name`, which lives past the call.
-    let found = unsafe {
-        libc::isatty(stream) == 1 && libc::ttyname_r(stream, name.as_mut_ptr(), name.len()) == 0
-    };
+    let found = unsafe { libc::ttyname_r(stream, name.as_mut_ptr(), name.len()) } == 0;
     found.then(|| zero_ended_path(&name)).flatten()
 }
 

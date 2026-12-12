@@ -43,24 +43,27 @@
 //! Only `ai!` performs AI effects.
 
 pub use obzenflow_adapters::ai::{
-    infer, map, ChatCompletion, ChatCompletionBuildError, Chunked, EmbeddingGeneration,
-    EmbeddingGenerationBuildError, Infer, Keyed, Map, MapReduce, TriggeredMapReduce, Unkeyed,
+    infer, map, Chunked, Infer, Keyed, Map, MapReduce, TriggeredMapReduce, Unkeyed,
 };
 
 pub use obzenflow_runtime::ai::{AiEffect, AiModelResolvers, AiReply, AiRequest, AiRole};
+
+pub use obzenflow_runtime::ai::{
+    ChatCompletion, ChatModel, ChatModelResolver, EmbeddingGeneration, EmbeddingModel,
+    EmbeddingModelResolver,
+};
 
 pub use obzenflow_core::ai::{
     plan_chat_input_budget, plan_chunks_by_budget, remaining_budget, split_to_budget, AiEndpoint,
     AiKey, AiModelSpec, AiOutcome, AiProvider, AiProviderError, AiProviderFailureKind,
     AiResolutionError, AiUnavailable, AiUnavailableCause, ChatBindingFingerprint, ChatBudgetError,
     ChatBudgetMessage, ChatBudgetPlan, ChatBudgetSpec, ChatBudgetTemplate, ChatCompletionOutcome,
-    ChatCompletionReply, ChatMessage, ChatModel, ChatModelDescription, ChatModelProfile,
-    ChatModelResolver, ChatParams, ChatRequest, ChatRequestSpec, ChatResponse, ChatResponseFormat,
-    ChatRole, ChatTarget, Chunk, ChunkEnvelope, ChunkExclusionReason, ChunkPlan,
-    ChunkPlanningConfig, ChunkPlanningError, ChunkPlanningStats, ChunkPlanningSummary,
-    ChunkRenderContext, ContextWindowSource, EmbeddingBindingFingerprint, EmbeddingDimensions,
-    EmbeddingGenerationOutcome, EmbeddingGenerationReply, EmbeddingModel,
-    EmbeddingModelDescription, EmbeddingModelResolver, EmbeddingParams, EmbeddingRequest,
+    ChatCompletionReply, ChatMessage, ChatModelDescription, ChatModelProfile, ChatParams,
+    ChatRequest, ChatRequestSpec, ChatResponse, ChatResponseFormat, ChatRole, ChatTarget, Chunk,
+    ChunkEnvelope, ChunkExclusionReason, ChunkPlan, ChunkPlanningConfig, ChunkPlanningError,
+    ChunkPlanningStats, ChunkPlanningSummary, ChunkRenderContext, ContextWindowSource,
+    EmbeddingBindingFingerprint, EmbeddingDimensions, EmbeddingGenerationOutcome,
+    EmbeddingGenerationReply, EmbeddingModelDescription, EmbeddingParams, EmbeddingRequest,
     EmbeddingRequestSpec, EmbeddingResponse, EmbeddingTarget, EstimateSource, GroupOrdinal,
     HeuristicTokenEstimator, OversizeExhaustion, OversizePolicy, Partials, ResolvedTokenEstimator,
     SplitGroup, SystemPrompt, TokenCount, TokenEstimate, TokenEstimationError, TokenEstimator,

@@ -1540,10 +1540,6 @@ impl StageDescriptor for TypedStageDescriptor {
         self.inner.ai_config_sections()
     }
 
-    fn ai_model_families(&self) -> Vec<(&'static str, &'static str)> {
-        self.inner.ai_model_families()
-    }
-
     fn source_system(&self) -> Option<obzenflow_runtime::systems::BoundSystem> {
         self.inner.source_system()
     }
@@ -2796,10 +2792,6 @@ impl StageDescriptor for DeterministicOrdererOverride {
 
     fn ai_config_sections(&self) -> Vec<(&'static str, &'static str)> {
         self.inner.ai_config_sections()
-    }
-
-    fn ai_model_families(&self) -> Vec<(&'static str, &'static str)> {
-        self.inner.ai_model_families()
     }
 
     fn source_system(&self) -> Option<obzenflow_runtime::systems::BoundSystem> {

@@ -168,6 +168,7 @@ mod tests {
         let req = ChatRequest {
             provider: AiProvider::new("openai"),
             model: "gpt-4".to_string(),
+            binding_fingerprint: None,
             messages: vec![ChatMessage::user("hello")],
             params: ChatParams::default(),
             tools: vec![],
@@ -184,6 +185,7 @@ mod tests {
         let req_base = ChatRequest {
             provider: AiProvider::new("openai"),
             model: "gpt-4".to_string(),
+            binding_fingerprint: None,
             messages: vec![ChatMessage::user("hello")],
             params: ChatParams::default(),
             tools: vec![],

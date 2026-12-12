@@ -240,28 +240,15 @@ impl EffectDeclaration {
         super::binding::validate_effect_type(self.effect_type)
     }
 
+    /// `with_kept` gives the declaration with the bindings of `kept` beside its own. A resume
+    /// keeps them for cursors with history, and a kept binding adds no port to the stage.
     #[doc(hidden)]
-    pub fn configured<E>(binding: &EffectBinding<E>) -> Self
-    where
-        E: ConfiguredEffect,
-    {
-        Self::for_binding::<E>(binding.declaration_binding())
-    }
-
-    #[doc(hidden)]
-    pub fn configured_with_recorded<'a, E>(
-        binding: &EffectBinding<E>,
-        recorded: impl IntoIterator<Item = &'a EffectBinding<E>>,
-    ) -> Self
-    where
-        E: ConfiguredEffect,
-    {
-        let mut declaration = Self::configured(binding);
-        declaration.recorded = recorded
+    pub fn with_kept<'a>(mut self, kept: impl IntoIterator<Item = &'a EffectDeclaration>) -> Self {
+        self.recorded = kept
             .into_iter()
-            .map(EffectBinding::declaration_binding)
+            .map(|declaration| declaration.binding.clone())
             .collect();
-        declaration
+        self
     }
 
     pub(crate) fn binding_identity(&self) -> obzenflow_core::EffectBindingIdentity {

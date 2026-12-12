@@ -866,7 +866,6 @@ macro_rules! __obzenflow_effectful_lower {
     (transform, input = exact($in:ty), output = $out:ty, members = [$($member:ty),+], contract = $contract:tt, name = $name:literal, handler = $handler:expr, middleware = [$($mw:expr),*]) => {{
         let __handler = $handler;
         $crate::__private::assert_command(&__handler);
-        $crate::__private::assert_handler_performs_no_ai_effect(&__handler);
         $crate::__obzenflow_assert_effectful_transform_contract!(__handler, $in, [$($member),+]);
         let __effects =
             $crate::__private::effectful_transform_effects(&__handler);
@@ -886,7 +885,6 @@ macro_rules! __obzenflow_effectful_lower {
     (stateful, input = exact($in:ty), output = $out:ty, members = [$($member:ty),+], contract = $contract:tt, name = $name:literal, handler = $handler:expr, middleware = [$($mw:expr),*]) => {{
         let __handler = $handler;
         $crate::__private::assert_command(&__handler);
-        $crate::__private::assert_stateful_handler_performs_no_ai_effect(&__handler);
         $crate::__obzenflow_assert_effectful_stateful_contract!(__handler, $in, [$($member),+]);
         let __effects =
             $crate::__private::effectful_stateful_effects(&__handler);

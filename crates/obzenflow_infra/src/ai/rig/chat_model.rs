@@ -11,10 +11,13 @@ use crate::ai::endpoint_identity::{
 use crate::ai::provider_errors::ModelCalls;
 use crate::clients::http::ReqwestHttpClient;
 use async_trait::async_trait;
+use obzenflow_adapters::ai::ai_provider_error_to_effect_error;
 use obzenflow_core::ai::{
-    AiProvider, AiProviderError, ChatMessage, ChatModel, ChatParams, ChatRequest, ChatResponse,
+    AiProvider, AiProviderError, ChatMessage, ChatParams, ChatRequest, ChatResponse,
     ChatResponseFormat, ChatTarget, ToolCall, ToolDefinition, Usage, UsageSource,
 };
+use obzenflow_runtime::ai::ChatModel;
+use obzenflow_runtime::effects::EffectError;
 use obzenflow_runtime::runtime_config::AI_MODELS_SECTION;
 use rig_rs::completion::{
     CompletionRequest, CompletionResponse, ToolDefinition as RigToolDefinition,
@@ -192,21 +195,16 @@ impl RigChatModel {
     pub fn model(&self) -> &str {
         &self.target.model
     }
-}
 
-#[async_trait]
-impl ChatModel for RigChatModel {
-    fn target(&self) -> &ChatTarget {
-        &self.target
-    }
-
-    async fn chat(&self, req: ChatRequest) -> Result<ChatResponse, AiProviderError> {
+    /// `RigChatModel::chat` sends one request to the provider one time, and gives the
+    /// provider's error when the call fails.
+    pub async fn chat(&self, req: &ChatRequest) -> Result<ChatResponse, AiProviderError> {
         let format = req.response_format.as_ref();
         let additional_params = build_additional_params(&req.params, format);
         match &self.backend {
             RigChatBackend::Ollama { model } => {
                 let request =
-                    completion_request(&req, ollama_additional_params(additional_params, format))?;
+                    completion_request(req, ollama_additional_params(additional_params, format))?;
                 let response = model
                     .call(request)
                     .await
@@ -215,7 +213,7 @@ impl ChatModel for RigChatModel {
             }
             RigChatBackend::OpenAi { model } => {
                 let request = completion_request(
-                    &req,
+                    req,
                     responses_additional_params(additional_params, format)?,
                 )?;
                 let response = model
@@ -225,6 +223,15 @@ impl ChatModel for RigChatModel {
                 map_chat_response(response, responses_call_id)
             }
         }
+    }
+}
+
+#[async_trait]
+impl ChatModel for RigChatModel {
+    async fn chat(&self, request: &ChatRequest) -> Result<ChatResponse, EffectError> {
+        RigChatModel::chat(self, request)
+            .await
+            .map_err(|error| ai_provider_error_to_effect_error(error, "chat_model"))
     }
 }
 
@@ -743,9 +750,10 @@ mod tests {
         );
         let response = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            client.chat(ChatRequest {
+            client.chat(&ChatRequest {
                 provider: AiProvider::new("openai_compatible"),
                 model: "fixture-model".to_string(),
+                binding_fingerprint: None,
                 messages: vec![ChatMessage::user("prove the redirect boundary")],
                 params: ChatParams::default(),
                 tools: Vec::new(),

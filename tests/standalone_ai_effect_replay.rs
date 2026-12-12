@@ -694,13 +694,13 @@ async fn live_and_strict_replay_record_replies_and_replay_with_zero_authority() 
         (
             "chat",
             CHAT_EFFECT_TYPE,
-            3,
+            4,
             TicketSummarised::event_type_name(),
         ),
         (
             "embedding",
             EMBEDDING_EFFECT_TYPE,
-            1,
+            2,
             TicketEmbedded::event_type_name(),
         ),
     ] {
@@ -731,22 +731,19 @@ async fn live_and_strict_replay_record_replies_and_replay_with_zero_authority() 
         assert_eq!(output_positions.len(), 1);
         assert!(attempt_positions[0] < *record_position);
         assert!(*record_position < output_positions[0]);
-        assert_eq!(record.descriptor.label.as_str(), "ai.infer");
+        assert_eq!(record.descriptor.label.as_str(), effect_type);
         assert_eq!(record.descriptor.schema_version, schema);
         if effect_type == EMBEDDING_EFFECT_TYPE {
             let EffectOutcomePayload::Succeeded { output } = &record.outcome else {
                 unreachable!()
             };
-            assert!(output.pointer("/response/raw").is_none());
+            assert!(output.pointer("/raw").is_none());
             assert_eq!(
                 count_json_key(output, "vectors"),
                 1,
                 "the recorded reply must contain one normalised vector copy"
             );
-            assert_eq!(
-                output.pointer("/response/vector_dim"),
-                Some(&serde_json::json!(3))
-            );
+            assert_eq!(output.pointer("/vector_dim"), Some(&serde_json::json!(3)));
         }
     }
 

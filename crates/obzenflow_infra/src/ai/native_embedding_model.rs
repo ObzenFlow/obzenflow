@@ -8,11 +8,14 @@ use crate::ai::endpoint_identity::{
 use crate::ai::provider_errors::{unclaimed_status, unreadable_body, ModelCalls};
 use crate::clients::http::ReqwestHttpClient;
 use async_trait::async_trait;
+use obzenflow_adapters::ai::ai_provider_error_to_effect_error;
 use obzenflow_core::ai::{
-    AiProvider, AiProviderError, EmbeddingDimensions, EmbeddingModel, EmbeddingRequest,
-    EmbeddingResponse, EmbeddingTarget, Usage, UsageSource,
+    AiProvider, AiProviderError, EmbeddingDimensions, EmbeddingRequest, EmbeddingResponse,
+    EmbeddingTarget, Usage, UsageSource,
 };
 use obzenflow_core::http_client::{Bytes, HttpClient, HttpRequest};
+use obzenflow_runtime::ai::EmbeddingModel;
+use obzenflow_runtime::effects::EffectError;
 use obzenflow_runtime::runtime_config::AI_EMBEDDINGS_SECTION;
 use serde::Deserialize;
 use serde_json::json;
@@ -230,14 +233,14 @@ impl NativeEmbeddingModel {
     }
 }
 
-#[async_trait]
-impl EmbeddingModel for NativeEmbeddingModel {
-    fn target(&self) -> &EmbeddingTarget {
-        &self.target
-    }
-
-    async fn embed(&self, request: EmbeddingRequest) -> Result<EmbeddingResponse, AiProviderError> {
-        validate_request_target(&request, &self.target)?;
+impl NativeEmbeddingModel {
+    /// `NativeEmbeddingModel::embed` sends one request to the provider one time, and gives the
+    /// provider's error when the call fails.
+    pub async fn embed(
+        &self,
+        request: &EmbeddingRequest,
+    ) -> Result<EmbeddingResponse, AiProviderError> {
+        validate_request_target(request, &self.target)?;
         if request.inputs.is_empty() {
             return Err(AiProviderError::InvalidRequest {
                 message: "embedding request requires at least one input".to_string(),
@@ -246,12 +249,21 @@ impl EmbeddingModel for NativeEmbeddingModel {
 
         match &self.backend {
             NativeEmbeddingBackend::Ollama { endpoint } => {
-                self.embed_ollama(endpoint, &request).await
+                self.embed_ollama(endpoint, request).await
             }
             NativeEmbeddingBackend::OpenAi { endpoint, api_key } => {
-                self.embed_openai(endpoint, api_key, &request).await
+                self.embed_openai(endpoint, api_key, request).await
             }
         }
+    }
+}
+
+#[async_trait]
+impl EmbeddingModel for NativeEmbeddingModel {
+    async fn embed(&self, request: &EmbeddingRequest) -> Result<EmbeddingResponse, EffectError> {
+        NativeEmbeddingModel::embed(self, request)
+            .await
+            .map_err(|error| ai_provider_error_to_effect_error(error, "embedding_model"))
     }
 }
 
@@ -359,7 +371,7 @@ struct OpenAiEmbeddingUsage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use obzenflow_core::ai::{AiProvider, EmbeddingParams};
+    use obzenflow_core::ai::{AiProvider, EmbeddingBindingFingerprint, EmbeddingParams};
 
     #[test]
     fn validates_provider_and_model_match() {
@@ -368,6 +380,7 @@ mod tests {
         let request = EmbeddingRequest {
             provider: AiProvider::new("ollama"),
             model: "nomic-embed-text".to_string(),
+            binding_fingerprint: EmbeddingBindingFingerprint::new("sha256:test"),
             inputs: vec!["hello".to_string()],
             params: EmbeddingParams::default(),
         };

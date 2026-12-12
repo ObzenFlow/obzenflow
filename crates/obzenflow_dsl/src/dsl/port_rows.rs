@@ -4,7 +4,6 @@
 
 use super::stage_descriptor::StageDescriptor;
 use super::typing::TypeHint;
-use obzenflow_core::ai::AiModelSpec;
 use obzenflow_core::event::context::StageType;
 use obzenflow_runtime::effects::{EffectDeclaration, EffectGuarantee, EffectOutcomeKind, PortKind};
 use obzenflow_runtime::events::Events;
@@ -18,17 +17,11 @@ use std::collections::HashMap;
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PortRow {
     pub(crate) info: ExternalPortInfo,
-    group: RowGroup,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum RowGroup {
-    System(SystemGroup),
-    Address(String, SystemAddress),
+    group: SystemGroup,
 }
 
 #[derive(Default)]
-pub(crate) struct SystemNumbers(HashMap<RowGroup, u32>);
+pub(crate) struct SystemNumbers(HashMap<SystemGroup, u32>);
 
 impl SystemNumbers {
     pub(crate) fn number(&mut self, rows: Vec<PortRow>) -> Vec<ExternalPortInfo> {
@@ -67,11 +60,6 @@ pub(crate) fn port_rows(descriptor: &dyn StageDescriptor) -> Vec<PortRow> {
             call(declaration),
         );
     }
-    rows.extend(ai_rows(
-        &descriptor.ai_model_families(),
-        &descriptor.ai_model_specs(),
-        &declarations,
-    ));
     rows
 }
 
@@ -128,7 +116,7 @@ fn bound_row(relation: PortRelation, port: &str, system: &BoundSystem) -> PortRo
             },
             requests: Vec::new(),
         },
-        group: RowGroup::System(system.group()),
+        group: system.group(),
     }
 }
 
@@ -153,38 +141,6 @@ fn address(address: &systems::SystemAddress) -> SystemAddress {
             model: model.clone(),
         },
     }
-}
-
-pub(crate) fn ai_rows(
-    families: &[(&'static str, &'static str)],
-    specs: &[AiModelSpec],
-    declarations: &[EffectDeclaration],
-) -> Vec<PortRow> {
-    families
-        .iter()
-        .filter_map(|&(effect_type, port)| {
-            let declaration = declarations
-                .iter()
-                .find(|declaration| declaration.effect_type() == effect_type)?;
-            let spec = specs.iter().find(|spec| spec.effect_type == effect_type)?;
-            let address = SystemAddress::Model {
-                endpoint: spec.endpoint.clone(),
-                model: spec.model.clone(),
-            };
-            Some(PortRow {
-                info: ExternalPortInfo {
-                    relation: PortRelation::Asks,
-                    port: port.to_owned(),
-                    system: spec.endpoint.clone(),
-                    instance: 0,
-                    address: Some(address.clone()),
-                    acks: Acks::System,
-                    requests: vec![call(declaration)],
-                },
-                group: RowGroup::Address(spec.endpoint.clone(), address),
-            })
-        })
-        .collect()
 }
 
 fn read(query: &EffectDeclaration) -> PortRequest {

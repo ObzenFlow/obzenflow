@@ -3,20 +3,25 @@
 // https://obzenflow.dev
 
 use async_trait::async_trait;
+use obzenflow_adapters::ai::ai_provider_error_to_effect_error;
 use obzenflow_core::ai::{
     chat_binding_fingerprint, embedding_binding_fingerprint, AiEndpoint, AiModelSpec,
-    AiProviderError, AiResolutionError, ChatBindingFingerprint, ChatModel, ChatModelDescription,
-    ChatModelResolver, ChatRequest, ChatResponse, ChatTarget, EmbeddingBindingFingerprint,
-    EmbeddingDimensions, EmbeddingModel, EmbeddingModelDescription, EmbeddingModelResolver,
-    EmbeddingRequest, EmbeddingResponse, EmbeddingTarget, HeuristicTokenEstimator,
-    ResolvedTokenEstimator, TokenEstimatorFallbackReason, TokenEstimatorResolutionInfo,
+    AiProviderError, AiResolutionError, ChatBindingFingerprint, ChatModelDescription, ChatRequest,
+    ChatResponse, ChatTarget, EmbeddingBindingFingerprint, EmbeddingDimensions,
+    EmbeddingModelDescription, EmbeddingRequest, EmbeddingResponse, EmbeddingTarget,
+    HeuristicTokenEstimator, ResolvedTokenEstimator, TokenEstimatorFallbackReason,
+    TokenEstimatorResolutionInfo,
 };
 use obzenflow_core::config::{ConfigScope, ConfigSource};
-use obzenflow_runtime::ai::AiModelResolvers;
+use obzenflow_runtime::ai::{
+    AiModelResolvers, ChatModel, ChatModelResolver, EmbeddingModel, EmbeddingModelResolver,
+};
+use obzenflow_runtime::effects::{EffectError, EffectPortResolutionError};
 use obzenflow_runtime::run_context::FlowBuildContext;
 use obzenflow_runtime::runtime_config::{
     AiEndpointTables, CandidateSet, ConfigValue, ResolvedRuntimeConfig, ScopedCandidate,
 };
+use obzenflow_runtime::systems::{Port, SystemAddress, SystemConfig};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -44,7 +49,6 @@ pub struct FakeChatModels {
     forbidden: bool,
     hang: Option<(HangFilter, Arc<tokio::sync::Notify>)>,
     gate: Option<Arc<tokio::sync::Semaphore>>,
-    client_target: Option<ChatTarget>,
     call_log: Option<std::path::PathBuf>,
 }
 
@@ -72,7 +76,6 @@ impl FakeChatModels {
             forbidden: false,
             hang: None,
             gate: None,
-            client_target: None,
             call_log: None,
         }
     }
@@ -90,13 +93,6 @@ impl FakeChatModels {
         Self {
             hang: Some((Arc::new(filter), entered)),
             ..Self::replying(move |_| text.to_string())
-        }
-    }
-
-    pub fn with_client_target(target: ChatTarget) -> Self {
-        Self {
-            client_target: Some(target),
-            ..Self::replying(|_| String::new())
         }
     }
 
@@ -207,32 +203,67 @@ impl ChatModelResolver for FakeChatModels {
         })
     }
 
-    fn connect(
+    fn port(
         &self,
         endpoint: &AiEndpoint,
         description: &ChatModelDescription,
         request_timeout: Duration,
-    ) -> Result<Arc<dyn ChatModel>, AiResolutionError> {
-        self.connects.fetch_add(1, Ordering::SeqCst);
-        self.request_timeouts.lock().unwrap().push(request_timeout);
-        Ok(Arc::new(FakeChatModel {
-            target: self
-                .client_target
-                .clone()
-                .unwrap_or_else(|| description.target.clone()),
-            endpoint: endpoint.name.clone(),
-            url: endpoint.base_url.as_ref().map(|url| url.to_string()),
-            credential: endpoint
+    ) -> Port<dyn ChatModel> {
+        Port::deferred(FakeModelConfig {
+            models: self.clone(),
+            endpoint: endpoint.clone(),
+            model: description.target.model.clone(),
+            request_timeout,
+        })
+    }
+}
+
+struct FakeModelConfig<M> {
+    models: M,
+    endpoint: AiEndpoint,
+    model: String,
+    request_timeout: Duration,
+}
+
+impl<M> FakeModelConfig<M> {
+    fn model_address(&self) -> SystemAddress {
+        SystemAddress::Model {
+            endpoint: self.endpoint.name.clone(),
+            model: self.model.clone(),
+        }
+    }
+}
+
+impl SystemConfig for FakeModelConfig<FakeChatModels> {
+    type System = FakeChatModel;
+
+    fn resolve(&self) -> Result<FakeChatModel, EffectPortResolutionError> {
+        self.models.connects.fetch_add(1, Ordering::SeqCst);
+        self.models
+            .request_timeouts
+            .lock()
+            .unwrap()
+            .push(self.request_timeout);
+        Ok(FakeChatModel {
+            model: self.model.clone(),
+            endpoint: self.endpoint.name.clone(),
+            url: self.endpoint.base_url.as_ref().map(|url| url.to_string()),
+            credential: self
+                .endpoint
                 .api_key_env
                 .as_ref()
                 .map(|env| env.env_name().to_string()),
-            models: self.clone(),
-        }))
+            models: self.models.clone(),
+        })
+    }
+
+    fn address(&self) -> Option<SystemAddress> {
+        Some(self.model_address())
     }
 }
 
 struct FakeChatModel {
-    target: ChatTarget,
+    model: String,
     endpoint: String,
     url: Option<String>,
     credential: Option<String>,
@@ -241,11 +272,7 @@ struct FakeChatModel {
 
 #[async_trait]
 impl ChatModel for FakeChatModel {
-    fn target(&self) -> &ChatTarget {
-        &self.target
-    }
-
-    async fn chat(&self, request: ChatRequest) -> Result<ChatResponse, AiProviderError> {
+    async fn chat(&self, request: &ChatRequest) -> Result<ChatResponse, EffectError> {
         self.models.calls.fetch_add(1, Ordering::SeqCst);
         assert!(
             !self.models.forbidden,
@@ -259,14 +286,14 @@ impl ChatModel for FakeChatModel {
                 endpoint: self.endpoint.clone(),
                 url: self.url.clone(),
                 credential: self.credential.clone(),
-                model: self.target.model.clone(),
+                model: self.model.clone(),
                 request: request.clone(),
             });
         if let Some(path) = &self.models.call_log {
             let mut line = serde_json::to_vec(&LoggedCall {
                 endpoint: self.endpoint.clone(),
-                model: self.target.model.clone(),
-                prompt: last_user_message(&request),
+                model: self.model.clone(),
+                prompt: last_user_message(request),
             })
             .expect("a call log line encodes");
             line.push(b'\n');
@@ -281,7 +308,7 @@ impl ChatModel for FakeChatModel {
             .expect("the call log records the call");
         }
         if let Some((filter, entered)) = &self.models.hang {
-            if filter(&request) {
+            if filter(request) {
                 entered.notify_one();
                 return std::future::pending().await;
             }
@@ -293,7 +320,8 @@ impl ChatModel for FakeChatModel {
                 .expect("the provider gate remains open")
                 .forget();
         }
-        (self.models.reply)(&request)
+        (self.models.reply)(request)
+            .map_err(|error| ai_provider_error_to_effect_error(error, "chat_model"))
     }
 }
 
@@ -408,33 +436,48 @@ impl EmbeddingModelResolver for FakeEmbeddingModels {
         })
     }
 
-    fn connect(
+    fn port(
         &self,
-        _: &AiEndpoint,
+        endpoint: &AiEndpoint,
         description: &EmbeddingModelDescription,
         request_timeout: Duration,
-    ) -> Result<Arc<dyn EmbeddingModel>, AiResolutionError> {
-        self.connects.fetch_add(1, Ordering::SeqCst);
-        self.request_timeouts.lock().unwrap().push(request_timeout);
-        Ok(Arc::new(FakeEmbeddingModel {
-            target: description.target.clone(),
+    ) -> Port<dyn EmbeddingModel> {
+        Port::deferred(FakeModelConfig {
             models: self.clone(),
-        }))
+            endpoint: endpoint.clone(),
+            model: description.target.model.clone(),
+            request_timeout,
+        })
+    }
+}
+
+impl SystemConfig for FakeModelConfig<FakeEmbeddingModels> {
+    type System = FakeEmbeddingModel;
+
+    fn resolve(&self) -> Result<FakeEmbeddingModel, EffectPortResolutionError> {
+        self.models.connects.fetch_add(1, Ordering::SeqCst);
+        self.models
+            .request_timeouts
+            .lock()
+            .unwrap()
+            .push(self.request_timeout);
+        Ok(FakeEmbeddingModel {
+            models: self.models.clone(),
+        })
+    }
+
+    fn address(&self) -> Option<SystemAddress> {
+        Some(self.model_address())
     }
 }
 
 struct FakeEmbeddingModel {
-    target: EmbeddingTarget,
     models: FakeEmbeddingModels,
 }
 
 #[async_trait]
 impl EmbeddingModel for FakeEmbeddingModel {
-    fn target(&self) -> &EmbeddingTarget {
-        &self.target
-    }
-
-    async fn embed(&self, request: EmbeddingRequest) -> Result<EmbeddingResponse, AiProviderError> {
+    async fn embed(&self, request: &EmbeddingRequest) -> Result<EmbeddingResponse, EffectError> {
         self.models.calls.fetch_add(1, Ordering::SeqCst);
         assert!(
             !self.models.forbidden,
@@ -444,7 +487,8 @@ impl EmbeddingModel for FakeEmbeddingModel {
             entered.notify_one();
             return std::future::pending().await;
         }
-        (self.models.reply)(&request)
+        (self.models.reply)(request)
+            .map_err(|error| ai_provider_error_to_effect_error(error, "embedding_model"))
     }
 }
 

@@ -89,10 +89,9 @@ pub(crate) use actions::{
 pub use binding::{BindingIdentifierError, EffectBinding};
 #[doc(hidden)]
 pub use binding::{
-    BoundEffect, Configured, ConfiguredEffect, DescriptorEvidence, EffectBindingEvidence,
-    EffectBindingMode, EffectBindingUse, EffectInvocationBinding, EffectPortSlot,
-    EffectPortSlotLabel, EffectPortSlotSet, LogicalEffectBindingName, Named, NamedEffect,
-    NoPortMetadata, SystemPortEvidence,
+    BoundEffect, DescriptorEvidence, EffectBindingEvidence, EffectBindingMode, EffectBindingUse,
+    EffectInvocationBinding, EffectPortSlot, EffectPortSlotLabel, EffectPortSlotSet,
+    LogicalEffectBindingName, Named, NamedEffect, NoPortMetadata, SystemPortEvidence,
 };
 pub(crate) use boundary::SingleUseEffectBoundaryOutcome;
 pub use boundary::{

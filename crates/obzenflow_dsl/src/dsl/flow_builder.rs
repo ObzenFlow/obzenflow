@@ -946,6 +946,8 @@ where
             descriptor
                 .validate_effect_configuration_before_collection()
                 .map_err(FlowBuildError::StageResourcesFailed)?;
+            crate::dsl::stage_descriptor::refuse_ai_effect_outside_ai(descriptor.as_ref())
+                .map_err(FlowBuildError::StageResourcesFailed)?;
             let declarations = descriptor.effect_declarations();
             authored_effect_declarations.extend(declarations);
         }
