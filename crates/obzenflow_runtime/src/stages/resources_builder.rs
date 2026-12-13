@@ -824,44 +824,37 @@ impl StageResourcesBuilder {
                 .iter()
                 .filter(|edge| edge.to == stage_ulid)
             {
-                for crossed in &edge.crosses {
+                if let Some(boundary) = &edge.to_input {
                     let subgraph = self
                         .topology
                         .subgraphs()
                         .iter()
-                        .find(|subgraph| subgraph.subgraph_id == crossed.subgraph_id)
+                        .find(|subgraph| subgraph.subgraph_id == boundary.subgraph_id)
                         .ok_or_else(|| {
                             format!(
                                 "Composite edge {:?} -> {:?} references absent subgraph '{}' while wiring stage '{}'",
-                                edge.from, edge.to, crossed.subgraph_id, stage_info.name
+                                edge.from, edge.to, boundary.subgraph_id, stage_info.name
                             )
                         })?;
                     let Some(input) = subgraph
                         .inputs
                         .iter()
-                        .find(|input| input.name == crossed.name)
+                        .find(|input| input.name == boundary.name)
                     else {
-                        if subgraph
-                            .outputs
-                            .iter()
-                            .any(|output| output.name == crossed.name)
-                        {
-                            continue;
-                        }
                         return Err(format!(
-                            "Composite edge {:?} -> {:?} names input or output '{}.{}', which the composite does not declare, while wiring stage '{}'",
+                            "Composite edge {:?} -> {:?} names input '{}.{}', which the composite does not declare, while wiring stage '{}'",
                             edge.from,
                             edge.to,
-                            crossed.subgraph_id,
-                            crossed.name,
+                            boundary.subgraph_id,
+                            boundary.name,
                             stage_info.name
                         ));
                     };
                     if input.member_stage_id != stage_ulid {
                         return Err(format!(
                             "Composite input '{}.{}' names member {:?}, but the flow wires edge {:?} -> {:?} into stage '{}' ({:?})",
-                            crossed.subgraph_id,
-                            crossed.name,
+                            boundary.subgraph_id,
+                            boundary.name,
                             input.member_stage_id,
                             edge.from,
                             edge.to,

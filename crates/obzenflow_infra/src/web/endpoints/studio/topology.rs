@@ -27,41 +27,43 @@ pub(crate) fn contract_boundary_aliases(
     let mut by_edge = HashMap::new();
 
     for edge in topology.edges() {
-        let mut aliases = Vec::with_capacity(edge.crosses.len());
-        for crossed in &edge.crosses {
-            let subgraph = subgraphs.get(crossed.subgraph_id.as_str()).ok_or_else(|| {
-                ManagedWebHostError::Implementation {
+        let named = [
+            (
+                ContractBoundaryDirection::Outbound,
+                edge.from_output.as_ref(),
+            ),
+            (ContractBoundaryDirection::Inbound, edge.to_input.as_ref()),
+        ];
+        let mut aliases = Vec::with_capacity(named.len());
+        for (direction, boundary) in named {
+            let Some(boundary) = boundary else {
+                continue;
+            };
+            let subgraph = subgraphs
+                .get(boundary.subgraph_id.as_str())
+                .ok_or_else(|| ManagedWebHostError::Implementation {
                     message: format!(
                         "edge {} -> {} references missing composite {}",
-                        edge.from, edge.to, crossed.subgraph_id
+                        edge.from, edge.to, boundary.subgraph_id
                     ),
                     source: None,
-                }
-            })?;
-            let direction = if subgraph
-                .inputs
-                .iter()
-                .any(|input| input.name == crossed.name)
-            {
-                ContractBoundaryDirection::Inbound
-            } else if subgraph
-                .outputs
-                .iter()
-                .any(|output| output.name == crossed.name)
-            {
-                ContractBoundaryDirection::Outbound
-            } else {
+                })?;
+            let (side, declared) = match direction {
+                ContractBoundaryDirection::Inbound => ("input", &subgraph.inputs),
+                ContractBoundaryDirection::Outbound => ("output", &subgraph.outputs),
+            };
+            if !declared.iter().any(|spec| spec.name == boundary.name) {
                 return Err(ManagedWebHostError::Implementation {
                     message: format!(
-                        "edge {} -> {} names input or output {}.{}, which the composite does not declare",
-                        edge.from, edge.to, crossed.subgraph_id, crossed.name
+                        "edge {} -> {} names {side} {}.{}, which the composite does not declare",
+                        edge.from, edge.to, boundary.subgraph_id, boundary.name
                     ),
                     source: None,
                 });
-            };
+            }
             aliases.push(ContractBoundaryAlias {
-                composite_id: obzenflow_core::id::CompositeId::new(crossed.subgraph_id.clone()),
-                name: crossed.name.clone(),
+                composite_id: obzenflow_core::id::CompositeId::new(boundary.subgraph_id.clone()),
+                name: boundary.name.clone(),
                 direction,
             });
         }

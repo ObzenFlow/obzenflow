@@ -70,12 +70,9 @@ fn dual_composite_edge() -> (
             StageInfo::new(checkout, "checkout", StageType::Transform),
             StageInfo::new(audit, "audit", StageType::Transform),
         ],
-        vec![
-            DirectedEdge::new(checkout, audit, EdgeKind::Forward).with_crosses(vec![
-                CompositeBoundaryRef::new("saga:checkout", "completed"),
-                CompositeBoundaryRef::new("audit:orders", "in"),
-            ]),
-        ],
+        vec![DirectedEdge::new(checkout, audit, EdgeKind::Forward)
+            .with_from_output(CompositeBoundaryRef::new("saga:checkout", "completed"))
+            .with_to_input(CompositeBoundaryRef::new("audit:orders", "in"))],
     )
     .unwrap()
     .with_subgraphs(vec![checkout_subgraph, audit_subgraph]);

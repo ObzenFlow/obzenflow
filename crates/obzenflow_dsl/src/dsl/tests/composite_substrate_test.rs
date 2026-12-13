@@ -4,7 +4,7 @@
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
 
     use obzenflow_core::TypedPayload;
     use obzenflow_runtime::commands::AnswersEffect;
@@ -12,7 +12,7 @@ mod tests {
     use obzenflow_runtime::stages::common::handler_error::HandlerError;
     use obzenflow_runtime::stages::common::handlers::TransformHandler;
     use obzenflow_runtime::systems::Port;
-    use obzenflow_topology::EdgeKind;
+    use obzenflow_topology::{CompositeBoundaryRef, EdgeKind};
     use serde::{Deserialize, Serialize};
 
     use crate::dsl::composition::{
@@ -323,25 +323,25 @@ mod tests {
         assert_eq!(boundary.input().stage_name, "branch__intake");
         assert_eq!(boundary.outputs.len(), 2);
 
-        let crossed = |from: &str, to: &str| {
+        let binding = |from: &str, to: &str| {
             artifacts
                 .boundary_edges
                 .iter()
                 .find(|edge| edge.from_stage == from && edge.to_stage == to)
-                .and_then(|edge| edge.crosses.first())
-                .map(|crossed| (crossed.subgraph_id.as_str(), crossed.name.as_str()))
+                .map(|edge| (edge.from_output.clone(), edge.to_input.clone()))
         };
+        let boundary = |name: &str| Some(CompositeBoundaryRef::new("test_branch:branch", name));
         assert_eq!(
-            crossed("src", "branch__intake"),
-            Some(("test_branch:branch", "in"))
+            binding("src", "branch__intake"),
+            Some((None, boundary("in")))
         );
         assert_eq!(
-            crossed("branch__done", "ok_sink"),
-            Some(("test_branch:branch", "completed"))
+            binding("branch__done", "ok_sink"),
+            Some((boundary("completed"), None))
         );
         assert_eq!(
-            crossed("branch__failed", "err_sink"),
-            Some(("test_branch:branch", "failed"))
+            binding("branch__failed", "err_sink"),
+            Some((boundary("failed"), None))
         );
 
         // Feed plan and edge validation through the generic path.
@@ -570,17 +570,13 @@ mod tests {
             .iter()
             .find(|edge| edge.from_stage == "alpha__done" && edge.to_stage == "beta__intake")
             .expect("rewritten boundary edge");
-        let refs: HashSet<_> = edge
-            .crosses
-            .iter()
-            .map(|crossed| (crossed.subgraph_id.as_str(), crossed.name.as_str()))
-            .collect();
         assert_eq!(
-            refs,
-            HashSet::from([
-                ("test_branch:alpha", "completed"),
-                ("test_branch:beta", "in"),
-            ])
+            edge.from_output,
+            Some(CompositeBoundaryRef::new("test_branch:alpha", "completed"))
+        );
+        assert_eq!(
+            edge.to_input,
+            Some(CompositeBoundaryRef::new("test_branch:beta", "in"))
         );
     }
 

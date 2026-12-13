@@ -305,13 +305,13 @@ fn noncollapsible_boundary_returns_named_cut() {
     let subgraph_id = "saga:checkout";
     let edges = vec![
         DirectedEdge::new(producer, entry, EdgeKind::Forward)
-            .with_crosses(vec![CompositeBoundaryRef::new(subgraph_id, "commands")]),
+            .with_to_input(CompositeBoundaryRef::new(subgraph_id, "commands")),
         DirectedEdge::new(entry, completed, EdgeKind::Forward),
         DirectedEdge::new(entry, failed, EdgeKind::Forward),
         DirectedEdge::new(completed, ok_sink, EdgeKind::Forward)
-            .with_crosses(vec![CompositeBoundaryRef::new(subgraph_id, "completed")]),
+            .with_from_output(CompositeBoundaryRef::new(subgraph_id, "completed")),
         DirectedEdge::new(failed, err_sink, EdgeKind::Forward)
-            .with_crosses(vec![CompositeBoundaryRef::new(subgraph_id, "failed")]),
+            .with_from_output(CompositeBoundaryRef::new(subgraph_id, "failed")),
     ];
     let subgraph = TopologySubgraphInfo::new(
         subgraph_id,

@@ -228,15 +228,19 @@ pub(crate) fn composite_boundaries_from_topology(
 
             let mut edges = Vec::new();
             for edge in topology.edges() {
-                for crossed in &edge.crosses {
-                    if crossed.subgraph_id != subgraph.subgraph_id {
-                        continue;
-                    }
-                    let direction = if inputs.iter().any(|input| input.name == crossed.name) {
-                        BoundaryDirection::Inbound
-                    } else if outputs.iter().any(|output| output.name == crossed.name) {
-                        BoundaryDirection::Outbound
-                    } else {
+                let named = [
+                    (
+                        BoundaryDirection::Outbound,
+                        edge.from_output.as_ref(),
+                        &outputs,
+                    ),
+                    (BoundaryDirection::Inbound, edge.to_input.as_ref(), &inputs),
+                ];
+                for (direction, boundary, declared) in named {
+                    let Some(boundary) = boundary.filter(|boundary| {
+                        boundary.subgraph_id == subgraph.subgraph_id
+                            && declared.iter().any(|spec| spec.name == boundary.name)
+                    }) else {
                         continue;
                     };
                     let upstream = StageId::from_topology_id(edge.from);
@@ -246,7 +250,7 @@ pub(crate) fn composite_boundaries_from_topology(
                         BoundaryDirection::Outbound => (upstream, downstream),
                     };
                     edges.push(CompositeBoundaryEdge {
-                        name: crossed.name.clone(),
+                        name: boundary.name.clone(),
                         direction,
                         member,
                         peer,

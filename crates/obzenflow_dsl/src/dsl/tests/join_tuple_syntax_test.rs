@@ -194,8 +194,8 @@ fn composite_catalog_and_stream_outputs_resolve_against_their_own_role_types() {
             .iter()
             .find(|edge| edge.from_stage == producer)
             .unwrap();
-        assert_eq!(binding.crosses.len(), 1);
-        assert_eq!(binding.crosses[0].name, output);
+        assert!(binding.to_input.is_none());
+        assert_eq!(binding.from_output.as_ref().unwrap().name, output);
     }
 }
 

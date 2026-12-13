@@ -257,21 +257,24 @@ where
         for (from, to, kind) in &connections {
             if let (Some(&from_id), Some(&to_id)) =
                 (name_to_id.get(from), name_to_id.get(to)) {
-                let crosses = lowering_artifacts
+                let binding = lowering_artifacts
                     .boundary_edges
                     .iter()
                     .find(|binding| {
                         binding.from_stage == *from
                             && binding.to_stage == *to
                             && binding.kind == *kind
-                    })
-                    .map(|binding| binding.crosses.clone())
-                    .unwrap_or_default();
-                topology_edges.push(DirectedEdge::new(
+                    });
+                let mut edge = DirectedEdge::new(
                     to_topology_id(from_id),
                     to_topology_id(to_id),
                     *kind,
-                ).with_crosses(crosses));
+                );
+                if let Some(binding) = binding {
+                    edge.from_output = binding.from_output.clone();
+                    edge.to_input = binding.to_input.clone();
+                }
+                topology_edges.push(edge);
             }
         }
 

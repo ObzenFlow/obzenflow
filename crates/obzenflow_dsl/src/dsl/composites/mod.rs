@@ -51,15 +51,17 @@ pub struct TopologySubgraphSpec {
     pub outputs: Vec<ResolvedBoundarySpec>,
 }
 
-/// `BoundaryEdgeBindingSpec` holds the inputs and outputs that an edge crosses
-/// after lowering rewrites the edge to its physical member edge. The topology
-/// records them on the edge.
+/// `BoundaryEdgeBindingSpec` contains the composite output that an edge leaves
+/// and the composite input that the edge enters. Lowering sets them when it
+/// rewrites the edge to its physical member edge, and the topology records them
+/// on the edge.
 #[derive(Debug, Clone)]
 pub struct BoundaryEdgeBindingSpec {
     pub from_stage: String,
     pub to_stage: String,
     pub kind: EdgeKind,
-    pub crosses: Vec<CompositeBoundaryRef>,
+    pub from_output: Option<CompositeBoundaryRef>,
+    pub to_input: Option<CompositeBoundaryRef>,
 }
 
 #[derive(Default)]
@@ -259,15 +261,16 @@ pub fn lower_composites(
 
     for edge in &mut external_edges {
         let (from, to, kind) = (&mut edge.from, &mut edge.to, &edge.kind);
-        let mut crosses = Vec::new();
+        let mut to_input = None;
         if let Some(boundary) = artifacts.boundaries.get(to.as_str()) {
             let input = boundary.input();
-            crosses.push(CompositeBoundaryRef::new(
+            to_input = Some(CompositeBoundaryRef::new(
                 boundary.subgraph_id.clone(),
                 input.name.clone(),
             ));
             *to = input.stage_name.clone();
         }
+        let mut from_output = None;
         if let Some(boundary) = artifacts.boundaries.get(from.as_str()) {
             let binding = from.clone();
             let hint = downstream_input_hint(&stages, to, edge.role);
@@ -291,7 +294,7 @@ pub fn lower_composites(
                         "composite '{binding}': no default output for downstream '{to}'"
                     )),
                 })?;
-            crosses.push(CompositeBoundaryRef::new(
+            from_output = Some(CompositeBoundaryRef::new(
                 boundary.subgraph_id.clone(),
                 output.name.clone(),
             ));
@@ -300,12 +303,13 @@ pub fn lower_composites(
         if edge.role == Some(JoinRole::Catalog) {
             join_catalogs.insert(to.clone(), from.clone());
         }
-        if !crosses.is_empty() {
+        if from_output.is_some() || to_input.is_some() {
             artifacts.boundary_edges.push(BoundaryEdgeBindingSpec {
                 from_stage: from.clone(),
                 to_stage: to.clone(),
                 kind: *kind,
-                crosses,
+                from_output,
+                to_input,
             });
         }
     }
