@@ -163,9 +163,7 @@ pub struct AppMetricsSnapshot {
     /// Keyed by stage ID.
     pub ai_chunking_metrics: HashMap<StageId, AiChunkingMetricsSnapshot>,
 
-    /// Retry facts committed per control unit, for every unit the topology gives a retry and
-    /// any other that committed one. A composite's members sum into the composite.
-    pub retry_metrics: HashMap<ControlUnit, RetryAccounting>,
+    pub retry_metrics: HashMap<(ControlUnit, StageId), RetryAccounting>,
 
     /// Flow-level metrics (if journey events are implemented)
     pub flow_metrics: Option<FlowMetricsSnapshot>,

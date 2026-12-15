@@ -1669,7 +1669,16 @@ where
                 }
 
                 middleware_stacks.insert(*id, attachment_plan::topology(descriptor.as_ref(), &config).map_err(FlowBuildError::from)?);
-                stage_rows.insert(*id, super::port_rows::port_rows(descriptor.as_ref()));
+                let rows = super::port_rows::port_rows(descriptor.as_ref()).map_err(|source| {
+                    FlowBuildError::TopologyValidationFailed(Box::new(
+                        obzenflow_topology::TopologyError::InvalidStagePorts {
+                            stage: topology_stage_id,
+                            stage_name: name.to_string(),
+                            source,
+                        },
+                    ))
+                })?;
+                stage_rows.insert(*id, rows);
 
                 // Cycle protection is configured via StageConfig for transforms.
                 let handle = descriptor

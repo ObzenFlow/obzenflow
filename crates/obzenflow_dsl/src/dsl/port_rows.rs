@@ -9,8 +9,9 @@ use obzenflow_runtime::effects::{EffectDeclaration, EffectGuarantee, EffectOutco
 use obzenflow_runtime::events::Events;
 use obzenflow_runtime::systems::{self, BoundSystem, SystemGroup};
 use obzenflow_topology::{
-    Acks, ExternalPortInfo, PortRelation, PortRequest, RequestGuarantee, RequestOutcome,
-    SystemAddress,
+    Acks, AddressPart, AskRequest, DeliverRequest, EffectType, EventType, ExternalPortInfo,
+    MethodName, PortName, PortRelationInfo, PortRowError, ReadRequest, ReceiveRequest,
+    RequestGuarantee, RequestOutcome, SystemAddress, TypeName,
 };
 use std::collections::HashMap;
 
@@ -38,165 +39,188 @@ impl SystemNumbers {
     }
 }
 
-pub(crate) fn port_rows(descriptor: &dyn StageDescriptor) -> Vec<PortRow> {
+pub(crate) fn port_rows(descriptor: &dyn StageDescriptor) -> Result<Vec<PortRow>, PortRowError> {
     let declarations = descriptor.effect_declarations();
     let stage_type = descriptor.stage_type();
     if stage_type.is_source() {
-        return source_row(descriptor, &declarations).into_iter().collect();
+        return Ok(source_row(descriptor, &declarations)?.into_iter().collect());
     }
-    let relation = if stage_type == StageType::Sink {
-        PortRelation::Delivers
-    } else {
-        PortRelation::Asks
-    };
-    let mut rows: Vec<PortRow> = Vec::new();
+    let mut ports: Vec<(&str, &BoundSystem, Vec<&EffectDeclaration>)> = Vec::new();
     for declaration in &declarations {
         let (Some(port), Some(system)) = (declaration.port(), declaration.system()) else {
             continue;
         };
-        add(
-            &mut rows,
-            bound_row(relation, port, system),
-            call(declaration),
-        );
+        match ports
+            .iter_mut()
+            .find(|(known, bound, _)| *known == port && bound.group() == system.group())
+        {
+            Some((_, _, calls)) => calls.push(declaration),
+            None => ports.push((port, system, vec![declaration])),
+        }
     }
-    rows
+    ports
+        .into_iter()
+        .map(|(port, system, calls)| {
+            let relation = if stage_type == StageType::Sink {
+                PortRelationInfo::Delivers {
+                    acks: acks(system),
+                    requests: calls.into_iter().map(deliver).collect::<Result<_, _>>()?,
+                }
+            } else {
+                PortRelationInfo::Asks {
+                    acks: acks(system),
+                    requests: calls.into_iter().map(ask).collect::<Result<_, _>>()?,
+                }
+            };
+            bound_row(port, system, relation)
+        })
+        .collect()
 }
 
 fn source_row(
     descriptor: &dyn StageDescriptor,
     declarations: &[EffectDeclaration],
-) -> Option<PortRow> {
-    let system = descriptor.source_system()?;
-    let mut row = match declarations.iter().find(|query| query.port().is_some()) {
-        Some(query) => {
-            let mut row = bound_row(PortRelation::Reads, query.port()?, &system);
-            row.info.requests.push(read(query));
-            row
-        }
-        None => {
-            let mut row = bound_row(
-                PortRelation::Receives,
-                <dyn Events as PortKind>::NAME,
-                &system,
-            );
-            row.info.requests = received(descriptor);
-            row
-        }
+) -> Result<Option<PortRow>, PortRowError> {
+    let Some(system) = descriptor.source_system() else {
+        return Ok(None);
     };
-    row.info.acks = Acks::System;
-    Some(row)
-}
-
-fn add(rows: &mut Vec<PortRow>, row: PortRow, request: PortRequest) {
-    match rows
-        .iter_mut()
-        .find(|known| known.info.port == row.info.port && known.group == row.group)
+    let row = match declarations
+        .iter()
+        .find_map(|query| query.port().map(|port| (query, port)))
     {
-        Some(known) => known.info.requests.push(request),
-        None => {
-            let mut row = row;
-            row.info.requests.push(request);
-            rows.push(row);
-        }
-    }
+        Some((query, port)) => bound_row(
+            port,
+            &system,
+            PortRelationInfo::Reads {
+                requests: vec![read(query)?],
+            },
+        )?,
+        None => bound_row(
+            <dyn Events as PortKind>::NAME,
+            &system,
+            PortRelationInfo::Receives {
+                requests: received(descriptor)?,
+            },
+        )?,
+    };
+    Ok(Some(row))
 }
 
-fn bound_row(relation: PortRelation, port: &str, system: &BoundSystem) -> PortRow {
-    PortRow {
+fn bound_row(
+    port: &str,
+    system: &BoundSystem,
+    relation: PortRelationInfo,
+) -> Result<PortRow, PortRowError> {
+    Ok(PortRow {
         info: ExternalPortInfo {
-            relation,
-            port: port.to_owned(),
-            system: system.type_path().to_owned(),
+            port: PortName::try_from(port)?,
+            system: TypeName::try_from(system.type_path())?,
             instance: 0,
-            address: system.address().map(address),
-            acks: match system.acks() {
-                systems::Acks::System => Acks::System,
-                systems::Acks::None => Acks::None,
-            },
-            requests: Vec::new(),
+            address: system.address().map(address).transpose()?,
+            relation,
         },
         group: system.group(),
+    })
+}
+
+fn acks(system: &BoundSystem) -> Acks {
+    match system.acks() {
+        systems::Acks::System => Acks::System,
+        systems::Acks::None => Acks::None,
     }
 }
 
-fn address(address: &systems::SystemAddress) -> SystemAddress {
-    match address {
-        systems::SystemAddress::File(path) => SystemAddress::File(path.display().to_string()),
+fn address(address: &systems::SystemAddress) -> Result<SystemAddress, PortRowError> {
+    Ok(match address {
+        systems::SystemAddress::File(path) => {
+            SystemAddress::File(AddressPart::try_from(path.display().to_string())?)
+        }
         systems::SystemAddress::Database {
             host,
             database,
             schema,
             table,
         } => SystemAddress::Database {
-            host: host.clone(),
-            database: database.clone(),
-            schema: schema.clone(),
-            table: table.clone(),
+            host: AddressPart::try_from(host.as_str())?,
+            database: AddressPart::try_from(database.as_str())?,
+            schema: AddressPart::try_from(schema.as_str())?,
+            table: AddressPart::try_from(table.as_str())?,
         },
-        systems::SystemAddress::Route(route) => SystemAddress::Route(route.clone()),
-        systems::SystemAddress::Server(server) => SystemAddress::Server(server.clone()),
+        systems::SystemAddress::Route(route) => {
+            SystemAddress::Route(AddressPart::try_from(route.as_str())?)
+        }
+        systems::SystemAddress::Server(server) => {
+            SystemAddress::Server(AddressPart::try_from(server.as_str())?)
+        }
         systems::SystemAddress::Model { endpoint, model } => SystemAddress::Model {
-            endpoint: endpoint.clone(),
-            model: model.clone(),
+            endpoint: AddressPart::try_from(endpoint.as_str())?,
+            model: AddressPart::try_from(model.as_str())?,
         },
-    }
+    })
 }
 
-fn read(query: &EffectDeclaration) -> PortRequest {
-    PortRequest {
-        effect_type: query.effect_type().to_owned(),
-        method: query.method().map(str::to_owned),
-        guarantee: None,
-        outcome: None,
-    }
+fn read(query: &EffectDeclaration) -> Result<ReadRequest, PortRowError> {
+    Ok(ReadRequest {
+        effect_type: EffectType::try_from(query.effect_type())?,
+        method: query.method().map(MethodName::try_from).transpose()?,
+    })
 }
 
-fn received(descriptor: &dyn StageDescriptor) -> Vec<PortRequest> {
-    descriptor
-        .typing_metadata()
-        .map(|typing| {
-            typing
-                .output_contract
-                .iter()
-                .filter_map(|hint| match hint {
-                    TypeHint::Exact {
-                        event_type: Some(event_type),
-                        ..
-                    } => Some(PortRequest {
-                        effect_type: event_type.clone(),
-                        method: None,
-                        guarantee: None,
-                        outcome: None,
-                    }),
-                    _ => None,
-                })
-                .collect()
+fn received(descriptor: &dyn StageDescriptor) -> Result<Vec<ReceiveRequest>, PortRowError> {
+    let Some(typing) = descriptor.typing_metadata() else {
+        return Ok(Vec::new());
+    };
+    typing
+        .output_contract
+        .iter()
+        .filter_map(|hint| match hint {
+            TypeHint::Exact {
+                event_type: Some(event_type),
+                ..
+            } => Some(event_type),
+            _ => None,
         })
-        .unwrap_or_default()
+        .map(|event_type| {
+            Ok(ReceiveRequest {
+                event_type: EventType::try_from(event_type.as_str())?,
+            })
+        })
+        .collect()
 }
 
-fn call(declaration: &EffectDeclaration) -> PortRequest {
-    PortRequest {
-        effect_type: declaration.effect_type().to_owned(),
-        method: declaration.method().map(str::to_owned),
-        guarantee: Some(match declaration.guarantee() {
-            EffectGuarantee::ExactlyOnceIdempotent
-            | EffectGuarantee::ExactlyOnceKeyed
-            | EffectGuarantee::ExactlyOnceTransactional => RequestGuarantee::ExactlyOnce,
-            EffectGuarantee::AtLeastOnce => RequestGuarantee::AtLeastOnce,
-            EffectGuarantee::AtMostOnce => RequestGuarantee::AtMostOnce,
-        }),
-        outcome: Some(match declaration.outcome_kind() {
+fn ask(declaration: &EffectDeclaration) -> Result<AskRequest, PortRowError> {
+    Ok(AskRequest {
+        effect_type: EffectType::try_from(declaration.effect_type())?,
+        method: declaration.method().map(MethodName::try_from).transpose()?,
+        guarantee: guarantee(declaration),
+        outcome: match declaration.outcome_kind() {
             EffectOutcomeKind::DomainFacts => RequestOutcome::DomainFacts {
                 types: declaration
                     .public_outcome_fact_types()
                     .iter()
-                    .map(|fact| fact.event_type.as_str().to_owned())
-                    .collect(),
+                    .map(|fact| EventType::try_from(fact.event_type.as_str()))
+                    .collect::<Result<_, _>>()?,
             },
             EffectOutcomeKind::RecordedReply => RequestOutcome::RecordedReply,
-        }),
+        },
+    })
+}
+
+fn deliver(declaration: &EffectDeclaration) -> Result<DeliverRequest, PortRowError> {
+    Ok(DeliverRequest {
+        effect_type: EffectType::try_from(declaration.effect_type())?,
+        method: declaration.method().map(MethodName::try_from).transpose()?,
+        guarantee: guarantee(declaration),
+    })
+}
+
+fn guarantee(declaration: &EffectDeclaration) -> RequestGuarantee {
+    match declaration.guarantee() {
+        EffectGuarantee::ExactlyOnceIdempotent
+        | EffectGuarantee::ExactlyOnceKeyed
+        | EffectGuarantee::ExactlyOnceTransactional => RequestGuarantee::ExactlyOnce,
+        EffectGuarantee::AtLeastOnce => RequestGuarantee::AtLeastOnce,
+        EffectGuarantee::AtMostOnce => RequestGuarantee::AtMostOnce,
     }
 }
 
@@ -208,8 +232,8 @@ mod tests {
     use obzenflow_runtime::effects::{EffectError, EffectPortResolutionError};
     use obzenflow_runtime::systems::{self, Port, SystemConfig};
     use obzenflow_topology::{
-        Acks, ExternalPortInfo, PortRelation, PortRequest, RequestGuarantee, RequestOutcome,
-        SystemAddress,
+        Acks, AddressPart, AskRequest, EffectType, EventType, ExternalPortInfo, MethodName,
+        PortName, PortRelationInfo, RequestGuarantee, RequestOutcome, SystemAddress, TypeName,
     };
     use serde::{Deserialize, Serialize};
     use std::path::PathBuf;
@@ -287,7 +311,7 @@ mod tests {
     fn rows(port: Port<dyn ApprovalPort>) -> Vec<PortRow> {
         let approve = perform(|_: &Order| Approve).through(port);
         let descriptor = crate::effectful_transform!(name: "approve", Order -> Approved => approve);
-        port_rows(descriptor.as_ref())
+        port_rows(descriptor.as_ref()).expect("the rows of the stage")
     }
 
     fn infos(port: Port<dyn ApprovalPort>) -> Vec<ExternalPortInfo> {
@@ -299,20 +323,21 @@ mod tests {
         assert_eq!(
             infos(Port::to(Simulated)),
             vec![ExternalPortInfo {
-                relation: PortRelation::Asks,
-                port: "ApprovalPort".into(),
-                system: SIMULATED.into(),
+                port: PortName::try_from("ApprovalPort").unwrap(),
+                system: TypeName::try_from(SIMULATED).unwrap(),
                 instance: 0,
                 address: None,
-                acks: Acks::System,
-                requests: vec![PortRequest {
-                    effect_type: "port_rows.approve".into(),
-                    method: Some("approve".into()),
-                    guarantee: Some(RequestGuarantee::ExactlyOnce),
-                    outcome: Some(RequestOutcome::DomainFacts {
-                        types: vec!["port_rows.approved".into()],
-                    }),
-                }],
+                relation: PortRelationInfo::Asks {
+                    acks: Acks::System,
+                    requests: vec![AskRequest {
+                        effect_type: EffectType::try_from("port_rows.approve").unwrap(),
+                        method: Some(MethodName::try_from("approve").unwrap()),
+                        guarantee: RequestGuarantee::ExactlyOnce,
+                        outcome: RequestOutcome::DomainFacts {
+                            types: vec![EventType::try_from("port_rows.approved").unwrap()],
+                        },
+                    }],
+                },
             }]
         );
     }
@@ -325,7 +350,7 @@ mod tests {
             counter.fetch_add(1, Ordering::SeqCst);
             Ok(Live)
         }));
-        assert_eq!(rows[0].system, LIVE);
+        assert_eq!(rows[0].system.as_str(), LIVE);
         assert_eq!(built.load(Ordering::SeqCst), 0);
     }
 
@@ -333,14 +358,20 @@ mod tests {
     fn switched_port_changes_system_field() {
         let simulated = infos(Port::to(Simulated));
         let mut live = infos(Port::to(Live));
-        assert_eq!(live[0].system, LIVE);
-        live[0].system = SIMULATED.into();
+        assert_eq!(live[0].system.as_str(), LIVE);
+        live[0].system = TypeName::try_from(SIMULATED).unwrap();
         assert_eq!(live, simulated);
     }
 
     #[test]
     fn unanswered_system_row_returns_acks_none() {
-        assert_eq!(infos(Port::to(Unanswered))[0].acks, Acks::None);
+        assert!(matches!(
+            infos(Port::to(Unanswered))[0].relation,
+            PortRelationInfo::Asks {
+                acks: Acks::None,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -348,7 +379,9 @@ mod tests {
         let row = &infos(Port::deferred(Ledger("target/approvals.jsonl")))[0];
         assert_eq!(
             row.address,
-            Some(SystemAddress::File("target/approvals.jsonl".into()))
+            Some(SystemAddress::File(
+                AddressPart::try_from("target/approvals.jsonl").unwrap()
+            ))
         );
     }
 

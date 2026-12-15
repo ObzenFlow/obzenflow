@@ -114,7 +114,7 @@ fn retry_attachment_topology_seeds_unit() {
         SeededUnits {
             breakers: [unit(stages[1])].into(),
             limiters: Default::default(),
-            retries: [unit(stages[0])].into(),
+            retries: [(unit(stages[0]), stages[0])].into(),
             several_callers: Default::default(),
         }
     );
@@ -122,8 +122,8 @@ fn retry_attachment_topology_seeds_unit() {
     let mut store = MetricsStore::default();
     store.seed_control_units(units);
     assert_eq!(
-        store.retry_by_unit(&store.control_counts_by_unit()),
-        HashMap::from([(unit(stages[0]), RetryAccounting::default())])
+        store.retry_by_stage(),
+        HashMap::from([((unit(stages[0]), stages[0]), RetryAccounting::default())])
     );
 }
 
@@ -202,7 +202,7 @@ fn control_units_counts_calling_stages() {
 }
 
 #[test]
-fn composite_member_retries_sum_into_unit() {
+fn composite_retry_facts_fold_by_member() {
     use crate::metrics::MetricsStore;
     use crate::pipeline::metrics::composite_members;
     use obzenflow_core::event::payloads::execution_payload::RetryStopReason;
@@ -268,19 +268,17 @@ fn composite_member_retries_sum_into_unit() {
             .insert(surface.clone(), counts);
     }
 
+    let digest = ControlUnit::new(ControlUnitOwner::Composite("digest".into()), chat);
     assert_eq!(
-        store.retry_by_unit(&store.control_counts_by_unit()),
+        store.retry_by_stage(),
         HashMap::from([
+            ((digest.clone(), map), retry(2, gave_up, 500)),
+            ((digest, reduce), retry(1, RetryCallOutcome::Succeeded, 250)),
             (
-                ControlUnit::new(ControlUnitOwner::Composite("digest".into()), chat.clone()),
-                RetryAccounting {
-                    scheduled_total: 3,
-                    calls_by_outcome: [(RetryCallOutcome::Succeeded, 1), (gave_up, 1)].into(),
-                    backoff_ms_total: 750,
-                },
-            ),
-            (
-                ControlUnit::new(ControlUnitOwner::Stage(other), payment),
+                (
+                    ControlUnit::new(ControlUnitOwner::Stage(other), payment),
+                    other
+                ),
                 retry(1, RetryCallOutcome::Succeeded, 250)
             ),
         ])

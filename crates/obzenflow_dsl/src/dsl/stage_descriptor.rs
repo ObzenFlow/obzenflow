@@ -2871,42 +2871,53 @@ mod tests {
             std::num::NonZeroU64::MIN,
         );
         crate::dsl::port_rows::port_rows(&descriptor)
+            .expect("the rows of the stage")
             .into_iter()
             .map(|row| row.info)
             .collect()
+    }
+
+    fn model_address(endpoint: &str) -> Option<obzenflow_topology::SystemAddress> {
+        Some(obzenflow_topology::SystemAddress::Model {
+            endpoint: obzenflow_topology::AddressPart::try_from(endpoint).unwrap(),
+            model: obzenflow_topology::AddressPart::try_from("llama3.1:8b").unwrap(),
+        })
     }
 
     #[test]
     fn ai_row_returns_model_address() {
         let rows = model_rows(model_declaration("lab"));
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].port, "ChatModel");
+        assert_eq!(rows[0].port.as_str(), "ChatModel");
         assert_eq!(
-            rows[0].system,
+            rows[0].system.as_str(),
             "obzenflow_dsl::dsl::stage_descriptor::tests::LabModel"
         );
-        assert_eq!(
-            rows[0].address,
-            Some(obzenflow_topology::SystemAddress::Model {
-                endpoint: "lab".into(),
-                model: "llama3.1:8b".into(),
-            })
-        );
+        assert_eq!(rows[0].address, model_address("lab"));
     }
 
     #[test]
     fn ai_row_request_records_reply() {
         let rows = model_rows(model_declaration("ollama"));
-        let request = &rows[0].requests[0];
-        assert_eq!(request.effect_type, "obzenflow.ai.chat_completion");
-        assert_eq!(request.method.as_deref(), Some("chat"));
+        let obzenflow_topology::PortRelationInfo::Asks { requests, .. } = &rows[0].relation else {
+            panic!("an AI row asks its model");
+        };
+        let request = &requests[0];
+        assert_eq!(request.effect_type.as_str(), "obzenflow.ai.chat_completion");
+        assert_eq!(
+            request
+                .method
+                .as_ref()
+                .map(obzenflow_topology::MethodName::as_str),
+            Some("chat")
+        );
         assert_eq!(
             request.guarantee,
-            Some(obzenflow_topology::RequestGuarantee::AtLeastOnce)
+            obzenflow_topology::RequestGuarantee::AtLeastOnce
         );
         assert_eq!(
             request.outcome,
-            Some(obzenflow_topology::RequestOutcome::RecordedReply)
+            obzenflow_topology::RequestOutcome::RecordedReply
         );
     }
 
@@ -2915,13 +2926,7 @@ mod tests {
         let kept = model_declaration("lab");
         let rows = model_rows(model_declaration("ollama").with_kept([&kept]));
         assert_eq!(rows.len(), 1);
-        assert_eq!(
-            rows[0].address,
-            Some(obzenflow_topology::SystemAddress::Model {
-                endpoint: "ollama".into(),
-                model: "llama3.1:8b".into(),
-            })
-        );
+        assert_eq!(rows[0].address, model_address("ollama"));
     }
 
     #[test]

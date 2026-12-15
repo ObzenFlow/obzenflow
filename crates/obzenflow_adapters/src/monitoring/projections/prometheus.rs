@@ -2651,8 +2651,8 @@ fn render_retry_metrics(output: &mut String, snapshot: &AppMetricsSnapshot) -> s
     let mut units: Vec<_> = snapshot
         .retry_metrics
         .iter()
-        .filter_map(|(unit, retry)| {
-            format_unit_labels(unit, snapshot).map(|labels| (labels, retry))
+        .filter_map(|((unit, stage), retry)| {
+            format_retry_labels(unit, stage, snapshot).map(|labels| (labels, retry))
         })
         .collect();
     if units.is_empty() {
@@ -2740,6 +2740,24 @@ fn format_unit_labels(unit: &ControlUnit, snapshot: &AppMetricsSnapshot) -> Opti
         unit.surface.label(),
         escape_label(unit.surface.effect_type_label()),
     ))
+}
+
+fn format_retry_labels(
+    unit: &ControlUnit,
+    stage: &StageId,
+    snapshot: &AppMetricsSnapshot,
+) -> Option<String> {
+    let labels = format_unit_labels(unit, snapshot)?;
+    match &unit.owner {
+        ControlUnitOwner::Stage(_) => Some(labels),
+        ControlUnitOwner::Composite(_) => {
+            let member = snapshot.stage_metadata.get(stage)?;
+            Some(format!(
+                "{labels},member=\"{}\"",
+                escape_label(&member.name)
+            ))
+        }
+    }
 }
 
 fn format_composite_unit_labels(composite: &StageKey, metadata: &StageMetadata) -> String {
@@ -2934,12 +2952,15 @@ mod tests {
             },
         );
         snapshot.retry_metrics.insert(
-            ControlUnit::new(
-                ControlUnitOwner::Stage(stage_id),
-                ControlSurface::of_call(
-                    obzenflow_core::event::context::StageType::Transform,
-                    &"payment.authorize".into(),
+            (
+                ControlUnit::new(
+                    ControlUnitOwner::Stage(stage_id),
+                    ControlSurface::of_call(
+                        obzenflow_core::event::context::StageType::Transform,
+                        &"payment.authorize".into(),
+                    ),
                 ),
+                stage_id,
             ),
             retry,
         );
@@ -3004,12 +3025,15 @@ mod tests {
         );
         for (effect_type, scheduled_total) in [("notify.email", 3), ("notify.sms", 2)] {
             snapshot.retry_metrics.insert(
-                ControlUnit::new(
-                    ControlUnitOwner::Stage(stage_id),
-                    ControlSurface::of_call(
-                        obzenflow_core::event::context::StageType::Transform,
-                        &effect_type.into(),
+                (
+                    ControlUnit::new(
+                        ControlUnitOwner::Stage(stage_id),
+                        ControlSurface::of_call(
+                            obzenflow_core::event::context::StageType::Transform,
+                            &effect_type.into(),
+                        ),
                     ),
+                    stage_id,
                 ),
                 obzenflow_core::event::provenance::RetryAccounting {
                     scheduled_total,
@@ -3099,40 +3123,51 @@ mod tests {
     }
 
     #[test]
-    fn composite_member_retries_render_one_series() {
+    fn composite_member_retries_render_member_label() {
         let mut snapshot = AppMetricsSnapshot::default();
-        snapshot.stage_metadata.insert(
-            StageId::new(),
-            StageMetadata {
-                name: "digest__map".to_string(),
-                flow_name: "hn_ai_digest_demo".to_string(),
-                stage_type: obzenflow_core::event::context::StageType::Transform,
-                reference_mode: None,
-                flow_id: None,
-            },
-        );
-        snapshot.retry_metrics.insert(
-            ControlUnit::new(
-                ControlUnitOwner::Composite("digest".into()),
-                ControlSurface::of_call(
-                    obzenflow_core::event::context::StageType::Transform,
-                    &"obzenflow.ai.chat_completion".into(),
-                ),
+        let unit = ControlUnit::new(
+            ControlUnitOwner::Composite("digest".into()),
+            ControlSurface::of_call(
+                obzenflow_core::event::context::StageType::Transform,
+                &"obzenflow.ai.chat_completion".into(),
             ),
-            Default::default(),
         );
+        for name in ["digest__map", "digest__reduce"] {
+            let stage_id = StageId::new();
+            snapshot.stage_metadata.insert(
+                stage_id,
+                StageMetadata {
+                    name: name.to_string(),
+                    flow_name: "hn_ai_digest_demo".to_string(),
+                    stage_type: obzenflow_core::event::context::StageType::Transform,
+                    reference_mode: None,
+                    flow_id: None,
+                },
+            );
+            snapshot
+                .retry_metrics
+                .insert((unit.clone(), stage_id), Default::default());
+        }
         let view = MetricsReadView {
             app: Some(std::sync::Arc::new(snapshot)),
             ..Default::default()
         };
         let output = PrometheusProjection::new().render(&view).unwrap();
-        assert_eq!(
-            retry_series(&output),
-            zero_retry_series(
-                "flow=\"hn_ai_digest_demo\",stage=\"digest\",surface=\"effect\",\
-                 effect_type=\"obzenflow.ai.chat_completion\""
-            )
+        let mut expected = zero_retry_series(
+            "flow=\"hn_ai_digest_demo\",stage=\"digest\",surface=\"effect\",\
+             effect_type=\"obzenflow.ai.chat_completion\",member=\"digest__map\"",
         );
+        expected.extend(zero_retry_series(
+            "flow=\"hn_ai_digest_demo\",stage=\"digest\",surface=\"effect\",\
+             effect_type=\"obzenflow.ai.chat_completion\",member=\"digest__reduce\"",
+        ));
+        let families = [
+            "obzenflow_retry_scheduled",
+            "obzenflow_retry_calls",
+            "obzenflow_retry_backoff",
+        ];
+        expected.sort_by_key(|line| families.iter().position(|family| line.starts_with(family)));
+        assert_eq!(retry_series(&output), expected);
     }
 
     #[test]

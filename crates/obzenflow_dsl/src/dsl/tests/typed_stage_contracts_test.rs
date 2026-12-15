@@ -618,7 +618,7 @@ mod tests {
 
     #[test]
     fn source_row_each_family_names_port() {
-        use obzenflow_topology::PortRelation;
+        use obzenflow_topology::{PortRelation, PortRelationInfo};
         let sync_exact = SyncExactSource;
         let async_exact = AsyncExactSource;
         let in_process = InProcessSource;
@@ -647,6 +647,7 @@ mod tests {
             .iter()
             .map(|descriptor| {
                 crate::dsl::port_rows::port_rows(descriptor.as_ref())
+                    .expect("the rows of the stage")
                     .into_iter()
                     .map(|row| row.info)
                     .collect::<Vec<_>>()
@@ -654,13 +655,16 @@ mod tests {
             .collect();
         for row in &rows {
             assert_eq!(row.len(), 1);
-            assert_eq!(row[0].requests.len(), 1);
-            assert_eq!(row[0].requests[0].guarantee, None);
-            assert_eq!(row[0].requests[0].outcome, None);
+            let requests = match &row[0].relation {
+                PortRelationInfo::Reads { requests } => requests.len(),
+                PortRelationInfo::Receives { requests } => requests.len(),
+                relation => panic!("a source row reads or receives, not {}", relation.kind()),
+            };
+            assert_eq!(requests, 1);
         }
         assert_eq!(
             rows.iter()
-                .map(|row| (row[0].relation, row[0].port.as_str()))
+                .map(|row| (row[0].relation.kind(), row[0].port.as_str()))
                 .collect::<Vec<_>>(),
             [
                 (PortRelation::Reads, "ExactInput"),
@@ -678,10 +682,10 @@ mod tests {
     fn push_source_row_returns_receiver_type() {
         let live = live_input::<InputEvent>();
         let descriptor = crate::source!(name: "live", InputEvent => live);
-        let rows = crate::dsl::port_rows::port_rows(descriptor.as_ref());
-        assert_eq!(rows[0].info.port, "Events");
+        let rows = crate::dsl::port_rows::port_rows(descriptor.as_ref()).expect("the rows");
+        assert_eq!(rows[0].info.port.as_str(), "Events");
         assert_eq!(
-            rows[0].info.system,
+            rows[0].info.system.as_str(),
             "obzenflow_runtime::events::channel::SourceReceiver"
         );
     }
@@ -690,15 +694,14 @@ mod tests {
     fn push_source_row_lists_event_type() {
         let live = live_input::<InputEvent>();
         let descriptor = crate::source!(name: "live", InputEvent => live);
-        let rows = crate::dsl::port_rows::port_rows(descriptor.as_ref());
+        let rows = crate::dsl::port_rows::port_rows(descriptor.as_ref()).expect("the rows");
         assert_eq!(
-            rows[0].info.requests,
-            vec![obzenflow_topology::PortRequest {
-                effect_type: "test.input".into(),
-                method: None,
-                guarantee: None,
-                outcome: None,
-            }]
+            rows[0].info.relation,
+            obzenflow_topology::PortRelationInfo::Receives {
+                requests: vec![obzenflow_topology::ReceiveRequest {
+                    event_type: obzenflow_topology::EventType::try_from("test.input").unwrap(),
+                }],
+            }
         );
     }
 
@@ -708,21 +711,20 @@ mod tests {
             value: "first".into(),
         }]);
         let descriptor = crate::source!(name: "values", InputEvent => values);
-        let rows = crate::dsl::port_rows::port_rows(descriptor.as_ref());
-        assert_eq!(
-            rows[0].info.relation,
-            obzenflow_topology::PortRelation::Reads
-        );
-        assert_eq!(rows[0].info.port, "ValueFeed");
+        let rows = crate::dsl::port_rows::port_rows(descriptor.as_ref()).expect("the rows");
+        assert_eq!(rows[0].info.port.as_str(), "ValueFeed");
         assert_eq!(rows[0].info.address, None);
         assert_eq!(
-            rows[0].info.requests,
-            vec![obzenflow_topology::PortRequest {
-                effect_type: "obzenflow.in_memory.values_read".into(),
-                method: Some("read".into()),
-                guarantee: None,
-                outcome: None,
-            }]
+            rows[0].info.relation,
+            obzenflow_topology::PortRelationInfo::Reads {
+                requests: vec![obzenflow_topology::ReadRequest {
+                    effect_type: obzenflow_topology::EffectType::try_from(
+                        "obzenflow.in_memory.values_read"
+                    )
+                    .unwrap(),
+                    method: Some(obzenflow_topology::MethodName::try_from("read").unwrap()),
+                }],
+            }
         );
     }
 

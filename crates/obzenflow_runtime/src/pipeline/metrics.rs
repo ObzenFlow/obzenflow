@@ -97,15 +97,14 @@ pub(crate) fn control_units(
                 | MiddlewareOperation::Join
                 | MiddlewareOperation::Lifecycle => continue,
             };
-            let family = match attachment.family() {
-                MiddlewareFamily::CircuitBreaker => &mut units.breakers,
-                MiddlewareFamily::RateLimiter => &mut units.limiters,
-                MiddlewareFamily::Retry => &mut units.retries,
+            let unit = ControlUnit::new(owner.clone(), surface);
+            match attachment.family() {
+                MiddlewareFamily::CircuitBreaker => units.breakers.insert(unit.clone()),
+                MiddlewareFamily::RateLimiter => units.limiters.insert(unit.clone()),
+                MiddlewareFamily::Retry => units.retries.insert((unit.clone(), stage)),
                 _ => continue,
             };
-            let unit = ControlUnit::new(owner.clone(), surface);
-            callers.entry(unit.clone()).or_default().insert(stage);
-            family.insert(unit);
+            callers.entry(unit).or_default().insert(stage);
         }
     }
     units.several_callers = callers

@@ -791,7 +791,7 @@ impl MetricsAggregatorResources {
 
         let control_counts = store.control_counts_by_unit();
         store.control.publish(&control_counts, &mut snapshot);
-        snapshot.retry_metrics = store.retry_by_unit(&control_counts);
+        snapshot.retry_metrics = store.retry_by_stage();
 
         // FLOWIP-086k: Backpressure metrics (registry snapshot, not event-derived).
         snapshot.backpressure_bypass_enabled =
@@ -948,22 +948,24 @@ impl MetricsStore {
         self.control.seed(units);
     }
 
+    fn control_owner(&self, stage: StageId) -> ControlUnitOwner {
+        self.composite_members
+            .get(&stage)
+            .map_or(ControlUnitOwner::Stage(stage), |composite| {
+                ControlUnitOwner::Composite(composite.clone())
+            })
+    }
+
     pub(crate) fn control_counts_by_unit(
         &self,
     ) -> HashMap<ControlUnit, super::control_fold::UnitCounts> {
         let mut units: HashMap<ControlUnit, super::control_fold::UnitCounts> = HashMap::new();
         for (stage, metrics) in &self.stage_metrics {
-            let owner = self
-                .composite_members
-                .get(stage)
-                .map_or(ControlUnitOwner::Stage(*stage), |composite| {
-                    ControlUnitOwner::Composite(composite.clone())
-                });
+            let owner = self.control_owner(*stage);
             for (surface, counts) in &metrics.control_by_unit {
                 let unit = units
                     .entry(ControlUnit::new(owner.clone(), surface.clone()))
                     .or_default();
-                unit.retry.add_counts(&counts.retry);
                 unit.circuit_breaker.add_counts(&counts.circuit_breaker);
                 unit.rate_limiter.add_counts(&counts.rate_limiter);
             }
@@ -971,17 +973,21 @@ impl MetricsStore {
         units
     }
 
-    pub(crate) fn retry_by_unit(
-        &self,
-        counts: &HashMap<ControlUnit, super::control_fold::UnitCounts>,
-    ) -> HashMap<ControlUnit, RetryAccounting> {
-        let mut retry: HashMap<ControlUnit, RetryAccounting> = counts
-            .iter()
-            .filter(|(_, counts)| !counts.retry.is_empty())
-            .map(|(unit, counts)| (unit.clone(), counts.retry.clone()))
-            .collect();
-        for unit in self.control.seeded_retries() {
-            retry.entry(unit.clone()).or_default();
+    pub(crate) fn retry_by_stage(&self) -> HashMap<(ControlUnit, StageId), RetryAccounting> {
+        let mut retry: HashMap<(ControlUnit, StageId), RetryAccounting> = HashMap::new();
+        for (stage, metrics) in &self.stage_metrics {
+            let owner = self.control_owner(*stage);
+            for (surface, counts) in &metrics.control_by_unit {
+                if !counts.retry.is_empty() {
+                    retry.insert(
+                        (ControlUnit::new(owner.clone(), surface.clone()), *stage),
+                        counts.retry.clone(),
+                    );
+                }
+            }
+        }
+        for seeded in self.control.seeded_retries() {
+            retry.entry(seeded.clone()).or_default();
         }
         retry
     }
