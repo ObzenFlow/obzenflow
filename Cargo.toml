@@ -233,9 +233,6 @@ test-support = [
     "obzenflow_infra/test-support",
 ]
 
-[patch.crates-io]
-obzenflow-topology = { path = "../obzenflow-topology" }
-
 [profile.dev]
 debug = 0
 
