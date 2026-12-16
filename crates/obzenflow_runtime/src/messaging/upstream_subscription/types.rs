@@ -20,9 +20,9 @@ use std::sync::Arc;
 
 use crate::pipeline::config::CycleGuardConfig;
 
-/// `CompositeEntrySpec` names the composite input whose activation a
-/// subscription stamps on each fact that it reads. The map that holds it is
-/// keyed by the physical upstream stage.
+/// `CompositeEntrySpec` holds the name of the composite input whose activation
+/// a subscription stamps on each fact that it reads. The map that holds it
+/// takes the physical upstream stage as its key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompositeEntrySpec {
     pub composite_id: CompositeId,

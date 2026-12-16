@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! The AI effects, the handler values `ai!` stages are built from, and the errors of a model.
+//! The `ai` module holds the AI effects, the handler values that `ai!` stages take, and the
+//! errors of a model.
 
 mod error_mapping;
 mod shapes;

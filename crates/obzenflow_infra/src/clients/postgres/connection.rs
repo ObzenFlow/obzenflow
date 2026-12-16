@@ -5,6 +5,8 @@
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use sqlx::ConnectOptions as _;
 use std::fmt;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 use url::Url;
@@ -104,17 +106,35 @@ impl PostgresConnection {
         self
     }
 
-    /// `PostgresConnection::table_address` gives the address of `schema.table` on the host, port
-    /// and database of this connection. When the URL names no database, PostgreSQL connects to
-    /// the database with the name of the user, and the address gives that name. The address
-    /// holds no password.
+    /// `PostgresConnection::table_address` returns the address of the table `schema.table` on the
+    /// server and the database of this connection. For a connection through a Unix socket, the
+    /// host is the path of the socket file. When the URL and `PGDATABASE` hold no database name,
+    /// PostgreSQL connects to the database that has the name of the user. The address then holds
+    /// that name. The address holds no password.
     pub fn table_address(
         &self,
         schema: impl Into<String>,
         table: impl Into<String>,
     ) -> obzenflow_runtime::systems::SystemAddress {
+        let port = self.options.get_port();
+        let host = self.options.get_host();
+        let socket = self
+            .options
+            .get_socket()
+            .map(PathBuf::as_path)
+            .or_else(|| host.starts_with('/').then_some(Path::new(host)));
+        let host = match socket {
+            Some(directory) => directory
+                .join(format!(".s.PGSQL.{port}"))
+                .display()
+                .to_string(),
+            None => host
+                .parse::<IpAddr>()
+                .map(|ip| SocketAddr::new(ip, port).to_string())
+                .unwrap_or_else(|_| format!("{host}:{port}")),
+        };
         obzenflow_runtime::systems::SystemAddress::Database {
-            host: format!("{}:{}", self.options.get_host(), self.options.get_port()),
+            host,
             database: self
                 .options
                 .get_database()
@@ -222,11 +242,48 @@ mod tests {
             PostgresTransport::ExternallyProtectedPlaintext,
         )
         .unwrap();
+        let database = std::env::var("PGDATABASE").unwrap_or_else(|_| "reports".into());
         assert_eq!(
             connection.table_address("public", "digests"),
             obzenflow_runtime::systems::SystemAddress::Database {
                 host: "localhost:6543".into(),
-                database: "reports".into(),
+                database,
+                schema: "public".into(),
+                table: "digests".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn table_address_socket_returns_socket_path() {
+        let connection = PostgresConnection::from_url(
+            "postgres://reports@%2Fvar%2Frun%2Fpostgresql:6543/ledger",
+            PostgresTransport::ExternallyProtectedPlaintext,
+        )
+        .unwrap();
+        assert_eq!(
+            connection.table_address("public", "digests"),
+            obzenflow_runtime::systems::SystemAddress::Database {
+                host: "/var/run/postgresql/.s.PGSQL.6543".into(),
+                database: "ledger".into(),
+                schema: "public".into(),
+                table: "digests".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn table_address_ipv6_host_returns_brackets() {
+        let connection = PostgresConnection::from_url(
+            "postgres://reports@localhost:6543/ledger?hostaddr=::1",
+            PostgresTransport::ExternallyProtectedPlaintext,
+        )
+        .unwrap();
+        assert_eq!(
+            connection.table_address("public", "digests"),
+            obzenflow_runtime::systems::SystemAddress::Database {
+                host: "[::1]:6543".into(),
+                database: "ledger".into(),
                 schema: "public".into(),
                 table: "digests".into(),
             }

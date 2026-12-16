@@ -357,8 +357,8 @@ pub struct ChatRequest {
 }
 
 impl ChatRequest {
-    /// `ChatRequest::target` gives the provider, the model and the binding fingerprint of the
-    /// request as a target.
+    /// `ChatRequest::target` returns the target of the request, with its provider, its model and
+    /// its binding fingerprint.
     pub fn target(&self) -> ChatTarget {
         ChatTarget {
             provider: self.provider.clone(),

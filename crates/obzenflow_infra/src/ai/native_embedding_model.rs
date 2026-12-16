@@ -234,8 +234,8 @@ impl NativeEmbeddingModel {
 }
 
 impl NativeEmbeddingModel {
-    /// `NativeEmbeddingModel::embed` sends one request to the provider one time, and gives the
-    /// provider's error when the call fails.
+    /// `NativeEmbeddingModel::embed` sends one request to the provider one time. It returns the
+    /// error of the provider when the call fails.
     pub async fn embed(
         &self,
         request: &EmbeddingRequest,

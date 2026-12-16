@@ -261,8 +261,9 @@ fn arc_forwarding(effects: &TokenStream, item: &ItemTrait) -> TokenStream {
 
 fn with_system_items(effects: &TokenStream, mut item: ItemTrait) -> ItemTrait {
     item.items.push(parse_quote! {
-        /// `acks` tells whether this system acknowledges each call that it gets. A system that
-        /// writes to the output of the process gets no answer, so it returns `Acks::None`.
+        /// `acks` returns `Acks::System` when this system acknowledges each call that it gets. A
+        /// system that writes to the output of the process gets no answer, so it returns
+        /// `Acks::None`.
         fn acks() -> #effects::Acks
         where
             Self: ::core::marker::Sized,
@@ -271,9 +272,9 @@ fn with_system_items(effects: &TokenStream, mut item: ItemTrait) -> ItemTrait {
         }
     });
     item.items.push(parse_quote! {
-        /// `address` tells where this system does its work, such as a file, a database table or a
-        /// server. The flow build reads the address when the flow binds the system with
-        /// `Port::to`. Studio shows the address under the name of the system.
+        /// `address` returns the place where this system does its work, such as a file, a
+        /// database table or a server. The flow build reads the address when the flow binds the
+        /// system with `Port::to`. Studio shows the address under the name of the system.
         fn address(&self) -> ::core::option::Option<#effects::SystemAddress> {
             ::core::option::Option::None
         }

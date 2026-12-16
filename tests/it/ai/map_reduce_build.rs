@@ -9,6 +9,7 @@ use obzenflow::ai::{
     self, AiOutcome, AiRole, ChatCompletion, ChatCompletionReply, ChatRequestSpec, Chunk, Partials,
     TriggeredMapReduce, Unkeyed,
 };
+use obzenflow::middleware::{circuit_breaker, retry};
 use obzenflow::stages::sinks::DiscardSink;
 use obzenflow::stages::sources::ValuesSource;
 use obzenflow_core::TypedPayload;
@@ -19,6 +20,7 @@ use obzenflow_runtime::effects::EffectError;
 use obzenflow_runtime::stages::common::handler_error::HandlerError;
 use obzenflow_runtime::stages::common::handlers::{JoinReferenceView, TypedJoinHandler};
 use obzenflow_runtime::systems::Port;
+use obzenflow_topology::{MiddlewareFamily, MiddlewareOperation, PortRelationInfo};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 
@@ -449,6 +451,8 @@ async fn infer_map_and_map_reduce_lower_to_one_two_and_four_members() {
         let items = ValuesSource::new(Vec::<BuildOnlyItem>::new());
         let brief = ai::infer(TagOne);
         let tag = ai::map(SumMap).chunks(2);
+        let tag_breaker = circuit_breaker().consecutive_failures(3);
+        let tag_retry = retry();
         let digest = digest();
         let briefs = DiscardSink::<BuildOnlyPartial>::new();
         let tags = DiscardSink::<BuildOnlyPartial>::new();
@@ -460,7 +464,7 @@ async fn infer_map_and_map_reduce_lower_to_one_two_and_four_members() {
             stages: {
                 items = source!(BuildOnlyItem => items);
                 brief = ai!(BuildOnlyItem -> BuildOnlyPartial => brief);
-                tag = ai!(BuildOnlyItem -> BuildOnlyPartial => tag);
+                tag = ai!(BuildOnlyItem -> BuildOnlyPartial with { tag_breaker, tag_retry } => tag);
                 digest = ai!(BuildOnlyItem -> BuildOnlyOut => digest);
                 briefs = sink!(BuildOnlyPartial => briefs);
                 tags = sink!(BuildOnlyPartial => tags);
@@ -518,6 +522,63 @@ async fn infer_map_and_map_reduce_lower_to_one_two_and_four_members() {
             "digest__collect",
             "digest__map",
             "digest__reduce"
+        ]
+    );
+
+    let tag = topology
+        .subgraphs()
+        .iter()
+        .find(|subgraph| subgraph.binding == "tag")
+        .expect("`tag` lowers to a composite");
+    assert_eq!(
+        (tag.kind.as_str(), tag.schema_version, tag.collapsible),
+        ("ai_map", 1, true)
+    );
+    assert_eq!(
+        (
+            names[&tag.entry_stage_ids[0]].as_str(),
+            names[&tag.exit_stage_ids[0]].as_str()
+        ),
+        ("tag__chunk", "tag__map")
+    );
+    let stage = |name: &str| {
+        topology
+            .stages()
+            .find(|stage| stage.name == name)
+            .unwrap_or_else(|| panic!("`{name}` is a stage"))
+    };
+    let attachments = |name: &str| {
+        stage(name)
+            .middleware
+            .iter()
+            .flat_map(|middleware| &middleware.attachments)
+            .map(|attachment| (attachment.family(), attachment.operation.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert!(stage("tag__chunk").ports.is_empty());
+    assert!(attachments("tag__chunk").is_empty());
+    let [row] = stage("tag__map").ports.as_slice() else {
+        panic!("`tag__map` has one port row");
+    };
+    let PortRelationInfo::Asks { requests, .. } = &row.relation else {
+        panic!("`tag__map` asks its model");
+    };
+    let [request] = requests.as_slice() else {
+        panic!("`tag__map` has one request");
+    };
+    let chat = "obzenflow.ai.chat_completion";
+    assert_eq!(
+        (row.port.as_str(), request.effect_type.as_str()),
+        ("ChatModel", chat)
+    );
+    let call = MiddlewareOperation::Effect {
+        effect_type: chat.to_string(),
+    };
+    assert_eq!(
+        attachments("tag__map"),
+        [
+            (MiddlewareFamily::Retry, call.clone()),
+            (MiddlewareFamily::CircuitBreaker, call)
         ]
     );
 }

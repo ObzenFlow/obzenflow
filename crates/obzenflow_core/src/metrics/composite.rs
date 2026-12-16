@@ -5,9 +5,10 @@
 //! Exact composite boundary metrics (FLOWIP-128a B3).
 //!
 //! A composite boundary is a named graph cut. Each physical edge of the
-//! topology names the input or output that it crosses, and each stage event
-//! carries exact counts of Data inputs and outputs. This module never guesses
-//! a boundary from members, stage names, payloads or display state.
+//! topology holds the name of the input or the output that it crosses. Each
+//! stage event holds exact counts of its Data inputs and outputs. The
+//! functions of this module take no boundary from members, stage names,
+//! payloads or display state.
 
 use crate::event::payloads::system_payload::{
     ContractName, ContractResultStatusLabel, SystemFeedRole,
@@ -95,8 +96,8 @@ pub trait BoundaryMetricsView {
     fn errors(&self, member: StageId) -> u64;
 }
 
-/// `CompositeBoundaryTraffic` counts the Data facts that cross one input or
-/// one output of a composite.
+/// `CompositeBoundaryTraffic` holds the count of the Data facts that cross one
+/// input or one output of a composite.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct CompositeBoundaryTraffic {

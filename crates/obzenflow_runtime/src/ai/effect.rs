@@ -37,9 +37,9 @@ impl AiResolverPort for dyn EmbeddingModelResolver {
     }
 }
 
-/// `AiEffect` is the call of a model port's method, which only an `ai!` stage performs. The
-/// configuration binds the port at the stage's point, or the run's archive gives it on
-/// reconstruction.
+/// `AiEffect` is the call of a model port's method, which only an `ai!` stage performs. The flow
+/// build binds the port from the configuration at the stage's point. On reconstruction, it binds
+/// the port from the model spec in the archive of the run.
 pub trait AiEffect:
     BoundEffect<
         OutcomeSemantics = RecordedReply,
@@ -61,8 +61,6 @@ pub trait AiEffect:
     /// build with no resolver for the port names it in its error.
     const FAMILY: &'static str;
 
-    /// `effect` gives the call of one prepared request through the port of the model that
-    /// `description` describes.
     #[doc(hidden)]
     fn effect(
         description: &Self::Description,
@@ -70,16 +68,12 @@ pub trait AiEffect:
         binding: EffectBindingUse<Self>,
     ) -> Result<Self, AiRequestError>;
 
-    /// `observation` gives the observation of one call before its reply, with its hashes, its
-    /// provider and model, and the estimate of its input.
     #[doc(hidden)]
     fn observation(
         description: &Self::Description,
         effect: &Self,
     ) -> Result<LlmObservability, AiRequestError>;
 
-    /// `reply` gives the reply of the role for one recorded outcome. `citing` holds the citation
-    /// numbers that the input of the call carries.
     #[doc(hidden)]
     fn reply(
         request: Self::Request,
@@ -88,7 +82,6 @@ pub trait AiEffect:
         citing: Option<Range<u64>>,
     ) -> Result<Self::Reply, EffectError>;
 
-    /// `bind` binds one configured, kept or recorded model.
     #[doc(hidden)]
     fn bind(source: AiModelSource<Self::Resolver>) -> Result<AiBinding<Self>, AiBindingError>;
 }
@@ -117,8 +110,6 @@ pub enum AiModelSource<R: ?Sized> {
     },
 }
 
-/// `AiBinding` is the port of one AI stage for one effect, with the description of its model
-/// and the spec that the run records.
 #[doc(hidden)]
 pub struct AiBinding<E: AiEffect> {
     pub declaration: EffectDeclaration,

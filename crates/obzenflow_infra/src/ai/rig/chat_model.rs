@@ -196,8 +196,8 @@ impl RigChatModel {
         &self.target.model
     }
 
-    /// `RigChatModel::chat` sends one request to the provider one time, and gives the
-    /// provider's error when the call fails.
+    /// `RigChatModel::chat` sends one request to the provider one time. It returns the error of
+    /// the provider when the call fails.
     pub async fn chat(&self, req: &ChatRequest) -> Result<ChatResponse, AiProviderError> {
         let format = req.response_format.as_ref();
         let additional_params = build_additional_params(&req.params, format);

@@ -89,7 +89,7 @@ use crate::stages::common::backpressure_activity_pulse::BackpressureActivityPuls
 use crate::stages::common::handler_error::StageFatal;
 use crate::stages::common::handlers::source::traits::SourceError;
 use crate::stages::common::handlers::source::SourceContinuation;
-use crate::stages::common::heartbeat::HeartbeatState;
+use crate::stages::common::heartbeat::{HeartbeatState, PolicyWait, PolicyWaitGuard};
 use crate::stages::common::supervision::backpressure_drain::{
     drain_one_pending_resolve, DrainAttempt, DrainRequest, PendingOutput,
 };
@@ -624,6 +624,8 @@ where
                 // and shutdown interrupt the wait directly. The chunk bound
                 // still applies; the anchored stall episode in
                 // `backpressure_stall` decides the stall on re-entry.
+                let credit = heartbeat_state
+                    .map(|state| PolicyWaitGuard::new(state.clone(), PolicyWait::Credit));
                 let wait_started = tokio::time::Instant::now();
                 let wake = crate::stages::common::control_strategies::WakeOn::Notify(waker);
                 let waited = tokio::select! {
@@ -642,6 +644,7 @@ where
                         Some(bound),
                     ) => wait_started.elapsed(),
                 };
+                drop(credit);
                 // The external-event arm returns early above, so this only
                 // runs on a real wait.
                 backpressure_writer.record_wait(waited);
@@ -1271,6 +1274,85 @@ mod tests {
                 .flat_map(|packet| &packet.records)
                 .any(|record| matches!(record, ObservationRecord::BackpressureActivity { .. })),
             "blocked wait offers a live backpressure sample"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn source_credit_wait_counts_backpressured() {
+        use crate::stages::common::supervision::backpressure_drain::{
+            PendingOutput, CONTROL_RESPONSIVENESS_CAP,
+        };
+        use obzenflow_core::event::observability::StageActivityKind;
+        if BackpressureWriter::is_bypass_enabled() {
+            return;
+        }
+
+        let mut builder = TopologyBuilder::new();
+        let s_top = builder.add_stage(Some("s".to_string()));
+        builder.add_stage(Some("d".to_string()));
+        let topology = builder.build_unchecked().expect("topology");
+        let s = StageId::from_topology_id(s_top);
+        let plan = BackpressurePlan::disabled().with_stage_enforced(
+            s,
+            NonZeroU64::new(1).expect("window"),
+            std::time::Duration::from_secs(30),
+        );
+        let registry = BackpressureRegistry::new(&topology, &plan);
+        let writer = registry.writer(s);
+        writer.reserve(1).expect("reserve").commit(1);
+
+        let data_journal: Arc<dyn Journal<ChainEvent>> = Arc::new(NoopJournal::new());
+        let error_journal: Arc<dyn Journal<ChainEvent>> = Arc::new(NoopJournal::new());
+        let instrumentation = Arc::new(StageInstrumentation::new());
+        let stage_flow_context = FlowContext {
+            flow_name: "flow".to_string(),
+            flow_id: "flow_id".to_string(),
+            stage_name: "s".to_string(),
+            stage_id: s,
+            stage_type: obzenflow_core::event::context::StageType::FiniteSource,
+        };
+        let heartbeat = HeartbeatState::new(Vec::new());
+        let (_sender, mut receiver, _watcher) = ChannelBuilder::<TestEvent, ()>::new()
+            .with_event_buffer(1)
+            .build(());
+        let mut pending_outputs = VecDeque::from([PendingOutput {
+            causal: crate::supervised_base::publication::capture(),
+            event: ChainEventFactory::data_event(
+                WriterId::from(s),
+                "test.event",
+                std::num::NonZeroU32::MIN,
+                serde_json::json!({"x": 1}),
+            ),
+            scope: obzenflow_core::MiddlewareExecutionScope::LiveHandler,
+        }]);
+
+        let directive = drain_pending_outputs_async(
+            SourceDrain {
+                pending_outputs: &mut pending_outputs,
+                stage_flow_context: &stage_flow_context,
+                stage_id: s,
+                heartbeat_state: Some(&heartbeat),
+                data_journal: &data_journal,
+                error_journal: &error_journal,
+                instrumentation: &instrumentation,
+                backpressure_writer: &writer,
+                backpressure_pulse: &mut BackpressureActivityPulse::new(),
+                backpressure_stall: &mut StallEpisode::default(),
+                output_contract: None,
+            },
+            &mut Vec::new(),
+            receiver.recv(),
+            || TestEvent::ChannelClosed,
+        )
+        .await
+        .expect("drain");
+
+        assert!(matches!(directive, Some(EventLoopDirective::Continue)));
+        assert_eq!(
+            heartbeat
+                .activity_seconds()
+                .get(StageActivityKind::Backpressured),
+            CONTROL_RESPONSIVENESS_CAP.as_secs_f64()
         );
     }
 }

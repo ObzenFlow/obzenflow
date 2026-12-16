@@ -240,8 +240,6 @@ impl EffectDeclaration {
         super::binding::validate_effect_type(self.effect_type)
     }
 
-    /// `with_kept` gives the declaration with the bindings of `kept` beside its own. A resume
-    /// keeps them for cursors with history, and a kept binding adds no port to the stage.
     #[doc(hidden)]
     pub fn with_kept<'a>(mut self, kept: impl IntoIterator<Item = &'a EffectDeclaration>) -> Self {
         self.recorded = kept

@@ -44,9 +44,9 @@ pub trait SystemConfig: Send + Sync + 'static {
     /// `resolve` builds the system for a live call.
     fn resolve(&self) -> Result<Self::System, EffectPortResolutionError>;
 
-    /// `SystemConfig::address` tells where the system does its work. The flow build reads the
-    /// address before the system exists, and Studio shows the address under the name of the
-    /// system. The provided method gives no address.
+    /// `SystemConfig::address` returns the place where the system does its work. The flow build
+    /// reads the address before the system exists, and Studio shows the address under the name
+    /// of the system. The provided method returns `None`.
     fn address(&self) -> Option<SystemAddress> {
         None
     }

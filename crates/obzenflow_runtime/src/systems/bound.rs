@@ -5,9 +5,9 @@
 use crate::effects::ports::SystemType;
 use std::path::PathBuf;
 
-/// `Acks` tells whether a system acknowledges each call that it gets. A system that writes
-/// to the output of the process gets no answer, so its port `impl` returns `Acks::None`
-/// from `acks`.
+/// `Acks` is `System` when a system acknowledges each call that it gets, and `None` when the
+/// system sends no acknowledgement. A system that writes to the output of the process gets no
+/// answer, so its port `impl` returns `Acks::None` from `acks`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Acks {
     #[default]
@@ -15,7 +15,7 @@ pub enum Acks {
     None,
 }
 
-/// `SystemAddress` tells where a system does its work. It is a file, a database table, a
+/// `SystemAddress` is the place where a system does its work. It is a file, a database table, a
 /// method and route of the run's web host, a server or a model at a configured endpoint. A
 /// `Route` is a method and a path, such as `POST /api/bank/tx/events`. A `Server` is the
 /// scheme, host and port of a server, such as `https://hacker-news.firebaseio.com`. The flow

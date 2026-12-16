@@ -8,10 +8,10 @@
 //! returns pure stage descriptors, so post-lowering code cannot name a
 //! composite. Expansion content is validated in `composition::finish`;
 //! this module validates cross-composite collisions and rewrites external
-//! edges through the inputs and outputs of each composite. An edge into a
-//! composite binds its input. An edge out of a composite resolves by the
-//! declared input type of the downstream stage, with the default output as the
-//! fallback. An ambiguous edge fails the build.
+//! edges through the inputs and outputs of each composite. Lowering binds each
+//! edge into a composite to its input. It resolves each edge out of a composite
+//! by the declared input type of the downstream stage, with the default output
+//! as the fallback. The build fails on an ambiguous edge.
 
 use crate::dsl::composition::{
     CompositeBuildContext, CompositeBuildError, CompositeExpansion, FlowMember, OutputResolveError,
@@ -53,8 +53,8 @@ pub struct TopologySubgraphSpec {
 
 /// `BoundaryEdgeBindingSpec` contains the composite output that an edge leaves
 /// and the composite input that the edge enters. Lowering sets them when it
-/// rewrites the edge to its physical member edge, and the topology records them
-/// on the edge.
+/// rewrites the edge to its physical member edge, and the flow build writes them
+/// on the edge of the topology.
 #[derive(Debug, Clone)]
 pub struct BoundaryEdgeBindingSpec {
     pub from_stage: String,
