@@ -22,7 +22,7 @@ use obzenflow_runtime::effects::{
 };
 use obzenflow_runtime::effects::{SinkBatchDefaults, SinkGroupSystem};
 use obzenflow_runtime::stages::common::handler_error::HandlerError;
-use obzenflow_runtime::systems::Port;
+use obzenflow_runtime::systems::{Port, SystemAddress, SystemConfig};
 use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -379,14 +379,25 @@ fn cell(value: Option<&Value>) -> std::borrow::Cow<'_, [u8]> {
     }
 }
 
-fn register_port(layout: CsvLayout) -> Port<dyn CsvRegisterPort> {
-    let layout = Arc::new(layout);
-    Port::deferred_grouped::<CsvRow, _, _>(move || {
-        Ok::<_, EffectPortResolutionError>(CsvRegister {
-            layout: Arc::clone(&layout),
+struct RegisterFile(Arc<CsvLayout>);
+
+impl SystemConfig for RegisterFile {
+    type System = CsvRegister;
+
+    fn resolve(&self) -> Result<CsvRegister, EffectPortResolutionError> {
+        Ok(CsvRegister {
+            layout: Arc::clone(&self.0),
             state: Arc::new(Mutex::new(RegisterState::Closed)),
         })
-    })
+    }
+
+    fn address(&self) -> Option<SystemAddress> {
+        Some(SystemAddress::File(self.0.path.clone()))
+    }
+}
+
+fn register_port(layout: CsvLayout) -> Port<dyn CsvRegisterPort> {
+    Port::deferred_grouped::<CsvRow, _>(RegisterFile(Arc::new(layout)))
 }
 
 fn poisoned_lock() -> EffectError {

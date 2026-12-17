@@ -37,6 +37,14 @@ stall_timeout_ms = 30000
 [runtime.backpressure.stages.authorize_payment]
 stall_timeout_ms = 120000
 
+# This window makes backpressure visible in Studio. At most four data records of validate_order
+# wait for authorize_payment to complete them. When four wait, validate_order holds its next data
+# record until authorize_payment completes one. validate_order has one journal, so invalid_orders
+# and cancelled_orders wait too. The other configurations of this example keep the window of 1000
+# on this edge.
+[runtime.backpressure.stages.validate_order.edges.authorize_payment]
+window = 4
+
 # These are the settings of the application. flow.rs reads them as `PaymentSettings` when it builds
 # the flow. `processor` selects the system behind the payment gateway port. The simulated processor
 # keeps its call log at `processor_calls`.

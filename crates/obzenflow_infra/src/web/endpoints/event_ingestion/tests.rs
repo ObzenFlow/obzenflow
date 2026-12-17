@@ -1633,3 +1633,18 @@ async fn a_hosted_rate_limiter_refuses_through_a_running_flow() {
     ));
     assert_eq!(source_rows(&handle, &slot).await.len(), 1);
 }
+
+#[tokio::test]
+async fn ingress_events_address_returns_route() {
+    let config = IngestionConfig {
+        base_path: "/api/bank/tx".to_string(),
+        ..IngestionConfig::default()
+    };
+    let (events, _state, _surface) = http_endpoint(config);
+    assert_eq!(
+        events.address(),
+        Some(obzenflow_runtime::systems::SystemAddress::Route(
+            "POST /api/bank/tx/events".to_string()
+        ))
+    );
+}

@@ -32,7 +32,8 @@ pub enum FiniteRead<Record, Next> {
 )]
 pub trait QueryRequest: Serialize + Clone + Send + Sync + 'static {
     const QUERY_TYPE: &'static str;
-    type Port: ?Sized + Send + Sync + 'static;
+    const METHOD: &'static str;
+    type Port: ?Sized + crate::systems::PortKind + Send + Sync + 'static;
     type Answer: Clone + Serialize + DeserializeOwned + Send + Sync + 'static;
     async fn query(
         &self,
@@ -151,7 +152,7 @@ impl<R: QueryRequest> Effect for QueryCall<R> {
 
 impl<P, R> crate::commands::AnswersEffect<QueryCall<R>> for crate::systems::Port<P>
 where
-    P: ?Sized + Send + Sync + 'static,
+    P: ?Sized + crate::systems::PortKind + Send + Sync + 'static,
     R: QueryRequest<Port = P>,
 {
     fn declaration(
@@ -168,6 +169,11 @@ where
         Ok(
             crate::effects::EffectDeclaration::for_binding::<QueryCall<R>>(
                 binding.declaration_binding(),
+            )
+            .through_port(
+                <P as crate::systems::PortKind>::NAME,
+                self.system(),
+                Some(R::METHOD),
             ),
         )
     }

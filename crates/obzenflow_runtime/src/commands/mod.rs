@@ -12,12 +12,11 @@ mod request;
 
 #[doc(hidden)]
 pub use command::{
-    assert_command, assert_handler_performs_no_ai_effect, assert_port_answer,
-    assert_stateful_handler_performs_no_ai_effect, effectful_stateful_effects,
-    effectful_transform_effects, AnswersEffect, DeclareEffects, EveryPortAnswers, FieldEffects,
-    FieldsEffects, FindPort, HandlerPerformableEffects, JoinMembers, MarkPortUsed, NarrowedPort,
-    PortAfter, PortAnswer, PortAnswersAnEffect, PortEffects, PortFound, PortList, PortMark,
-    PortReply, PortServesRequest, StageEffectsError, Unused, Used, WholePort,
+    assert_command, assert_port_answer, effectful_stateful_effects, effectful_transform_effects,
+    AnswersEffect, DeclareEffects, EveryPortAnswers, FieldEffects, FieldsEffects, FindPort,
+    JoinMembers, MarkPortUsed, NarrowedPort, PortAfter, PortAnswer, PortAnswersAnEffect,
+    PortEffects, PortFound, PortList, PortMark, PortReply, PortServesRequest, StageEffectsError,
+    Unused, Used, WholePort,
 };
 pub use command::{Command, StagePort};
 #[doc(hidden)]

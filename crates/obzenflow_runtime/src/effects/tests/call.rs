@@ -56,6 +56,7 @@ struct LedgerWrite {
 #[async_trait]
 impl CallRequest for LedgerWrite {
     const EFFECT_TYPE: &'static str = "test.ledger_write";
+    const METHOD: &'static str = "write";
     type Guarantee = ExactlyOnceKeyed;
     type Port = dyn LedgerPort;
     type Outcome = LedgerWritten;
@@ -90,6 +91,7 @@ struct LedgerCheck {
 #[async_trait]
 impl CallRequest for LedgerCheck {
     const EFFECT_TYPE: &'static str = "test.ledger_check";
+    const METHOD: &'static str = "write";
     type Guarantee = ExactlyOnceIdempotent;
     type Port = dyn LedgerPort;
     type Outcome = LedgerWritten;
@@ -112,6 +114,7 @@ struct LedgerCharge {
 #[async_trait]
 impl CallRequest for LedgerCharge {
     const EFFECT_TYPE: &'static str = "test.ledger_charge";
+    const METHOD: &'static str = "write";
     type Guarantee = AtLeastOnce;
     type Port = dyn LedgerPort;
     type Outcome = LedgerWritten;
@@ -537,6 +540,7 @@ struct ScoreLike;
 #[async_trait]
 impl CallRequest for ScoreLike {
     const EFFECT_TYPE: &'static str = "aml.score_transaction";
+    const METHOD: &'static str = "write";
     type Guarantee = ExactlyOnceKeyed;
     type Port = dyn LedgerPort;
     type Outcome = LedgerWritten;

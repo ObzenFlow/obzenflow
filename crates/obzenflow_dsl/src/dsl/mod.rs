@@ -130,6 +130,7 @@ pub mod error;
 #[doc(hidden)]
 pub mod flow_builder;
 mod flow_definition;
+mod port_rows;
 pub mod stage_descriptor;
 mod stage_macros;
 mod then_live;

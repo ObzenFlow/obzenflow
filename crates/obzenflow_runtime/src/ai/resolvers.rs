@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-use obzenflow_core::ai::{ChatModelResolver, EmbeddingModelResolver};
+use super::{ChatModelResolver, EmbeddingModelResolver};
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::fmt;

@@ -6,11 +6,10 @@ use obzenflow_core::event::observability::{CircuitBreakerMeasurements, RateLimit
 use obzenflow_core::event::payloads::execution_payload::{
     CircuitBreakerHealthClassification, CircuitState, RateLimiterMode,
 };
-use obzenflow_core::event::provenance::{
-    CircuitBreakerAccounting, RateLimiterAccounting, RetryAccounting,
-};
+use obzenflow_core::event::provenance::{CircuitBreakerAccounting, RateLimiterAccounting};
 use obzenflow_core::event::CausalCoordinate;
 use obzenflow_core::metrics::{AppMetricsSnapshot, ControlUnit};
+use obzenflow_core::StageId;
 use std::collections::{BTreeSet, HashMap};
 
 #[derive(Debug, Clone, Copy)]
@@ -35,13 +34,12 @@ impl<S> ObservedState<S> {
 pub(crate) struct SeededUnits {
     pub breakers: BTreeSet<ControlUnit>,
     pub limiters: BTreeSet<ControlUnit>,
-    pub retries: BTreeSet<ControlUnit>,
+    pub retries: BTreeSet<(ControlUnit, StageId)>,
     pub several_callers: BTreeSet<ControlUnit>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct UnitCounts {
-    pub retry: RetryAccounting,
     pub circuit_breaker: CircuitBreakerAccounting,
     pub rate_limiter: RateLimiterAccounting,
 }
@@ -110,7 +108,7 @@ impl ControlFold {
         self.seeded = units;
     }
 
-    pub(crate) fn seeded_retries(&self) -> &BTreeSet<ControlUnit> {
+    pub(crate) fn seeded_retries(&self) -> &BTreeSet<(ControlUnit, StageId)> {
         &self.seeded.retries
     }
 

@@ -767,14 +767,14 @@ impl EffectsCore {
         self.project_bound_effect::<E>()
     }
 
-    pub(crate) fn configured_effect_for_next_cursor<E, R>(
+    pub(crate) fn effect_for_next_cursor<E, R>(
         &mut self,
-        mut build: impl FnMut(EffectBindingUse<E>) -> Result<E, R>,
-    ) -> Result<Result<E, R>, EffectError>
+        mut build: impl FnMut(usize, EffectBindingUse<E>) -> Result<E, R>,
+    ) -> Result<Result<(usize, E), R>, EffectError>
     where
-        E: ConfiguredEffect,
+        E: BoundEffect,
     {
-        let configured = self.project_bound_effect::<E>()?;
+        let current = self.project_bound_effect::<E>()?;
         let declaration = self.ctx.effect_declaration(E::EFFECT_TYPE)?;
         let recorded = match self.ctx.stage.effect_history.as_ref() {
             Some(history) if declaration.has_recorded_bindings() => history
@@ -783,13 +783,13 @@ impl EffectsCore {
             _ => None,
         };
         let Some(recorded) = recorded else {
-            return Ok(build(configured));
+            return Ok(build(0, current).map(|effect| (0, effect)));
         };
-        for binding in declaration.bindings() {
+        for (position, binding) in declaration.bindings().enumerate() {
             let Some(candidate) = binding.typed_projection::<E>() else {
                 continue;
             };
-            let effect = match build(candidate) {
+            let effect = match build(position, candidate) {
                 Ok(effect) => effect,
                 Err(error) => return Ok(Err(error)),
             };
@@ -801,10 +801,10 @@ impl EffectsCore {
                 binding.identity(),
             )?;
             if descriptor_hash(&descriptor)? == recorded {
-                return Ok(Ok(effect));
+                return Ok(Ok((position, effect)));
             }
         }
-        Ok(build(configured))
+        Ok(build(0, current).map(|effect| (0, effect)))
     }
 
     fn project_bound_effect<E: BoundEffect>(&mut self) -> Result<EffectBindingUse<E>, EffectError> {

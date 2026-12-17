@@ -418,44 +418,14 @@ where
 }
 
 #[doc(hidden)]
-#[diagnostic::on_unimplemented(
-    message = "an effectful handler cannot perform an AI effect",
-    label = "this handler's allowed effects include an AI effect",
-    note = "`ai!` performs AI effects with the model from the [ai.*] configuration"
-)]
-pub trait HandlerPerformableEffects {}
-
-impl HandlerPerformableEffects for EmptySet {}
-
-impl<N, Rest> HandlerPerformableEffects for WithMember<N, Rest>
-where
-    N: EffectName,
-    N::Effect: NamedEffect,
-    Rest: HandlerPerformableEffects,
-{
-}
-
-#[doc(hidden)]
-pub fn assert_handler_performs_no_ai_effect<H>(_: &H)
-where
-    H: EffectfulTransformHandler,
-    <H::AllowedEffects as EffectSet>::Members: HandlerPerformableEffects,
-{
-}
-
-#[doc(hidden)]
-pub fn assert_stateful_handler_performs_no_ai_effect<H>(_: &H)
-where
-    H: EffectfulStatefulHandler,
-    <H::AllowedEffects as EffectSet>::Members: HandlerPerformableEffects,
-{
-}
-
-#[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StageEffectsError(EffectBindingBuildError);
 
 impl StageEffectsError {
+    pub(crate) fn into_build_error(self) -> EffectBindingBuildError {
+        self.0
+    }
+
     pub fn for_stage(&self, stage: &str) -> String {
         format!(
             "Effectful stage '{stage}' cannot register its system: {}",
@@ -478,7 +448,7 @@ pub trait AnswersEffect<E: Effect> {
 
 impl<P, R> AnswersEffect<Call<R>> for Port<P>
 where
-    P: ?Sized + PortEffects + Send + Sync + 'static,
+    P: ?Sized + PortEffects + crate::systems::PortKind + Send + Sync + 'static,
     R: CallRequest<Port = P>,
 {
     fn declaration(&self) -> Result<EffectDeclaration, StageEffectsError> {
@@ -490,9 +460,13 @@ where
         )
         .bind_system(call_port_slot::<R>(), &self.port)?
         .finish()?;
-        Ok(EffectDeclaration::for_binding::<Call<R>>(
-            binding.declaration_binding(),
-        ))
+        Ok(
+            EffectDeclaration::for_binding::<Call<R>>(binding.declaration_binding()).through_port(
+                <P as crate::systems::PortKind>::NAME,
+                self.system(),
+                Some(R::METHOD),
+            ),
+        )
     }
 }
 

@@ -3,7 +3,7 @@
 // https://obzenflow.dev
 
 use super::unavailable::{integrity_failure, unavailable_or_integrity};
-use super::{AiEffect, AiRole};
+use super::{AiEffect, AiRequestError, AiRole};
 use crate::effects::{
     AllowedEffectsAllowEffect, Command, DeclaredEffectSet, EffectOutcomeFitsOutput, EffectSet,
     Effects, StageCompletion,
@@ -26,9 +26,7 @@ use std::marker::PhantomData;
 use std::ops::Range;
 use std::sync::Arc;
 
-const INFER_LABEL: &str = "ai.infer";
-const MAP_LABEL: &str = "ai.map";
-const REDUCE_LABEL: &str = "ai.reduce";
+type Models<E> = Arc<[<E as AiEffect>::Description]>;
 
 enum CallFailure {
     Request(String),
@@ -37,7 +35,7 @@ enum CallFailure {
 
 async fn call<E, Output, Allowed, At>(
     fx: &mut Effects<Output, Allowed>,
-    label: &'static str,
+    models: &[E::Description],
     request: &E::Request,
     citing: Option<Range<u64>>,
 ) -> Result<AiOutcome<E::Reply>, CallFailure>
@@ -48,14 +46,26 @@ where
     Output: Outcome,
     Allowed: EffectSet,
 {
-    let effect = fx
-        .configured_effect_for_next_cursor::<E, At, _>(|binding| {
-            E::effect(label, request, citing.clone(), binding)
+    let (position, effect) = fx
+        .effect_for_next_cursor::<E, At, _>(|position, binding| {
+            let description = models.get(position).ok_or_else(|| {
+                AiRequestError(format!("the stage has no model at port {position}"))
+            })?;
+            E::effect(description, request, binding)
         })
         .map_err(|error| CallFailure::Integrity(integrity_failure(error)))?
         .map_err(|error| CallFailure::Request(error.to_string()))?;
-    match fx.perform::<E, At, SubsetProofEnd>(effect).await {
-        Ok(outcome) => Ok(AiOutcome::Replied(E::reply(request.clone(), outcome))),
+    let observation = models
+        .get(position)
+        .ok_or_else(|| AiRequestError(format!("the stage has no model at port {position}")))
+        .and_then(|description| E::observation(description, &effect))
+        .map_err(|error| CallFailure::Request(error.to_string()))?;
+    let reply = match fx.perform::<E, At, SubsetProofEnd>(effect).await {
+        Ok(outcome) => E::reply(request.clone(), observation, outcome, citing),
+        Err(error) => Err(error),
+    };
+    match reply {
+        Ok(reply) => Ok(AiOutcome::Replied(reply)),
         Err(error) => unavailable_or_integrity(error)
             .map(AiOutcome::Unavailable)
             .map_err(CallFailure::Integrity),
@@ -87,8 +97,9 @@ fn interpret_failure(
 type RoleEffect<E> = DeclaredEffectSet<WithMember<E, EmptySet>>;
 
 #[doc(hidden)]
-pub struct AiInferHandler<R, In> {
+pub struct AiInferHandler<R: AiRole<In>, In> {
     role: Arc<R>,
+    models: Models<R::Effect>,
     _input: PhantomData<fn() -> In>,
 }
 
@@ -99,22 +110,23 @@ impl<R: AiRole<In>, In> Command for AiInferHandler<R, In> {
     fn ports(&self) -> Self::Ports {}
 }
 
-impl<R, In> AiInferHandler<R, In> {
-    pub fn new(role: Arc<R>) -> Self {
+impl<R: AiRole<In>, In> AiInferHandler<R, In> {
+    pub fn new(role: Arc<R>, models: Models<R::Effect>) -> Self {
         Self {
             role,
+            models,
             _input: PhantomData,
         }
     }
 }
 
-impl<R, In> Clone for AiInferHandler<R, In> {
+impl<R: AiRole<In>, In> Clone for AiInferHandler<R, In> {
     fn clone(&self) -> Self {
-        Self::new(Arc::clone(&self.role))
+        Self::new(Arc::clone(&self.role), Arc::clone(&self.models))
     }
 }
 
-impl<R, In> fmt::Debug for AiInferHandler<R, In> {
+impl<R: AiRole<In>, In> fmt::Debug for AiInferHandler<R, In> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("AiInferHandler")
@@ -138,7 +150,7 @@ where
         fx: &mut Effects<Self::Output, Self::AllowedEffects>,
     ) -> Result<StageCompletion<Self::Output>, HandlerError> {
         let request = self.role.prepare(&input)?;
-        let outcome = match call::<R::Effect, _, _, _>(fx, INFER_LABEL, &request, None).await {
+        let outcome = match call::<R::Effect, _, _, _>(fx, &self.models, &request, None).await {
             Ok(outcome) => outcome,
             Err(CallFailure::Request(message)) => return Err(HandlerError::Validation(message)),
             Err(CallFailure::Integrity(error)) => return Err(error),
@@ -158,8 +170,9 @@ fn chunk_of<T>(group: AiMapReduceMapInput<T>) -> Chunk<T> {
 }
 
 #[doc(hidden)]
-pub struct AiMapHandler<R, T> {
+pub struct AiMapHandler<R: AiRole<Chunk<T>>, T> {
     role: Arc<R>,
+    models: Models<R::Effect>,
     _items: PhantomData<fn() -> T>,
 }
 
@@ -170,22 +183,23 @@ impl<R: AiRole<Chunk<T>>, T> Command for AiMapHandler<R, T> {
     fn ports(&self) -> Self::Ports {}
 }
 
-impl<R, T> AiMapHandler<R, T> {
-    pub fn new(role: Arc<R>) -> Self {
+impl<R: AiRole<Chunk<T>>, T> AiMapHandler<R, T> {
+    pub fn new(role: Arc<R>, models: Models<R::Effect>) -> Self {
         Self {
             role,
+            models,
             _items: PhantomData,
         }
     }
 }
 
-impl<R, T> Clone for AiMapHandler<R, T> {
+impl<R: AiRole<Chunk<T>>, T> Clone for AiMapHandler<R, T> {
     fn clone(&self) -> Self {
-        Self::new(Arc::clone(&self.role))
+        Self::new(Arc::clone(&self.role), Arc::clone(&self.models))
     }
 }
 
-impl<R, T> fmt::Debug for AiMapHandler<R, T> {
+impl<R: AiRole<Chunk<T>>, T> fmt::Debug for AiMapHandler<R, T> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("AiMapHandler")
@@ -211,7 +225,7 @@ where
         let chunk = chunk_of(group);
         let request = self.role.prepare(&chunk)?;
         let numbers = Some(chunk.citation_numbers());
-        let outcome = match call::<R::Effect, _, _, _>(fx, MAP_LABEL, &request, numbers).await {
+        let outcome = match call::<R::Effect, _, _, _>(fx, &self.models, &request, numbers).await {
             Ok(outcome) => outcome,
             Err(CallFailure::Request(message)) => return Err(HandlerError::Validation(message)),
             Err(CallFailure::Integrity(error)) => return Err(error),
@@ -231,8 +245,9 @@ pub type AiMapPartialFacts<T, P> =
     obzenflow_core::outcome![AiMapReduceTaggedPartial<T, P> | AiMapReduceChunkFailed];
 
 #[doc(hidden)]
-pub struct AiPartialMapHandler<R, T> {
+pub struct AiPartialMapHandler<R: AiRole<Chunk<T>>, T> {
     role: Arc<R>,
+    models: Models<R::Effect>,
     _items: PhantomData<fn() -> T>,
 }
 
@@ -243,22 +258,23 @@ impl<R: AiRole<Chunk<T>>, T> Command for AiPartialMapHandler<R, T> {
     fn ports(&self) -> Self::Ports {}
 }
 
-impl<R, T> AiPartialMapHandler<R, T> {
-    pub fn new(role: Arc<R>) -> Self {
+impl<R: AiRole<Chunk<T>>, T> AiPartialMapHandler<R, T> {
+    pub fn new(role: Arc<R>, models: Models<R::Effect>) -> Self {
         Self {
             role,
+            models,
             _items: PhantomData,
         }
     }
 }
 
-impl<R, T> Clone for AiPartialMapHandler<R, T> {
+impl<R: AiRole<Chunk<T>>, T> Clone for AiPartialMapHandler<R, T> {
     fn clone(&self) -> Self {
-        Self::new(Arc::clone(&self.role))
+        Self::new(Arc::clone(&self.role), Arc::clone(&self.models))
     }
 }
 
-impl<R, T> fmt::Debug for AiPartialMapHandler<R, T> {
+impl<R: AiRole<Chunk<T>>, T> fmt::Debug for AiPartialMapHandler<R, T> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("AiPartialMapHandler")
@@ -301,7 +317,7 @@ where
             }
         };
         let numbers = Some(chunk.citation_numbers());
-        let outcome = match call::<R::Effect, _, _, _>(fx, MAP_LABEL, &request, numbers).await {
+        let outcome = match call::<R::Effect, _, _, _>(fx, &self.models, &request, numbers).await {
             Ok(outcome) => outcome,
             Err(CallFailure::Request(message)) => {
                 return fx
@@ -359,8 +375,9 @@ impl<O: Outcome> EffectfulOutcome for AiReduceFacts<O> where
 }
 
 #[doc(hidden)]
-pub struct AiReduceHandler<S, T, P> {
+pub struct AiReduceHandler<S: AiRole<Partials<T, P>>, T, P> {
     role: Arc<S>,
+    models: Models<S::Effect>,
     _types: PhantomData<fn() -> (T, P)>,
 }
 
@@ -371,22 +388,23 @@ impl<S: AiRole<Partials<T, P>>, T, P> Command for AiReduceHandler<S, T, P> {
     fn ports(&self) -> Self::Ports {}
 }
 
-impl<S, T, P> AiReduceHandler<S, T, P> {
-    pub fn new(role: Arc<S>) -> Self {
+impl<S: AiRole<Partials<T, P>>, T, P> AiReduceHandler<S, T, P> {
+    pub fn new(role: Arc<S>, models: Models<S::Effect>) -> Self {
         Self {
             role,
+            models,
             _types: PhantomData,
         }
     }
 }
 
-impl<S, T, P> Clone for AiReduceHandler<S, T, P> {
+impl<S: AiRole<Partials<T, P>>, T, P> Clone for AiReduceHandler<S, T, P> {
     fn clone(&self) -> Self {
-        Self::new(Arc::clone(&self.role))
+        Self::new(Arc::clone(&self.role), Arc::clone(&self.models))
     }
 }
 
-impl<S, T, P> fmt::Debug for AiReduceHandler<S, T, P> {
+impl<S: AiRole<Partials<T, P>>, T, P> fmt::Debug for AiReduceHandler<S, T, P> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("AiReduceHandler")
@@ -430,7 +448,7 @@ where
             }
         };
         let numbers = Some(partials.citation_numbers());
-        let outcome = match call::<S::Effect, _, _, _>(fx, REDUCE_LABEL, &request, numbers).await {
+        let outcome = match call::<S::Effect, _, _, _>(fx, &self.models, &request, numbers).await {
             Ok(outcome) => outcome,
             Err(CallFailure::Request(message)) => {
                 return fx

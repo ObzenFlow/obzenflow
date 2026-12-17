@@ -9,6 +9,7 @@ use obzenflow::ai::{
     self, AiOutcome, AiRole, ChatCompletion, ChatCompletionReply, ChatRequestSpec, Chunk, Partials,
     TriggeredMapReduce, Unkeyed,
 };
+use obzenflow::middleware::{circuit_breaker, retry};
 use obzenflow::stages::sinks::DiscardSink;
 use obzenflow::stages::sources::ValuesSource;
 use obzenflow_core::TypedPayload;
@@ -19,6 +20,7 @@ use obzenflow_runtime::effects::EffectError;
 use obzenflow_runtime::stages::common::handler_error::HandlerError;
 use obzenflow_runtime::stages::common::handlers::{JoinReferenceView, TypedJoinHandler};
 use obzenflow_runtime::systems::Port;
+use obzenflow_topology::{MiddlewareFamily, MiddlewareOperation, PortRelationInfo};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 
@@ -211,7 +213,7 @@ async fn a_rolling_trigger_reduces_once_per_k_chunks_and_the_remainder_at_end_of
 }
 
 #[tokio::test]
-async fn boundary_type_mismatch_diagnostic_names_composite_and_port() {
+async fn boundary_type_mismatch_names_output() {
     let result = FlowDefinition::materialize(|_| {
         let items = ValuesSource::new(Vec::<BuildOnlyItem>::new());
         let wrong = DiscardSink::<BuildOnlyItem>::new();
@@ -245,8 +247,8 @@ async fn boundary_type_mismatch_diagnostic_names_composite_and_port() {
         "error should name the member stage: {message}"
     );
     assert!(
-        message.contains("composite 'digest' boundary port 'out'"),
-        "error should name the composite and port: {message}"
+        message.contains("composite 'digest' output 'out'"),
+        "error should name the composite and its output: {message}"
     );
 }
 
@@ -293,7 +295,7 @@ impl TypedJoinHandler for LocalNoopJoin {
 }
 
 #[tokio::test]
-async fn join_reference_resolves_through_composite_boundary_port() {
+async fn join_reference_composite_input_resolves() {
     let result = FlowDefinition::materialize(|_| {
         let items = ValuesSource::new(Vec::<BuildOnlyItem>::new());
         let stream_handler = ValuesSource::new(Vec::<JoinStreamP>::new());
@@ -323,9 +325,7 @@ async fn join_reference_resolves_through_composite_boundary_port() {
     .await;
 
     result.unwrap_or_else(|err| {
-        panic!(
-            "a join referencing the ai! stage must resolve through its typed output port: {err:?}"
-        )
+        panic!("the join on the ai! stage did not resolve through its typed output: {err:?}")
     });
 }
 
@@ -393,15 +393,15 @@ async fn built_flow_serializes_canonical_boundary_payload_types_exactly_once() {
         .find(|subgraph| subgraph.subgraph_id == "ai_map_reduce:digest")
         .expect("digest subgraph");
     let input = digest
-        .boundary_ports
+        .inputs
         .iter()
-        .find(|port| port.name == "in")
-        .expect("input port");
+        .find(|input| input.name == "in")
+        .expect("input");
     let output = digest
-        .boundary_ports
+        .outputs
         .iter()
-        .find(|port| port.name == "out")
-        .expect("output port");
+        .find(|output| output.name == "out")
+        .expect("output");
 
     assert_eq!(
         input.payload_event_types,
@@ -451,6 +451,8 @@ async fn infer_map_and_map_reduce_lower_to_one_two_and_four_members() {
         let items = ValuesSource::new(Vec::<BuildOnlyItem>::new());
         let brief = ai::infer(TagOne);
         let tag = ai::map(SumMap).chunks(2);
+        let tag_breaker = circuit_breaker().consecutive_failures(3);
+        let tag_retry = retry();
         let digest = digest();
         let briefs = DiscardSink::<BuildOnlyPartial>::new();
         let tags = DiscardSink::<BuildOnlyPartial>::new();
@@ -462,7 +464,7 @@ async fn infer_map_and_map_reduce_lower_to_one_two_and_four_members() {
             stages: {
                 items = source!(BuildOnlyItem => items);
                 brief = ai!(BuildOnlyItem -> BuildOnlyPartial => brief);
-                tag = ai!(BuildOnlyItem -> BuildOnlyPartial => tag);
+                tag = ai!(BuildOnlyItem -> BuildOnlyPartial with { tag_breaker, tag_retry } => tag);
                 digest = ai!(BuildOnlyItem -> BuildOnlyOut => digest);
                 briefs = sink!(BuildOnlyPartial => briefs);
                 tags = sink!(BuildOnlyPartial => tags);
@@ -520,6 +522,63 @@ async fn infer_map_and_map_reduce_lower_to_one_two_and_four_members() {
             "digest__collect",
             "digest__map",
             "digest__reduce"
+        ]
+    );
+
+    let tag = topology
+        .subgraphs()
+        .iter()
+        .find(|subgraph| subgraph.binding == "tag")
+        .expect("`tag` lowers to a composite");
+    assert_eq!(
+        (tag.kind.as_str(), tag.schema_version, tag.collapsible),
+        ("ai_map", 1, true)
+    );
+    assert_eq!(
+        (
+            names[&tag.entry_stage_ids[0]].as_str(),
+            names[&tag.exit_stage_ids[0]].as_str()
+        ),
+        ("tag__chunk", "tag__map")
+    );
+    let stage = |name: &str| {
+        topology
+            .stages()
+            .find(|stage| stage.name == name)
+            .unwrap_or_else(|| panic!("`{name}` is a stage"))
+    };
+    let attachments = |name: &str| {
+        stage(name)
+            .middleware
+            .iter()
+            .flat_map(|middleware| &middleware.attachments)
+            .map(|attachment| (attachment.family(), attachment.operation.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert!(stage("tag__chunk").ports.is_empty());
+    assert!(attachments("tag__chunk").is_empty());
+    let [row] = stage("tag__map").ports.as_slice() else {
+        panic!("`tag__map` has one port row");
+    };
+    let PortRelationInfo::Asks { requests, .. } = &row.relation else {
+        panic!("`tag__map` asks its model");
+    };
+    let [request] = requests.as_slice() else {
+        panic!("`tag__map` has one request");
+    };
+    let chat = "obzenflow.ai.chat_completion";
+    assert_eq!(
+        (row.port.as_str(), request.effect_type.as_str()),
+        ("ChatModel", chat)
+    );
+    let call = MiddlewareOperation::Effect {
+        effect_type: chat.to_string(),
+    };
+    assert_eq!(
+        attachments("tag__map"),
+        [
+            (MiddlewareFamily::Retry, call.clone()),
+            (MiddlewareFamily::CircuitBreaker, call)
         ]
     );
 }
@@ -595,7 +654,7 @@ async fn a_build_without_a_chat_provider_fails_naming_the_stage() {
     };
     assert!(
         error.contains(
-            "stage `digest`: this build has no chat model resolver; enable the `ai` feature or install one with FlowBuildContext::with_ai_models"
+            "stage `digest`: this build has no ChatModelResolver; enable the `ai` feature or install one with FlowBuildContext::with_ai_models"
         ),
         "{error}"
     );

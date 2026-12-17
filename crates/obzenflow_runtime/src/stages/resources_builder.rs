@@ -824,45 +824,38 @@ impl StageResourcesBuilder {
                 .iter()
                 .filter(|edge| edge.to == stage_ulid)
             {
-                for port_ref in &edge.composite_ports {
+                if let Some(boundary) = &edge.to_input {
                     let subgraph = self
                         .topology
                         .subgraphs()
                         .iter()
-                        .find(|subgraph| subgraph.subgraph_id == port_ref.subgraph_id)
+                        .find(|subgraph| subgraph.subgraph_id == boundary.subgraph_id)
                         .ok_or_else(|| {
                             format!(
                                 "Composite edge {:?} -> {:?} references absent subgraph '{}' while wiring stage '{}'",
-                                edge.from, edge.to, port_ref.subgraph_id, stage_info.name
+                                edge.from, edge.to, boundary.subgraph_id, stage_info.name
                             )
                         })?;
-                    let port = subgraph
-                        .boundary_ports
+                    let Some(input) = subgraph
+                        .inputs
                         .iter()
-                        .find(|port| port.name == port_ref.port_name)
-                        .ok_or_else(|| {
-                            format!(
-                                "Composite edge {:?} -> {:?} references absent port '{}.{}' while wiring stage '{}'",
-                                edge.from,
-                                edge.to,
-                                port_ref.subgraph_id,
-                                port_ref.port_name,
-                                stage_info.name
-                            )
-                        })?;
-
-                    // A composite-to-composite edge legitimately carries the
-                    // upstream output ref beside the downstream input ref.
-                    // Only input refs stamp an activation on this subscriber.
-                    if port.direction != obzenflow_topology::PortDirection::Input {
-                        continue;
-                    }
-                    if port.member_stage_id != stage_ulid {
+                        .find(|input| input.name == boundary.name)
+                    else {
                         return Err(format!(
-                            "Composite input port '{}.{}' names member {:?} but edge {:?} -> {:?} is being wired into stage '{}' ({:?})",
-                            port_ref.subgraph_id,
-                            port_ref.port_name,
-                            port.member_stage_id,
+                            "Composite edge {:?} -> {:?} names input '{}.{}', which the composite does not declare, while wiring stage '{}'",
+                            edge.from,
+                            edge.to,
+                            boundary.subgraph_id,
+                            boundary.name,
+                            stage_info.name
+                        ));
+                    };
+                    if input.member_stage_id != stage_ulid {
+                        return Err(format!(
+                            "Composite input '{}.{}' names member {:?}, but the flow wires edge {:?} -> {:?} into stage '{}' ({:?})",
+                            boundary.subgraph_id,
+                            boundary.name,
+                            input.member_stage_id,
                             edge.from,
                             edge.to,
                             stage_info.name,
@@ -876,8 +869,8 @@ impl StageResourcesBuilder {
                             composite_id: obzenflow_core::id::CompositeId::new(
                                 subgraph.subgraph_id.clone(),
                             ),
-                            port_name: port.name.clone(),
-                            event_types: port
+                            input: input.name.clone(),
+                            event_types: input
                                 .payload_event_types
                                 .iter()
                                 .cloned()
@@ -888,8 +881,8 @@ impl StageResourcesBuilder {
             }
             for specs in composite_entries_by_stage.values_mut() {
                 specs.sort_by(|left, right| {
-                    (left.composite_id.as_ref(), left.port_name.as_str())
-                        .cmp(&(right.composite_id.as_ref(), right.port_name.as_str()))
+                    (left.composite_id.as_ref(), left.input.as_str())
+                        .cmp(&(right.composite_id.as_ref(), right.input.as_str()))
                 });
             }
             upstream_subscription_factory.composite_entries_by_stage = composite_entries_by_stage;

@@ -32,7 +32,7 @@ use obzenflow_core::{FlowId, StageId, SystemId};
 use obzenflow_fsm::FsmAction;
 #[cfg(test)]
 use obzenflow_topology::{
-    BoundaryPortSpec, CompositePortRef, DirectedEdge, EdgeKind, PortDirection, StageInfo,
+    BoundarySpec, CompositeBoundaryRef, DirectedEdge, EdgeKind, StageInfo,
     StageType as TopologyStageType, SubgraphInternalEdge, Topology, TopologySubgraphInfo,
 };
 use std::collections::HashMap;
@@ -114,7 +114,7 @@ fn retry_attachment_topology_seeds_unit() {
         SeededUnits {
             breakers: [unit(stages[1])].into(),
             limiters: Default::default(),
-            retries: [unit(stages[0])].into(),
+            retries: [(unit(stages[0]), stages[0])].into(),
             several_callers: Default::default(),
         }
     );
@@ -122,8 +122,8 @@ fn retry_attachment_topology_seeds_unit() {
     let mut store = MetricsStore::default();
     store.seed_control_units(units);
     assert_eq!(
-        store.retry_by_unit(&store.control_counts_by_unit()),
-        HashMap::from([(unit(stages[0]), RetryAccounting::default())])
+        store.retry_by_stage(),
+        HashMap::from([((unit(stages[0]), stages[0]), RetryAccounting::default())])
     );
 }
 
@@ -202,7 +202,7 @@ fn control_units_counts_calling_stages() {
 }
 
 #[test]
-fn composite_member_retries_sum_into_unit() {
+fn composite_retry_facts_fold_by_member() {
     use crate::metrics::MetricsStore;
     use crate::pipeline::metrics::composite_members;
     use obzenflow_core::event::payloads::execution_payload::RetryStopReason;
@@ -268,19 +268,17 @@ fn composite_member_retries_sum_into_unit() {
             .insert(surface.clone(), counts);
     }
 
+    let digest = ControlUnit::new(ControlUnitOwner::Composite("digest".into()), chat);
     assert_eq!(
-        store.retry_by_unit(&store.control_counts_by_unit()),
+        store.retry_by_stage(),
         HashMap::from([
+            ((digest.clone(), map), retry(2, gave_up, 500)),
+            ((digest, reduce), retry(1, RetryCallOutcome::Succeeded, 250)),
             (
-                ControlUnit::new(ControlUnitOwner::Composite("digest".into()), chat.clone()),
-                RetryAccounting {
-                    scheduled_total: 3,
-                    calls_by_outcome: [(RetryCallOutcome::Succeeded, 1), (gave_up, 1)].into(),
-                    backoff_ms_total: 750,
-                },
-            ),
-            (
-                ControlUnit::new(ControlUnitOwner::Stage(other), payment),
+                (
+                    ControlUnit::new(ControlUnitOwner::Stage(other), payment),
+                    other
+                ),
                 retry(1, RetryCallOutcome::Succeeded, 250)
             ),
         ])
@@ -288,7 +286,7 @@ fn composite_member_retries_sum_into_unit() {
 }
 
 #[test]
-fn runtime_boundary_is_the_named_multi_port_cut_even_when_not_collapsible() {
+fn noncollapsible_boundary_returns_named_cut() {
     let ids: Vec<_> = (1_u128..=6)
         .map(|value| obzenflow_topology::StageId::from_bytes(value.to_be_bytes()))
         .collect();
@@ -305,13 +303,13 @@ fn runtime_boundary_is_the_named_multi_port_cut_even_when_not_collapsible() {
     let subgraph_id = "saga:checkout";
     let edges = vec![
         DirectedEdge::new(producer, entry, EdgeKind::Forward)
-            .with_composite_ports(vec![CompositePortRef::new(subgraph_id, "commands")]),
+            .with_to_input(CompositeBoundaryRef::new(subgraph_id, "commands")),
         DirectedEdge::new(entry, completed, EdgeKind::Forward),
         DirectedEdge::new(entry, failed, EdgeKind::Forward),
         DirectedEdge::new(completed, ok_sink, EdgeKind::Forward)
-            .with_composite_ports(vec![CompositePortRef::new(subgraph_id, "completed")]),
+            .with_from_output(CompositeBoundaryRef::new(subgraph_id, "completed")),
         DirectedEdge::new(failed, err_sink, EdgeKind::Forward)
-            .with_composite_ports(vec![CompositePortRef::new(subgraph_id, "failed")]),
+            .with_from_output(CompositeBoundaryRef::new(subgraph_id, "failed")),
     ];
     let subgraph = TopologySubgraphInfo::new(
         subgraph_id,
@@ -327,28 +325,20 @@ fn runtime_boundary_is_the_named_multi_port_cut_even_when_not_collapsible() {
         vec![completed, failed],
         false,
     )
-    .with_boundary_ports(vec![
-        BoundaryPortSpec::new(
-            "commands",
-            PortDirection::Input,
-            entry,
-            vec!["checkout.command".into()],
-            true,
-        ),
-        BoundaryPortSpec::new(
+    .with_inputs(vec![BoundarySpec::new(
+        "commands",
+        entry,
+        vec!["checkout.command".into()],
+        true,
+    )])
+    .with_outputs(vec![
+        BoundarySpec::new(
             "completed",
-            PortDirection::Output,
             completed,
             vec!["checkout.completed".into()],
             true,
         ),
-        BoundaryPortSpec::new(
-            "failed",
-            PortDirection::Output,
-            failed,
-            vec!["checkout.failed".into()],
-            false,
-        ),
+        BoundarySpec::new("failed", failed, vec!["checkout.failed".into()], false),
     ]);
     let topology = Topology::new_unvalidated(stages, edges)
         .unwrap()
@@ -357,14 +347,14 @@ fn runtime_boundary_is_the_named_multi_port_cut_even_when_not_collapsible() {
     let boundaries = composite_boundaries_from_topology(&topology);
     assert_eq!(boundaries.len(), 1);
     let boundary = &boundaries[0];
-    assert_eq!(boundary.ports.len(), 3);
+    assert_eq!(boundary.inputs.len() + boundary.outputs.len(), 3);
     assert_eq!(boundary.edges.len(), 3);
     assert!(boundary.edges.iter().any(|edge| {
-        edge.port == "completed"
+        edge.name == "completed"
             && edge.member == obzenflow_core::StageId::from_topology_id(completed)
     }));
     assert!(boundary.edges.iter().any(|edge| {
-        edge.port == "failed" && edge.member == obzenflow_core::StageId::from_topology_id(failed)
+        edge.name == "failed" && edge.member == obzenflow_core::StageId::from_topology_id(failed)
     }));
 }
 

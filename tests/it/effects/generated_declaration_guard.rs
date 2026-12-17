@@ -6,8 +6,8 @@ const STAGE_MACROS: &str = include_str!("../../../crates/obzenflow_dsl/src/dsl/s
 const AI_STAGE: &str = include_str!("../../../crates/obzenflow_dsl/src/dsl/ai_stage.rs");
 
 #[test]
-fn ai_stages_declare_their_effect_only_through_the_configured_binding() {
-    assert!(AI_STAGE.contains("EffectDeclaration::configured_with_recorded("));
+fn ai_stage_effect_through_port_declared() {
+    assert!(AI_STAGE.contains(".with_kept("));
     assert!(!AI_STAGE.contains("EffectPolicyAttachment {"));
     assert!(!STAGE_MACROS.contains("macro_rules! __obzenflow_effect_entries"));
     assert!(!STAGE_MACROS.contains("@generated_chat surface"));

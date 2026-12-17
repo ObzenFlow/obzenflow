@@ -27,6 +27,7 @@ obzenflow_core = { workspace = true }
 obzenflow_runtime = { workspace = true }
 
 # Adapter layer dependencies
+libc = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 async-trait = { workspace = true }
 tracing = { workspace = true }

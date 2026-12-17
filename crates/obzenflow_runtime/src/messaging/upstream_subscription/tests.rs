@@ -1963,7 +1963,7 @@ async fn matching_input_boundary_delivery_stamps_exact_replayable_activation() {
         upstream_stage,
         vec![CompositeEntrySpec {
             composite_id: CompositeId::new("saga:checkout"),
-            port_name: "commands".to_string(),
+            input: "commands".to_string(),
             event_types: vec![EventType::from("checkout.command")],
         }],
     );
@@ -1991,7 +1991,7 @@ async fn matching_input_boundary_delivery_stamps_exact_replayable_activation() {
     let activation = &admitted.composite_activations()[0];
     assert_eq!(activation.composite_id, CompositeId::new("saga:checkout"));
     assert_eq!(activation.activation, admitted_id);
-    assert_eq!(activation.entry_port, "commands");
+    assert_eq!(activation.input, "commands");
     assert_eq!(activation.entered_at_ms, 123);
 }
 

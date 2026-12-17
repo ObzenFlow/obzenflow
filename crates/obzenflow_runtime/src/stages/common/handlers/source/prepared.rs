@@ -5,6 +5,7 @@
 use super::SourceContinuation;
 use crate::commands::StageEffectsError;
 use crate::effects::EffectDeclaration;
+use crate::systems::BoundSystem;
 use obzenflow_core::OneFactOutcome;
 
 pub(super) mod sealed {
@@ -16,6 +17,7 @@ pub struct AdmittedSource<H> {
     pub(crate) handler: H,
     pub(crate) continuation: SourceContinuation,
     pub(crate) declaration: Result<Option<EffectDeclaration>, StageEffectsError>,
+    pub(crate) system: BoundSystem,
 }
 
 impl<H> AdmittedSource<H> {
@@ -25,6 +27,10 @@ impl<H> AdmittedSource<H> {
 
     pub fn continuation(&self) -> SourceContinuation {
         self.continuation
+    }
+
+    pub fn system(&self) -> &BoundSystem {
+        &self.system
     }
 
     pub fn effect_declarations(&self) -> Result<Vec<EffectDeclaration>, StageEffectsError> {

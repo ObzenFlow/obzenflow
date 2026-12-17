@@ -1188,6 +1188,7 @@ struct TransactionalCounting {
 #[async_trait]
 impl CallRequest for TransactionalCounting {
     const EFFECT_TYPE: &'static str = "test.transactional_counting";
+    const METHOD: &'static str = "write";
     type Guarantee = ExactlyOnceTransactional;
     type Port = dyn TransactionalLedger;
     type Outcome = CountingOutput;

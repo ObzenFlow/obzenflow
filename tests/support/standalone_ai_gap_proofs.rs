@@ -596,10 +596,10 @@ async fn maximum_release_fixture_measures_one_normalised_reply_and_one_domain_ve
     let EffectOutcomePayload::Succeeded { output } = &records[0].outcome else {
         unreachable!()
     };
-    assert!(output.pointer("/response/raw").is_none());
+    assert!(output.pointer("/raw").is_none());
     assert_eq!(count_json_key(output, "vectors"), 1);
     assert_eq!(
-        output.pointer("/response/vector_dim"),
+        output.pointer("/vector_dim"),
         Some(&serde_json::json!(MAX_MEASURED_EMBEDDING_DIMENSIONS))
     );
 

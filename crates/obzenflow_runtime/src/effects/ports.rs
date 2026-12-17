@@ -163,14 +163,37 @@ struct PendingPort {
     recipe: PortRecipe,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SystemType(&'static str);
+
+impl SystemType {
+    pub(crate) fn of<T: ?Sized>() -> Self {
+        let mut path = std::any::type_name::<T>();
+        while let Some(inner) = path.strip_prefix("alloc::sync::Arc<") {
+            path = inner;
+        }
+        let end = path.find(['<', ',', '>']).unwrap_or(path.len());
+        Self(&path[..end])
+    }
+
+    pub(crate) fn path(self) -> &'static str {
+        self.0
+    }
+}
+
 pub(crate) struct SystemPort {
     coordinate: BindingCoordinate,
     recipe: PortRecipe,
+    system: crate::systems::BoundSystem,
 }
 
 impl SystemPort {
     pub(crate) fn ordinal(&self) -> u64 {
         self.coordinate.ordinal()
+    }
+
+    pub(crate) fn system(&self) -> crate::systems::BoundSystem {
+        self.system.clone()
     }
 
     pub(crate) fn eager_system<P>(&self) -> Option<Arc<P>>
@@ -198,21 +221,23 @@ impl SystemPort {
             .ok_or(EffectPortResolutionError::ClientConstructionFailed)
     }
 
-    pub(crate) fn eager<P>(port: Arc<P>) -> Self
+    pub(crate) fn eager<P>(port: Arc<P>, system: crate::systems::BoundSystem) -> Self
     where
         P: ?Sized + Send + Sync + 'static,
     {
+        let coordinate = BindingCoordinate::mint();
         Self {
-            coordinate: BindingCoordinate::mint(),
+            coordinate,
             recipe: PortRecipe::Eager(ErasedResolvedEffectPort {
                 group: None,
                 port: Arc::new(port),
                 metadata: Arc::new(Arc::new(NoPortMetadata)),
             }),
+            system: system.with_binding(coordinate.ordinal()),
         }
     }
 
-    pub(crate) fn grouped<P, R, S, F>(resolver: F) -> Self
+    pub(crate) fn grouped<P, R, S, F>(resolver: F, system: crate::systems::BoundSystem) -> Self
     where
         P: ?Sized + Send + Sync + 'static,
         R: super::SinkRequest<Port = P>,
@@ -232,13 +257,18 @@ impl SystemPort {
                 group: Some(Arc::new(group)),
             })
         });
+        let coordinate = BindingCoordinate::mint();
         Self {
-            coordinate: BindingCoordinate::mint(),
+            coordinate,
             recipe: PortRecipe::Deferred(erased),
+            system: system.with_binding(coordinate.ordinal()),
         }
     }
 
-    pub(crate) fn deferred<P>(resolver: EffectPortResolver<P>) -> Self
+    pub(crate) fn deferred<P>(
+        resolver: EffectPortResolver<P>,
+        system: crate::systems::BoundSystem,
+    ) -> Self
     where
         P: ?Sized + Send + Sync + 'static,
     {
@@ -250,9 +280,11 @@ impl SystemPort {
                 metadata: Arc::new(Arc::new(NoPortMetadata)),
             })
         });
+        let coordinate = BindingCoordinate::mint();
         Self {
-            coordinate: BindingCoordinate::mint(),
+            coordinate,
             recipe: PortRecipe::Deferred(erased),
+            system: system.with_binding(coordinate.ordinal()),
         }
     }
 }

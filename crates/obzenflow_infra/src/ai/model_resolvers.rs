@@ -9,14 +9,16 @@ use super::endpoint_identity::{
 use super::resolve_estimator_for_model;
 use crate::ai::rig::RigChatModel;
 use crate::ai::NativeEmbeddingModel;
+use obzenflow_adapters::ai::resolution_error_to_port;
 use obzenflow_core::ai::{
-    AiEndpoint, AiModelSpec, AiProvider, AiResolutionError, ChatBindingFingerprint, ChatModel,
-    ChatModelDescription, ChatModelResolver, ChatTarget, EmbeddingBindingFingerprint,
-    EmbeddingModel, EmbeddingModelDescription, EmbeddingModelResolver, EmbeddingTarget,
-    ResolvedTokenEstimator,
+    AiEndpoint, AiModelSpec, AiProvider, AiResolutionError, ChatBindingFingerprint,
+    ChatModelDescription, ChatTarget, EmbeddingBindingFingerprint, EmbeddingModelDescription,
+    EmbeddingTarget, ResolvedTokenEstimator,
 };
 use obzenflow_core::http_client::Url;
-use std::sync::Arc;
+use obzenflow_runtime::ai::{ChatModel, ChatModelResolver, EmbeddingModel, EmbeddingModelResolver};
+use obzenflow_runtime::effects::EffectPortResolutionError;
+use obzenflow_runtime::systems::{Port, SystemAddress, SystemConfig};
 use std::time::Duration;
 
 const OLLAMA: &str = "ollama";
@@ -137,23 +139,17 @@ impl ChatModelResolver for RigChatModelResolver {
         })
     }
 
-    fn connect(
+    fn port(
         &self,
         endpoint: &AiEndpoint,
         description: &ChatModelDescription,
         request_timeout: Duration,
-    ) -> Result<Arc<dyn ChatModel>, AiResolutionError> {
-        let wire = served_wire(endpoint, "chat")?;
-        let url = endpoint_url(endpoint, wire)?;
-        let model = description.target.model.clone();
-        let chat = match wire {
-            Wire::Ollama => RigChatModel::ollama(model, endpoint.base_url.clone(), request_timeout),
-            Wire::OpenAi => RigChatModel::openai(model, credential(endpoint)?, request_timeout),
-            Wire::OpenAiCompatible => {
-                RigChatModel::openai_compatible(model, credential(endpoint)?, url, request_timeout)
-            }
-        };
-        Ok(Arc::new(chat))
+    ) -> Port<dyn ChatModel> {
+        Port::deferred(ModelConfig::<RigChatModel>::new(
+            endpoint,
+            &description.target.model,
+            request_timeout,
+        ))
     }
 }
 
@@ -189,30 +185,104 @@ impl EmbeddingModelResolver for NativeEmbeddingModelResolver {
         })
     }
 
-    fn connect(
+    fn port(
         &self,
         endpoint: &AiEndpoint,
         description: &EmbeddingModelDescription,
         request_timeout: Duration,
-    ) -> Result<Arc<dyn EmbeddingModel>, AiResolutionError> {
-        let wire = served_wire(endpoint, "embeddings")?;
-        let url = endpoint_url(endpoint, wire)?;
-        let model = description.target.model.clone();
-        let embedding = match wire {
+    ) -> Port<dyn EmbeddingModel> {
+        Port::deferred(ModelConfig::<NativeEmbeddingModel>::new(
+            endpoint,
+            &description.target.model,
+            request_timeout,
+        ))
+    }
+}
+
+struct ModelConfig<S> {
+    endpoint: AiEndpoint,
+    model: String,
+    request_timeout: Duration,
+    system: std::marker::PhantomData<fn() -> S>,
+}
+
+impl<S> ModelConfig<S> {
+    fn new(endpoint: &AiEndpoint, model: &str, request_timeout: Duration) -> Self {
+        Self {
+            endpoint: endpoint.clone(),
+            model: model.to_string(),
+            request_timeout,
+            system: std::marker::PhantomData,
+        }
+    }
+
+    fn model_address(&self) -> SystemAddress {
+        SystemAddress::Model {
+            endpoint: self.endpoint.name.clone(),
+            model: self.model.clone(),
+        }
+    }
+}
+
+impl SystemConfig for ModelConfig<RigChatModel> {
+    type System = RigChatModel;
+
+    fn resolve(&self) -> Result<RigChatModel, EffectPortResolutionError> {
+        let endpoint = &self.endpoint;
+        let model = self.model.clone();
+        let wire = served_wire(endpoint, "chat").map_err(resolution_error_to_port)?;
+        let url = endpoint_url(endpoint, wire).map_err(resolution_error_to_port)?;
+        Ok(match wire {
             Wire::Ollama => {
-                NativeEmbeddingModel::ollama(model, endpoint.base_url.clone(), request_timeout)
+                RigChatModel::ollama(model, endpoint.base_url.clone(), self.request_timeout)
             }
-            Wire::OpenAi => {
-                NativeEmbeddingModel::openai(model, credential(endpoint)?, request_timeout)
+            Wire::OpenAi => RigChatModel::openai(
+                model,
+                credential(endpoint).map_err(resolution_error_to_port)?,
+                self.request_timeout,
+            ),
+            Wire::OpenAiCompatible => RigChatModel::openai_compatible(
+                model,
+                credential(endpoint).map_err(resolution_error_to_port)?,
+                url,
+                self.request_timeout,
+            ),
+        })
+    }
+
+    fn address(&self) -> Option<SystemAddress> {
+        Some(self.model_address())
+    }
+}
+
+impl SystemConfig for ModelConfig<NativeEmbeddingModel> {
+    type System = NativeEmbeddingModel;
+
+    fn resolve(&self) -> Result<NativeEmbeddingModel, EffectPortResolutionError> {
+        let endpoint = &self.endpoint;
+        let model = self.model.clone();
+        let wire = served_wire(endpoint, "embeddings").map_err(resolution_error_to_port)?;
+        let url = endpoint_url(endpoint, wire).map_err(resolution_error_to_port)?;
+        Ok(match wire {
+            Wire::Ollama => {
+                NativeEmbeddingModel::ollama(model, endpoint.base_url.clone(), self.request_timeout)
             }
+            Wire::OpenAi => NativeEmbeddingModel::openai(
+                model,
+                credential(endpoint).map_err(resolution_error_to_port)?,
+                self.request_timeout,
+            ),
             Wire::OpenAiCompatible => NativeEmbeddingModel::openai_compatible(
                 model,
-                credential(endpoint)?,
+                credential(endpoint).map_err(resolution_error_to_port)?,
                 url,
-                request_timeout,
+                self.request_timeout,
             ),
-        };
-        Ok(Arc::new(embedding))
+        })
+    }
+
+    fn address(&self) -> Option<SystemAddress> {
+        Some(self.model_address())
     }
 }
 

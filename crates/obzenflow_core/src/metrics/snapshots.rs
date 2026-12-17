@@ -21,8 +21,8 @@ use crate::event::status::processing_status::ErrorKind;
 use crate::id::{FlowId, JournalId, StageId};
 use crate::journal::read::RunJournal;
 use crate::metrics::composite::{
-    CompositeContract, CompositeDurationHistogram, CompositeDurationInvalid, CompositeMemberHealth,
-    CompositePortTraffic,
+    CompositeBoundaryTraffic, CompositeContract, CompositeDurationHistogram,
+    CompositeDurationInvalid, CompositeMemberHealth,
 };
 use crate::metrics::control_unit::ControlUnit;
 use crate::metrics::Percentile;
@@ -163,9 +163,7 @@ pub struct AppMetricsSnapshot {
     /// Keyed by stage ID.
     pub ai_chunking_metrics: HashMap<StageId, AiChunkingMetricsSnapshot>,
 
-    /// Retry facts committed per control unit, for every unit the topology gives a retry and
-    /// any other that committed one. A composite's members sum into the composite.
-    pub retry_metrics: HashMap<ControlUnit, RetryAccounting>,
+    pub retry_metrics: HashMap<(ControlUnit, StageId), RetryAccounting>,
 
     /// Flow-level metrics (if journey events are implemented)
     pub flow_metrics: Option<FlowMetricsSnapshot>,
@@ -193,9 +191,7 @@ pub struct AppMetricsSnapshot {
     /// It does not certify complete historical coverage.
     pub stage_vector_clocks: HashMap<StageId, u64>,
 
-    /// Exact logical throughput at connected named composite ports
-    /// (FLOWIP-128a B3). Fan-out is counted once per authored output fact.
-    pub composite_port_traffic: Vec<CompositePortTraffic>,
+    pub composite_boundary_traffic: Vec<CompositeBoundaryTraffic>,
 
     /// Member error volume per composite. This is component health, not an
     /// inferred failed-activation count.
@@ -609,7 +605,7 @@ impl Default for AppMetricsSnapshot {
             stage_lifecycle_states: HashMap::new(),
             pipeline_state: String::new(),
             stage_vector_clocks: HashMap::new(),
-            composite_port_traffic: Vec::new(),
+            composite_boundary_traffic: Vec::new(),
             composite_member_health: Vec::new(),
             composite_boundary_durations: Vec::new(),
             composite_boundary_duration_invalid: Vec::new(),

@@ -2,9 +2,6 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! Finds the composite input and output ports for each connection between stages.
-//! The web host builds this lookup once and passes it to the Studio adapter.
-
 use crate::web::host_error::ManagedWebHostError;
 use obzenflow_adapters::studio::{
     ContractBoundaryAlias, ContractBoundaryAliases, ContractBoundaryDirection,
@@ -30,35 +27,43 @@ pub(crate) fn contract_boundary_aliases(
     let mut by_edge = HashMap::new();
 
     for edge in topology.edges() {
-        let mut aliases = Vec::with_capacity(edge.composite_ports.len());
-        for port_ref in &edge.composite_ports {
+        let named = [
+            (
+                ContractBoundaryDirection::Outbound,
+                edge.from_output.as_ref(),
+            ),
+            (ContractBoundaryDirection::Inbound, edge.to_input.as_ref()),
+        ];
+        let mut aliases = Vec::with_capacity(named.len());
+        for (direction, boundary) in named {
+            let Some(boundary) = boundary else {
+                continue;
+            };
             let subgraph = subgraphs
-                .get(port_ref.subgraph_id.as_str())
+                .get(boundary.subgraph_id.as_str())
                 .ok_or_else(|| ManagedWebHostError::Implementation {
                     message: format!(
                         "edge {} -> {} references missing composite {}",
-                        edge.from, edge.to, port_ref.subgraph_id
+                        edge.from, edge.to, boundary.subgraph_id
                     ),
                     source: None,
                 })?;
-            let port = subgraph
-                .boundary_ports
-                .iter()
-                .find(|port| port.name == port_ref.port_name)
-                .ok_or_else(|| ManagedWebHostError::Implementation {
-                    message: format!(
-                        "edge {} -> {} references missing port {}.{}",
-                        edge.from, edge.to, port_ref.subgraph_id, port_ref.port_name
-                    ),
-                    source: None,
-                })?;
-            let direction = match port.direction {
-                obzenflow_topology::PortDirection::Input => ContractBoundaryDirection::Inbound,
-                obzenflow_topology::PortDirection::Output => ContractBoundaryDirection::Outbound,
+            let (side, declared) = match direction {
+                ContractBoundaryDirection::Inbound => ("input", &subgraph.inputs),
+                ContractBoundaryDirection::Outbound => ("output", &subgraph.outputs),
             };
+            if !declared.iter().any(|spec| spec.name == boundary.name) {
+                return Err(ManagedWebHostError::Implementation {
+                    message: format!(
+                        "edge {} -> {} names {side} {}.{}, which the composite does not declare",
+                        edge.from, edge.to, boundary.subgraph_id, boundary.name
+                    ),
+                    source: None,
+                });
+            }
             aliases.push(ContractBoundaryAlias {
-                composite_id: obzenflow_core::id::CompositeId::new(port_ref.subgraph_id.clone()),
-                port: port_ref.port_name.clone(),
+                composite_id: obzenflow_core::id::CompositeId::new(boundary.subgraph_id.clone()),
+                name: boundary.name.clone(),
                 direction,
             });
         }

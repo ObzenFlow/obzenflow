@@ -323,6 +323,7 @@ pub fn remaining_budget(
     let req = ChatRequest {
         provider: AiProvider::new("unknown"),
         model: "unknown".to_string(),
+        binding_fingerprint: None,
         messages: messages.to_vec(),
         params: ChatParams::default(),
         tools: Vec::<ToolDefinition>::new(),
@@ -512,6 +513,7 @@ mod tests {
         let req_base = ChatRequest {
             provider: AiProvider::new("ollama"),
             model: "llama3.1:8b".to_string(),
+            binding_fingerprint: None,
             messages: vec![ChatMessage::user("abcd")],
             params: ChatParams::default(),
             tools: vec![],

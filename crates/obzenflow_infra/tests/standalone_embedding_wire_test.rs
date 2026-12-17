@@ -7,7 +7,7 @@
 #![cfg(feature = "ai-rig")]
 
 use obzenflow_core::ai::{
-    AiProvider, AiProviderError, EmbeddingDimensions, EmbeddingModel, EmbeddingParams,
+    AiProvider, AiProviderError, EmbeddingBindingFingerprint, EmbeddingDimensions, EmbeddingParams,
     EmbeddingRequest,
 };
 use obzenflow_core::http_client::Url;
@@ -114,6 +114,7 @@ fn request(
     EmbeddingRequest {
         provider: AiProvider::new(provider),
         model: model.to_string(),
+        binding_fingerprint: EmbeddingBindingFingerprint::new("sha256:test"),
         inputs: vec!["first".to_string(), "second".to_string()],
         params: EmbeddingParams { dimensions },
     }
@@ -138,12 +139,12 @@ async fn ollama_and_openai_send_default_and_explicit_dimensions_natively() {
     let ollama =
         NativeEmbeddingModel::ollama("fixture-embedding", Some(ollama_url), REQUEST_TIMEOUT);
     let default = ollama
-        .embed(request("ollama", "fixture-embedding", None))
+        .embed(&request("ollama", "fixture-embedding", None))
         .await
         .unwrap();
     let explicit_dimensions = EmbeddingDimensions::try_from(3).unwrap();
     let explicit = ollama
-        .embed(request(
+        .embed(&request(
             "ollama",
             "fixture-embedding",
             Some(explicit_dimensions),
@@ -191,11 +192,11 @@ async fn ollama_and_openai_send_default_and_explicit_dimensions_natively() {
         REQUEST_TIMEOUT,
     );
     let default = openai
-        .embed(request("openai_compatible", "fixture-embedding", None))
+        .embed(&request("openai_compatible", "fixture-embedding", None))
         .await
         .unwrap();
     let explicit = openai
-        .embed(request(
+        .embed(&request(
             "openai_compatible",
             "fixture-embedding",
             Some(explicit_dimensions),
@@ -230,7 +231,7 @@ async fn native_adapters_reject_bad_cardinality_order_and_width_without_retrying
         let (url, captured, task) = fixture_server(1, move |_| response.clone()).await;
         let client = NativeEmbeddingModel::ollama("fixture", Some(url), REQUEST_TIMEOUT);
         let requested = (index == 3).then(|| EmbeddingDimensions::try_from(2).unwrap());
-        let result = client.embed(request("ollama", "fixture", requested)).await;
+        let result = client.embed(&request("ollama", "fixture", requested)).await;
         assert!(result.is_err());
         task.await.unwrap();
         assert_eq!(captured.lock().unwrap().len(), 1, "no adapter-local retry");
@@ -252,7 +253,7 @@ async fn native_adapters_reject_bad_cardinality_order_and_width_without_retrying
         REQUEST_TIMEOUT,
     );
     let result = client
-        .embed(request("openai_compatible", "fixture", None))
+        .embed(&request("openai_compatible", "fixture", None))
         .await;
     assert!(result.is_err());
     task.await.unwrap();
@@ -338,7 +339,7 @@ async fn provider_status_maps_failure_class() {
         let (url, task) = status_server(status, headers).await;
         let model = NativeEmbeddingModel::ollama("fixture", Some(url), REQUEST_TIMEOUT);
         let error = model
-            .embed(request("ollama", "fixture", None))
+            .embed(&request("ollama", "fixture", None))
             .await
             .unwrap_err();
         task.await.unwrap();
@@ -354,7 +355,7 @@ async fn refused_connection_returns_connect_failed() {
     let url = Url::parse(&format!("http://{address}/")).unwrap();
     let model = NativeEmbeddingModel::ollama("fixture", Some(url), REQUEST_TIMEOUT);
 
-    let result = model.embed(request("ollama", "fixture", None)).await;
+    let result = model.embed(&request("ollama", "fixture", None)).await;
 
     assert!(
         matches!(result, Err(AiProviderError::ConnectFailed { .. })),
@@ -371,7 +372,7 @@ async fn deadline_expiry_returns_timeout() {
 
     let result = tokio::time::timeout(
         Duration::from_secs(10),
-        model.embed(request("ollama", "fixture", None)),
+        model.embed(&request("ollama", "fixture", None)),
     )
     .await
     .expect("the configured deadline ends the call");

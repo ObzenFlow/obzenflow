@@ -89,6 +89,10 @@ struct Tracing;
 
 #[async_trait]
 impl TracingPort for Tracing {
+    fn acks() -> obzenflow_runtime::systems::Acks {
+        obzenflow_runtime::systems::Acks::None
+    }
+
     async fn emit(&self, output: &TracingOutput) -> Result<(), EffectError> {
         let fields = Value::Object(output.fields.clone());
         let message = output.message.as_str();

@@ -1,0 +1,53 @@
+# To show the HN digest with PostgreSQL output in Studio, start it through
+#   cargo xtask postgres run -- cargo run -p obzenflow --features "studio http ai postgres" \
+#     --example hn_ai_digest_demo -- --config examples/hn_ai_digest_demo/obzenflow.studio-postgres.toml
+# The repository development service supplies the passwordless connection,
+# schema and transport.
+
+[server]
+enabled = true
+host = "127.0.0.1"
+port = 9095
+startup_mode = "manual"
+on_terminal = "park"
+
+# The browser loads Studio from the phonebook origin, so each request to this
+# runtime is cross-origin. 7010 is the studiod origin and 8080 is the
+# `trunk serve` origin. 127.0.0.1 and localhost are different origins.
+[server.cors]
+mode = "allow-list"
+allow_origins = [
+    "http://127.0.0.1:7010",
+    "http://localhost:7010",
+    "http://127.0.0.1:8080",
+    "http://localhost:8080",
+]
+
+[studio]
+enabled = true
+phonebook_url = "http://127.0.0.1:7010"
+job_id = "hn_ai_digest_postgres"
+advertise_url = "http://127.0.0.1:9095"
+
+# --config replaces obzenflow.postgres.toml, so the settings that follow are a copy of it.
+[runtime.backpressure.flow]
+mode = "enforce"
+window = 3
+stall_timeout_ms = 300000
+
+[ai.models]
+endpoint = "ollama"
+model = "llama3.1:8b"
+request_timeout_ms = 150000
+
+[runtime.stages.digest_summary]
+rebuild = "allowed"
+
+[app]
+stories = "scripted"
+output = "postgres"
+max_stories = 60
+poll_timeout_secs = 120
+
+[app.digest]
+group_max_stories = 10

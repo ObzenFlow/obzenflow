@@ -183,18 +183,26 @@ mod tests {
         const EVENT_TYPE: &'static str = "effect_set.ping_value";
     }
 
+    #[crate::effects::port]
+    trait PingPort: Send + Sync {}
+
     #[derive(Debug, Clone, Serialize)]
     struct PingRequest;
 
     #[async_trait]
     impl CallRequest for PingRequest {
         const EFFECT_TYPE: &'static str = "effect_set.ping";
+        const METHOD: &'static str = "ping";
         type Guarantee = ExactlyOnceIdempotent;
-        type Port = ();
+        type Port = dyn PingPort;
         type Outcome = PingValue;
         type Records = super::super::DomainFacts;
 
-        async fn call(&self, _: &(), _: &mut EffectContext) -> Result<PingValue, EffectError> {
+        async fn call(
+            &self,
+            _: &dyn PingPort,
+            _: &mut EffectContext,
+        ) -> Result<PingValue, EffectError> {
             Ok(PingValue { value: 1 })
         }
     }
@@ -205,12 +213,17 @@ mod tests {
     #[async_trait]
     impl CallRequest for PongRequest {
         const EFFECT_TYPE: &'static str = "effect_set.pong";
+        const METHOD: &'static str = "pong";
         type Guarantee = ExactlyOnceIdempotent;
-        type Port = ();
+        type Port = dyn PingPort;
         type Outcome = PingValue;
         type Records = super::super::DomainFacts;
 
-        async fn call(&self, _: &(), _: &mut EffectContext) -> Result<PingValue, EffectError> {
+        async fn call(
+            &self,
+            _: &dyn PingPort,
+            _: &mut EffectContext,
+        ) -> Result<PingValue, EffectError> {
             Ok(PingValue { value: 2 })
         }
     }

@@ -583,7 +583,7 @@ mod tests {
         event
             .composite_activations()
             .iter()
-            .any(|activation| activation.entry_port == label)
+            .any(|activation| activation.input == label)
     }
 
     fn fact_events(invocation: ErasedJoinInvocation) -> Vec<ChainEvent> {

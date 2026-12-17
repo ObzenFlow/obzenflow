@@ -1664,9 +1664,9 @@ dependencies = [
 
 [[package]]
 name = "obzenflow-topology"
-version = "0.8.0"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4fcb75c95a141162c5b4b2ee7e95718e6c3205567688743d66068d6dc5db1ded"
+checksum = "b4be6cd2ecbcaeab667176ee3275128de17a063369f5a6c0a810ba1846108d4a"
 dependencies = [
  "obzenflow-idkit",
  "once_cell",
@@ -1682,6 +1682,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "http",
+ "libc",
  "obzenflow-topology",
  "obzenflow_core",
  "obzenflow_runtime",

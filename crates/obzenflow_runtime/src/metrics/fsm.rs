@@ -791,7 +791,7 @@ impl MetricsAggregatorResources {
 
         let control_counts = store.control_counts_by_unit();
         store.control.publish(&control_counts, &mut snapshot);
-        snapshot.retry_metrics = store.retry_by_unit(&control_counts);
+        snapshot.retry_metrics = store.retry_by_stage();
 
         // FLOWIP-086k: Backpressure metrics (registry snapshot, not event-derived).
         snapshot.backpressure_bypass_enabled =
@@ -884,22 +884,22 @@ impl MetricsAggregatorResources {
         // FLOWIP-128a B3: project logical traffic from exact named graph-cut
         // edges and typed wide-event counters. Output fan-out never multiplies
         // the authored fact count.
-        use obzenflow_core::metrics::{CompositeMemberHealth, CompositePortTraffic};
-        snapshot.composite_port_traffic = self
+        use obzenflow_core::metrics::{CompositeBoundaryTraffic, CompositeMemberHealth};
+        snapshot.composite_boundary_traffic = self
             .composite_boundaries
             .iter()
-            .flat_map(|boundary| CompositePortTraffic::project(boundary, store))
+            .flat_map(|boundary| CompositeBoundaryTraffic::project(boundary, store))
             .collect();
-        snapshot.composite_port_traffic.sort_by(|left, right| {
+        snapshot.composite_boundary_traffic.sort_by(|left, right| {
             (
                 left.composite.as_str(),
                 left.direction.as_str(),
-                left.port.as_str(),
+                left.name.as_str(),
             )
                 .cmp(&(
                     right.composite.as_str(),
                     right.direction.as_str(),
-                    right.port.as_str(),
+                    right.name.as_str(),
                 ))
         });
         snapshot.composite_member_health = self
@@ -924,7 +924,7 @@ impl MetricsAggregatorResources {
             (
                 left.composite.as_str(),
                 left.direction.as_str(),
-                left.port.as_str(),
+                left.name.as_str(),
                 left.peer,
                 left.selected_event_type.as_ref(),
                 left.feed_role.map(|role| role.as_str()),
@@ -932,7 +932,7 @@ impl MetricsAggregatorResources {
                 .cmp(&(
                     right.composite.as_str(),
                     right.direction.as_str(),
-                    right.port.as_str(),
+                    right.name.as_str(),
                     right.peer,
                     right.selected_event_type.as_ref(),
                     right.feed_role.map(|role| role.as_str()),
@@ -948,22 +948,24 @@ impl MetricsStore {
         self.control.seed(units);
     }
 
+    fn control_owner(&self, stage: StageId) -> ControlUnitOwner {
+        self.composite_members
+            .get(&stage)
+            .map_or(ControlUnitOwner::Stage(stage), |composite| {
+                ControlUnitOwner::Composite(composite.clone())
+            })
+    }
+
     pub(crate) fn control_counts_by_unit(
         &self,
     ) -> HashMap<ControlUnit, super::control_fold::UnitCounts> {
         let mut units: HashMap<ControlUnit, super::control_fold::UnitCounts> = HashMap::new();
         for (stage, metrics) in &self.stage_metrics {
-            let owner = self
-                .composite_members
-                .get(stage)
-                .map_or(ControlUnitOwner::Stage(*stage), |composite| {
-                    ControlUnitOwner::Composite(composite.clone())
-                });
+            let owner = self.control_owner(*stage);
             for (surface, counts) in &metrics.control_by_unit {
                 let unit = units
                     .entry(ControlUnit::new(owner.clone(), surface.clone()))
                     .or_default();
-                unit.retry.add_counts(&counts.retry);
                 unit.circuit_breaker.add_counts(&counts.circuit_breaker);
                 unit.rate_limiter.add_counts(&counts.rate_limiter);
             }
@@ -971,17 +973,21 @@ impl MetricsStore {
         units
     }
 
-    pub(crate) fn retry_by_unit(
-        &self,
-        counts: &HashMap<ControlUnit, super::control_fold::UnitCounts>,
-    ) -> HashMap<ControlUnit, RetryAccounting> {
-        let mut retry: HashMap<ControlUnit, RetryAccounting> = counts
-            .iter()
-            .filter(|(_, counts)| !counts.retry.is_empty())
-            .map(|(unit, counts)| (unit.clone(), counts.retry.clone()))
-            .collect();
-        for unit in self.control.seeded_retries() {
-            retry.entry(unit.clone()).or_default();
+    pub(crate) fn retry_by_stage(&self) -> HashMap<(ControlUnit, StageId), RetryAccounting> {
+        let mut retry: HashMap<(ControlUnit, StageId), RetryAccounting> = HashMap::new();
+        for (stage, metrics) in &self.stage_metrics {
+            let owner = self.control_owner(*stage);
+            for (surface, counts) in &metrics.control_by_unit {
+                if !counts.retry.is_empty() {
+                    retry.insert(
+                        (ControlUnit::new(owner.clone(), surface.clone()), *stage),
+                        counts.retry.clone(),
+                    );
+                }
+            }
+        }
+        for seeded in self.control.seeded_retries() {
+            retry.entry(seeded.clone()).or_default();
         }
         retry
     }
@@ -2173,14 +2179,14 @@ mod tests {
             composite_boundaries: vec![obzenflow_core::metrics::CompositeBoundary {
                 composite_id: obzenflow_core::id::CompositeId::new("saga:checkout"),
                 members: vec![stage_id],
-                ports: vec![obzenflow_core::metrics::CompositeBoundaryPort {
+                inputs: Vec::new(),
+                outputs: vec![obzenflow_core::metrics::CompositeBoundarySpec {
                     name: "completed".to_string(),
-                    direction: obzenflow_core::metrics::BoundaryDirection::Outbound,
                     member: stage_id,
                     payload_event_types: vec![EventType::from("checkout.completed")],
                 }],
                 edges: vec![obzenflow_core::metrics::CompositeBoundaryEdge {
-                    port: "completed".to_string(),
+                    name: "completed".to_string(),
                     direction: obzenflow_core::metrics::BoundaryDirection::Outbound,
                     member: stage_id,
                     peer: downstream,
@@ -2204,8 +2210,8 @@ mod tests {
 
         // Stage metadata should be carried through.
         assert!(snapshot.stage_metadata.contains_key(&stage_id));
-        assert_eq!(snapshot.composite_port_traffic.len(), 1);
-        assert_eq!(snapshot.composite_port_traffic[0].events_total, 5);
+        assert_eq!(snapshot.composite_boundary_traffic.len(), 1);
+        assert_eq!(snapshot.composite_boundary_traffic[0].events_total, 5);
         assert_eq!(snapshot.composite_member_health.len(), 1);
         assert_eq!(snapshot.composite_member_health[0].member_errors_total, 3);
     }

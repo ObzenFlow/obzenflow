@@ -6,6 +6,7 @@ use super::{SourceContinuation, SourceError};
 use crate::commands::{AnswersEffect, StageEffectsError};
 use crate::effects::{EffectDeclaration, EffectError, EffectsCore};
 use crate::queries::{FiniteRead, QueryCall, QueryRequest};
+use crate::systems::BoundSystem;
 use crate::systems::Port;
 use async_trait::async_trait;
 use obzenflow_core::event::payloads::execution_payload::{
@@ -171,6 +172,10 @@ impl<Output: Send + Sync + 'static, L: ReadLifetime> SourceRead<Output, L> {
         self.reads.declaration()
     }
 
+    pub(crate) fn system(&self) -> BoundSystem {
+        self.reads.system()
+    }
+
     pub(crate) fn into_driven(self) -> DrivenRead<Output> {
         DrivenRead { reads: self.reads }
     }
@@ -249,6 +254,7 @@ pub(crate) struct Admission {
 #[async_trait]
 pub(super) trait Reads<Output>: Send + Sync {
     fn declaration(&self) -> Result<Option<EffectDeclaration>, StageEffectsError>;
+    fn system(&self) -> BoundSystem;
     fn is_continuous(&self) -> bool;
     fn has_pending(&self) -> bool;
     async fn ready(&self) -> Result<(), SourceError> {
@@ -296,6 +302,10 @@ where
 {
     fn declaration(&self) -> Result<Option<EffectDeclaration>, StageEffectsError> {
         <Port<R::Port> as AnswersEffect<QueryCall<R>>>::declaration(&self.port).map(Some)
+    }
+
+    fn system(&self) -> BoundSystem {
+        self.port.system()
     }
 
     fn is_continuous(&self) -> bool {

@@ -98,6 +98,7 @@ impl<F, In, R: CallRequest> PerformRequest<F, In, R> {
     /// # #[obzenflow_runtime::effects::__async_trait]
     /// # impl CallRequest for Read {
     /// #     const EFFECT_TYPE: &'static str = "doc.read";
+    /// #     const METHOD: &'static str = "read";
     /// #     type Guarantee = ExactlyOnceIdempotent;
     /// #     type Port = dyn TicketDesk;
     /// #     type Outcome = Ticket;

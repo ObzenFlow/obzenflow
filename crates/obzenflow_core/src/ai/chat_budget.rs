@@ -134,6 +134,7 @@ pub fn plan_chat_input_budget(
     let req = ChatRequest {
         provider: AiProvider::new("unknown"),
         model: "unknown".to_string(),
+        binding_fingerprint: None,
         messages: materialised_messages,
         params: template.params.clone(),
         tools: template.tools.clone(),

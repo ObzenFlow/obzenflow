@@ -415,12 +415,12 @@ mod tests {
             ChainEventFactory::data_event(writer, "output", std::num::NonZeroU32::MIN, json!({}));
         replayed.apply_correlation_to_event(&mut output);
         assert_eq!(output.composite_activations().len(), 3);
-        let mut ports: Vec<_> = output
+        let mut inputs: Vec<_> = output
             .composite_activations()
             .iter()
-            .map(|activation| activation.entry_port.as_str())
+            .map(|activation| activation.input.as_str())
             .collect();
-        ports.sort_unstable();
-        assert_eq!(ports, vec!["input_0", "input_1", "input_2"]);
+        inputs.sort_unstable();
+        assert_eq!(inputs, vec!["input_0", "input_1", "input_2"]);
     }
 }

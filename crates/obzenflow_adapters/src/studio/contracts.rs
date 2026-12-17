@@ -2,9 +2,6 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-//! Stores the composite ports for connections between stages. Studio uses these
-//! labels to show delivery check results on the group's input and output ports.
-
 use obzenflow_core::{id::CompositeId, StageId};
 use std::{collections::HashMap, sync::Arc};
 
@@ -18,7 +15,7 @@ pub enum ContractBoundaryDirection {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 pub struct ContractBoundaryAlias {
     pub composite_id: CompositeId,
-    pub port: String,
+    pub name: String,
     pub direction: ContractBoundaryDirection,
 }
 

@@ -5,7 +5,7 @@
 #![cfg(feature = "ai-rig")]
 
 use obzenflow_core::ai::{
-    AiProvider, AiProviderError, ChatMessage, ChatModel, ChatParams, ChatRequest, ChatResponse,
+    AiProvider, AiProviderError, ChatMessage, ChatParams, ChatRequest, ChatResponse,
     ChatResponseFormat, ToolDefinition,
 };
 use obzenflow_core::http_client::Url;
@@ -141,7 +141,7 @@ async fn exchange_raw(
                 .unwrap();
         }
     });
-    let result = route.client(address).chat(request).await;
+    let result = route.client(address).chat(&request).await;
     server.abort();
     let mut connections = connections.lock().unwrap();
     assert_eq!(connections.len(), 1, "one connection per chat call");
@@ -161,6 +161,7 @@ fn chat_request(route: Route) -> ChatRequest {
     ChatRequest {
         provider: AiProvider::new(route.provider()),
         model: MODEL.to_string(),
+        binding_fingerprint: None,
         messages: vec![ChatMessage::user("ping")],
         params: ChatParams::default(),
         tools: Vec::new(),
@@ -339,7 +340,7 @@ async fn call_without_server(
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     drop(listener);
-    route.client(address).chat(request).await
+    route.client(address).chat(&request).await
 }
 
 #[tokio::test]
@@ -617,7 +618,7 @@ async fn refused_connection_returns_connect_failed() {
         let address = listener.local_addr().unwrap();
         drop(listener);
 
-        let result = route.client(address).chat(chat_request(route)).await;
+        let result = route.client(address).chat(&chat_request(route)).await;
 
         assert!(
             matches!(result, Err(AiProviderError::ConnectFailed { .. })),
@@ -635,7 +636,7 @@ async fn deadline_expiry_returns_timeout() {
 
     let result = tokio::time::timeout(
         Duration::from_secs(10),
-        model.chat(chat_request(Route::Ollama)),
+        model.chat(&chat_request(Route::Ollama)),
     )
     .await
     .expect("the configured deadline ends the call");
@@ -663,7 +664,7 @@ async fn https_endpoint_opens_tls_handshake() {
     let url = Url::parse(&format!("https://{address}/v1")).unwrap();
     let client = RigChatModel::openai_compatible(MODEL, "fixture-key", url, REQUEST_TIMEOUT);
 
-    let result = client.chat(chat_request(Route::Responses)).await;
+    let result = client.chat(&chat_request(Route::Responses)).await;
 
     let first_byte = tokio::time::timeout(Duration::from_secs(1), server)
         .await

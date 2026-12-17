@@ -24,9 +24,13 @@
 //! let cases: Port<dyn CaseSystemPort> = Port::to(vendor);
 //! ```
 
+mod bound;
 mod config;
 mod port;
 
+pub use bound::{Acks, SystemAddress};
+#[doc(hidden)]
+pub use bound::{BoundSystem, SystemGroup};
 pub use config::SystemConfig;
 pub use port::Port;
 #[doc(hidden)]

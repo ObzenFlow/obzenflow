@@ -8,13 +8,14 @@
 //! returns pure stage descriptors, so post-lowering code cannot name a
 //! composite. Expansion content is validated in `composition::finish`;
 //! this module validates cross-composite collisions and rewrites external
-//! edges through boundary ports (D1): edges into a composite bind its input
-//! port, edges out resolve by the downstream's declared input type with
-//! default-port fallback, and ambiguity fails the build.
+//! edges through the inputs and outputs of each composite. Lowering binds each
+//! edge into a composite to its input. It resolves each edge out of a composite
+//! by the declared input type of the downstream stage, with the default output
+//! as the fallback. The build fails on an ambiguous edge.
 
 use crate::dsl::composition::{
-    CompositeBuildContext, CompositeBuildError, CompositeExpansion, FlowMember, PortResolveError,
-    ResolvedBoundary, ResolvedInternalFeed, ResolvedPort,
+    CompositeBuildContext, CompositeBuildError, CompositeExpansion, FlowMember, OutputResolveError,
+    ResolvedBoundary, ResolvedBoundarySpec, ResolvedInternalFeed,
 };
 use crate::dsl::stage_descriptor::StageDescriptor;
 use crate::dsl::topology::{
@@ -22,7 +23,7 @@ use crate::dsl::topology::{
 };
 use crate::dsl::typing::TypeHint;
 use crate::dsl::FlowBuildError;
-use obzenflow_topology::{CompositePortRef, EdgeKind, StageSubgraphMembership};
+use obzenflow_topology::{CompositeBoundaryRef, EdgeKind, StageSubgraphMembership};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone)]
@@ -46,18 +47,21 @@ pub struct TopologySubgraphSpec {
     pub parent_subgraph_id: Option<String>,
     pub collapsible: bool,
     pub schema_version: u32,
-    pub boundary_ports: Vec<ResolvedPort>,
+    pub inputs: Vec<ResolvedBoundarySpec>,
+    pub outputs: Vec<ResolvedBoundarySpec>,
 }
 
-/// Port annotations retained when a composite binding is rewritten to its
-/// physical member edge. This is the hand-off from type-directed DSL
-/// resolution to the durable topology manifest (FLOWIP-128a B3).
+/// `BoundaryEdgeBindingSpec` contains the composite output that an edge leaves
+/// and the composite input that the edge enters. Lowering sets them when it
+/// rewrites the edge to its physical member edge, and the flow build writes them
+/// on the edge of the topology.
 #[derive(Debug, Clone)]
 pub struct BoundaryEdgeBindingSpec {
     pub from_stage: String,
     pub to_stage: String,
     pub kind: EdgeKind,
-    pub ports: Vec<CompositePortRef>,
+    pub from_output: Option<CompositeBoundaryRef>,
+    pub to_input: Option<CompositeBoundaryRef>,
 }
 
 #[derive(Default)]
@@ -70,7 +74,6 @@ pub struct LoweringArtifacts {
     /// Composite boundaries keyed by authored binding for role-directed
     /// resolution and boundary diagnostics.
     pub boundaries: HashMap<String, ResolvedBoundary>,
-    /// Named port identities on rewritten physical boundary edges (B3).
     pub boundary_edges: Vec<BoundaryEdgeBindingSpec>,
 }
 
@@ -238,13 +241,8 @@ pub fn lower_composites(
             parent_subgraph_id: None,
             collapsible: true,
             schema_version: expansion.schema_version,
-            boundary_ports: expansion
-                .boundary
-                .outputs
-                .iter()
-                .chain(expansion.boundary.inputs.iter())
-                .cloned()
-                .collect(),
+            inputs: expansion.boundary.inputs.clone(),
+            outputs: expansion.boundary.outputs.clone(),
         });
 
         artifacts.internal_feeds.extend(expansion.feeds);
@@ -261,58 +259,57 @@ pub fn lower_composites(
         }
     }
 
-    // Port-directed external edge rewrite (D1). Inputs bind the single input
-    // port; outputs resolve by the downstream's declared input type with
-    // default fallback; ambiguity fails loud. Backward edges use the same
-    // rule. Targets are rewritten first so composite-to-composite edges see
-    // the resolved member when the source side looks up its hint.
     for edge in &mut external_edges {
         let (from, to, kind) = (&mut edge.from, &mut edge.to, &edge.kind);
-        let mut ports = Vec::new();
+        let mut to_input = None;
         if let Some(boundary) = artifacts.boundaries.get(to.as_str()) {
             let input = boundary.input();
-            ports.push(CompositePortRef::new(
+            to_input = Some(CompositeBoundaryRef::new(
                 boundary.subgraph_id.clone(),
                 input.name.clone(),
             ));
             *to = input.stage_name.clone();
         }
+        let mut from_output = None;
         if let Some(boundary) = artifacts.boundaries.get(from.as_str()) {
             let binding = from.clone();
             let hint = downstream_input_hint(&stages, to, edge.role);
-            let port = boundary.resolve_output(hint.as_ref()).map_err(|err| match err {
-                PortResolveError::Ambiguous {
-                    ports,
-                    input_display,
-                } => {
-                    let listed = ports
-                        .iter()
-                        .map(|p| format!("'{p}'"))
-                        .collect::<Vec<_>>()
-                        .join(" and ");
-                    build_error(format!(
-                        "composite '{binding}': ambiguous output port for downstream '{to}' (input '{input_display}' matches ports {listed}); bind explicitly via the composite's branch clause"
-                    ))
-                }
-                PortResolveError::NoDefaultPort => build_error(format!(
-                    "composite '{binding}': no default output port for downstream '{to}'"
-                )),
-            })?;
-            ports.push(CompositePortRef::new(
+            let output = boundary
+                .resolve_output(hint.as_ref())
+                .map_err(|err| match err {
+                    OutputResolveError::Ambiguous {
+                        outputs,
+                        input_display,
+                    } => {
+                        let listed = outputs
+                            .iter()
+                            .map(|output| format!("'{output}'"))
+                            .collect::<Vec<_>>()
+                            .join(" and ");
+                        build_error(format!(
+                            "composite '{binding}': ambiguous output for downstream '{to}' (its input type '{input_display}' matches outputs {listed}); bind explicitly via the composite's branch clause"
+                        ))
+                    }
+                    OutputResolveError::NoDefaultOutput => build_error(format!(
+                        "composite '{binding}': no default output for downstream '{to}'"
+                    )),
+                })?;
+            from_output = Some(CompositeBoundaryRef::new(
                 boundary.subgraph_id.clone(),
-                port.name.clone(),
+                output.name.clone(),
             ));
-            *from = port.stage_name.clone();
+            *from = output.stage_name.clone();
         }
         if edge.role == Some(JoinRole::Catalog) {
             join_catalogs.insert(to.clone(), from.clone());
         }
-        if !ports.is_empty() {
+        if from_output.is_some() || to_input.is_some() {
             artifacts.boundary_edges.push(BoundaryEdgeBindingSpec {
                 from_stage: from.clone(),
                 to_stage: to.clone(),
                 kind: *kind,
-                ports,
+                from_output,
+                to_input,
             });
         }
     }
