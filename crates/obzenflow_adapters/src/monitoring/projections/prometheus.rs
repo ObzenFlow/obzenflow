@@ -12,10 +12,11 @@ use obzenflow_core::event::status::processing_status::ErrorKind;
 use obzenflow_core::journal::read::{RunJournal, RunJournalKind};
 use obzenflow_core::metrics::{
     AppMetricsSnapshot, BoundaryDirection, CompositeContract, ContractMetricEdgeKey, ControlUnit,
-    ControlUnitOwner, HistogramSnapshot, InfraMetricsSnapshot, JournalMetricsSnapshot,
-    JournalWriteHealth, StageMetadata,
+    ControlUnitOwner, DurationBuckets, HistogramSnapshot, InfraMetricsSnapshot,
+    JournalMetricsSnapshot, JournalWriteHealth, StageMetadata, WorkStatus,
 };
 use obzenflow_core::{FlowId, StageId, StageKey};
+use std::collections::HashMap;
 use std::error::Error;
 use std::fmt::Write;
 
@@ -547,35 +548,18 @@ impl PrometheusProjection {
             writeln!(output)?;
         }
 
-        // Processing times
         if !snapshot.processing_times.is_empty() {
             writeln!(
                 output,
-                "# HELP obzenflow_processing_time_seconds Event processing duration in seconds"
+                "# HELP obzenflow_processing_time_seconds Time of each unit of work of the stage, with each wait in that time"
             )?;
             writeln!(output, "# TYPE obzenflow_processing_time_seconds histogram")?;
-
-            for (stage_id, hist) in &snapshot.processing_times {
-                if let Some(metadata) = snapshot.stage_metadata.get(stage_id) {
-                    let stage_id_str = stage_id.to_string();
-                    let flow_id_str = metadata.flow_id.map(|id| id.to_string());
-                    let mut labels: Vec<(&str, &str)> = vec![
-                        ("flow", &metadata.flow_name),
-                        ("stage", &metadata.name),
-                        ("stage_id", &stage_id_str),
-                    ];
-                    if let Some(flow_id) = flow_id_str.as_deref() {
-                        labels.insert(1, ("flow_id", flow_id));
-                    }
-                    self.render_histogram(
-                        output,
-                        "obzenflow_processing_time_seconds",
-                        &labels,
-                        hist,
-                        1_000_000_000.0, // Convert nanoseconds to seconds
-                    )?;
-                }
-            }
+            self.render_status_histograms(
+                output,
+                snapshot,
+                "obzenflow_processing_time_seconds",
+                &snapshot.processing_times,
+            )?;
             writeln!(output)?;
         }
 
@@ -729,26 +713,18 @@ impl PrometheusProjection {
             writeln!(output)?;
         }
 
-        // Flow latency histograms
         if !snapshot.flow_latency_seconds.is_empty() {
             writeln!(
                 output,
                 "# HELP obzenflow_flow_latency_seconds End-to-end flow latency in seconds"
             )?;
             writeln!(output, "# TYPE obzenflow_flow_latency_seconds histogram")?;
-
-            for (stage_id, histogram) in &snapshot.flow_latency_seconds {
-                if let Some(metadata) = snapshot.stage_metadata.get(stage_id) {
-                    let stage_id_str = stage_id.to_string();
-                    self.render_histogram(
-                        output,
-                        "obzenflow_flow_latency_seconds",
-                        &[("flow", &metadata.flow_name), ("stage_id", &stage_id_str)],
-                        histogram,
-                        1.0, // Already in seconds
-                    )?;
-                }
-            }
+            self.render_status_histograms(
+                output,
+                snapshot,
+                "obzenflow_flow_latency_seconds",
+                &snapshot.flow_latency_seconds,
+            )?;
             writeln!(output)?;
         }
 
@@ -2263,70 +2239,73 @@ impl PrometheusProjection {
         Ok(())
     }
 
-    /// Render a histogram in Prometheus format
-    fn render_histogram(
+    fn render_status_histograms(
         &self,
         output: &mut String,
+        snapshot: &AppMetricsSnapshot,
         metric_name: &str,
-        labels: &[(&str, &str)],
-        histogram: &HistogramSnapshot,
-        scale_factor: f64,
+        histograms: &HashMap<(StageId, WorkStatus), HistogramSnapshot>,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let label_str = format_labels(labels);
-
-        // Standard Prometheus buckets
-        let buckets = [
-            0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
-        ];
-
-        // For each bucket, count how many observations fall below it
-        for &bucket in &buckets {
-            let count = if histogram.count == 0 {
-                0
-            } else {
-                // Estimate bucket count based on percentiles
-                // This is approximate but good enough for monitoring
-                let bucket_ns = bucket * scale_factor; // Convert bucket seconds to nanoseconds
-                if bucket_ns <= histogram.min {
-                    0
-                } else if bucket_ns >= histogram.max {
-                    histogram.count
-                } else {
-                    // Linear interpolation between known percentiles
-                    estimate_bucket_count(histogram, bucket_ns)
-                }
-            };
-
-            writeln!(
-                output,
-                "{metric_name}_bucket{{{label_str},le=\"{bucket}\"}} {count}"
-            )?;
+        let mut series: Vec<_> = histograms
+            .iter()
+            .filter_map(|((stage_id, status), histogram)| {
+                snapshot
+                    .stage_metadata
+                    .get(stage_id)
+                    .map(|metadata| (metadata, *stage_id, *status, histogram))
+            })
+            .collect();
+        series.sort_by(|left, right| {
+            (&left.0.name, left.1, left.2.label()).cmp(&(&right.0.name, right.1, right.2.label()))
+        });
+        for (metadata, stage_id, status, histogram) in series {
+            let stage_id = stage_id.to_string();
+            let flow_id = metadata.flow_id.map(|id| id.to_string());
+            let mut labels: Vec<(&str, &str)> = vec![
+                ("flow", &metadata.flow_name),
+                ("stage", &metadata.name),
+                ("stage_id", &stage_id),
+                ("status", status.label()),
+            ];
+            if let Some(flow_id) = flow_id.as_deref() {
+                labels.insert(1, ("flow_id", flow_id));
+            }
+            render_histogram(output, metric_name, &labels, histogram)?;
         }
-
-        // +Inf bucket
-        writeln!(
-            output,
-            "{}_bucket{{{},le=\"+Inf\"}} {}",
-            metric_name, label_str, histogram.count
-        )?;
-
-        // Sum and count
-        writeln!(
-            output,
-            "{}_sum{{{}}} {}",
-            metric_name,
-            label_str,
-            histogram.sum / scale_factor
-        )?;
-
-        writeln!(
-            output,
-            "{}_count{{{}}} {}",
-            metric_name, label_str, histogram.count
-        )?;
-
         Ok(())
     }
+}
+
+fn render_histogram(
+    output: &mut String,
+    metric_name: &str,
+    labels: &[(&str, &str)],
+    histogram: &HistogramSnapshot,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let label_str = format_labels(labels);
+    for (bound, cumulative) in DurationBuckets::BOUNDS.iter().zip(histogram.buckets) {
+        writeln!(
+            output,
+            "{metric_name}_bucket{{{label_str},le=\"{}\"}} {cumulative}",
+            bound.as_secs_f64()
+        )?;
+    }
+    writeln!(
+        output,
+        "{metric_name}_bucket{{{label_str},le=\"+Inf\"}} {}",
+        histogram.count
+    )?;
+    writeln!(
+        output,
+        "{metric_name}_sum{{{label_str}}} {}",
+        histogram.sum.as_secs_f64()
+    )?;
+    writeln!(
+        output,
+        "{metric_name}_count{{{label_str}}} {}",
+        histogram.count
+    )?;
+    Ok(())
 }
 
 fn journal_kind_label(kind: RunJournalKind) -> &'static str {
@@ -2817,65 +2796,6 @@ fn format_labels(labels: &[(&str, &str)]) -> String {
         .join(",")
 }
 
-/// Estimate bucket count based on percentiles
-fn estimate_bucket_count(histogram: &HistogramSnapshot, bucket_value: f64) -> u64 {
-    // Get percentiles - they're stored as Percentile enum and values are in nanoseconds
-    let p50 = histogram
-        .percentiles
-        .get(&obzenflow_core::metrics::Percentile::P50)
-        .copied();
-    let p90 = histogram
-        .percentiles
-        .get(&obzenflow_core::metrics::Percentile::P90)
-        .copied();
-    let p95 = histogram
-        .percentiles
-        .get(&obzenflow_core::metrics::Percentile::P95)
-        .copied();
-    let p99 = histogram
-        .percentiles
-        .get(&obzenflow_core::metrics::Percentile::P99)
-        .copied();
-    let p999 = histogram
-        .percentiles
-        .get(&obzenflow_core::metrics::Percentile::P999)
-        .copied();
-
-    // If we have percentiles, use them for accurate bucket estimation
-    if let (Some(p50_val), Some(p90_val), Some(p95_val), Some(p99_val)) = (p50, p90, p95, p99) {
-        if bucket_value <= p50_val {
-            (histogram.count as f64 * 0.5) as u64
-        } else if bucket_value <= p90_val {
-            (histogram.count as f64 * 0.9) as u64
-        } else if bucket_value <= p95_val {
-            (histogram.count as f64 * 0.95) as u64
-        } else if bucket_value <= p99_val {
-            (histogram.count as f64 * 0.99) as u64
-        } else if let Some(p999_val) = p999 {
-            if bucket_value <= p999_val {
-                (histogram.count as f64 * 0.999) as u64
-            } else {
-                histogram.count
-            }
-        } else {
-            histogram.count
-        }
-    } else {
-        // Fallback to simple ratio if no percentiles available
-        if histogram.max > histogram.min {
-            let ratio = (bucket_value - histogram.min) / (histogram.max - histogram.min);
-            (histogram.count as f64 * ratio.clamp(0.0, 1.0)) as u64
-        } else {
-            // All values are the same
-            if bucket_value >= histogram.max {
-                histogram.count
-            } else {
-                0
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2934,6 +2854,192 @@ mod tests {
             escape_label(&stage_id.to_string())
         );
         assert!(output.contains(&expected));
+    }
+
+    fn counted(durations: &[obzenflow_core::time::MetricsDuration]) -> HistogramSnapshot {
+        let mut buckets = DurationBuckets::default();
+        let mut sum_nanos = 0u64;
+        for duration in durations {
+            buckets.record(*duration);
+            sum_nanos += duration.as_nanos();
+        }
+        HistogramSnapshot::counted(durations.len() as u64, sum_nanos, &buckets)
+    }
+
+    fn histogram_snapshot(
+        stages: &[(StageId, &str, obzenflow_core::event::context::StageType)],
+    ) -> AppMetricsSnapshot {
+        let mut snapshot = AppMetricsSnapshot::default();
+        for (stage_id, name, stage_type) in stages {
+            snapshot.stage_metadata.insert(
+                *stage_id,
+                StageMetadata {
+                    name: name.to_string(),
+                    flow_name: "order_flow".to_string(),
+                    stage_type: *stage_type,
+                    reference_mode: None,
+                    flow_id: None,
+                },
+            );
+        }
+        snapshot
+    }
+
+    fn rendered(snapshot: AppMetricsSnapshot) -> String {
+        PrometheusProjection::new()
+            .render(&MetricsReadView {
+                app: Some(std::sync::Arc::new(snapshot)),
+                ..Default::default()
+            })
+            .unwrap()
+    }
+
+    fn series_lines<'a>(output: &'a str, metric: &str, labels: &str) -> Vec<&'a str> {
+        output
+            .lines()
+            .filter(|line| line.starts_with(metric) && line.contains(labels))
+            .collect()
+    }
+
+    #[test]
+    fn processing_histogram_known_counts_renders_cumulative() {
+        use obzenflow_core::time::MetricsDuration;
+        let stage = StageId::new();
+        let mut snapshot = histogram_snapshot(&[(
+            stage,
+            "validation",
+            obzenflow_core::event::context::StageType::Transform,
+        )]);
+        snapshot.processing_times.insert(
+            (stage, WorkStatus::Success),
+            counted(&[
+                MetricsDuration::from_micros(44),
+                MetricsDuration::from_micros(900),
+                MetricsDuration::from_micros(5_900),
+                MetricsDuration::from_secs(601),
+            ]),
+        );
+        let output = rendered(snapshot);
+        let labels = format!("stage=\"validation\",stage_id=\"{stage}\",status=\"success\"");
+        let lines = series_lines(&output, "obzenflow_processing_time_seconds", &labels);
+        let bucket = |le: &str| {
+            lines
+                .iter()
+                .find(|line| line.contains(&format!("le=\"{le}\"}}")))
+                .and_then(|line| line.rsplit(' ').next())
+                .map(|count| count.parse::<u64>().unwrap())
+        };
+        assert_eq!(bucket("0.0001"), Some(1));
+        assert_eq!(bucket("0.0005"), Some(1));
+        assert_eq!(bucket("0.001"), Some(2));
+        assert_eq!(bucket("0.005"), Some(2));
+        assert_eq!(bucket("0.01"), Some(3));
+        assert_eq!(bucket("300"), Some(3));
+        assert_eq!(bucket("600"), Some(3));
+        assert_eq!(bucket("+Inf"), Some(4));
+        assert_eq!(lines.len(), DurationBuckets::LEN + 3);
+        assert!(output.contains(
+            "# HELP obzenflow_processing_time_seconds Time of each unit of work of the stage, with each wait in that time"
+        ));
+        assert!(output.contains(&format!(
+            "obzenflow_processing_time_seconds_count{{flow=\"order_flow\",{labels}}} 4"
+        )));
+    }
+
+    #[test]
+    fn latency_histogram_known_counts_renders_cumulative() {
+        use obzenflow_core::time::MetricsDuration;
+        let sink = StageId::new();
+        let mut snapshot = histogram_snapshot(&[(
+            sink,
+            "paid_orders",
+            obzenflow_core::event::context::StageType::Sink,
+        )]);
+        snapshot.flow_latency_seconds.insert(
+            (sink, WorkStatus::Success),
+            counted(&[
+                MetricsDuration::from_millis(25),
+                MetricsDuration::from_millis(26),
+                MetricsDuration::from_secs(61),
+            ]),
+        );
+        let output = rendered(snapshot);
+        let labels = format!("stage=\"paid_orders\",stage_id=\"{sink}\",status=\"success\"");
+        let cumulative: Vec<u64> =
+            series_lines(&output, "obzenflow_flow_latency_seconds_bucket", &labels)
+                .iter()
+                .map(|line| line.rsplit(' ').next().unwrap().parse().unwrap())
+                .collect();
+        assert_eq!(
+            cumulative,
+            [0, 0, 0, 0, 0, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3]
+        );
+        assert!(output.contains(&format!(
+            "obzenflow_flow_latency_seconds_sum{{flow=\"order_flow\",{labels}}} 61.051"
+        )));
+    }
+
+    #[test]
+    fn flow_latency_series_returns_sink_labels() {
+        use obzenflow_core::event::context::StageType;
+        use obzenflow_core::time::MetricsDuration;
+        let sink = StageId::new();
+        let totals = StageId::new();
+        let flow_id = FlowId::new();
+        let mut snapshot = histogram_snapshot(&[
+            (sink, "paid_orders", StageType::Sink),
+            (totals, "day_totals", StageType::Stateful),
+        ]);
+        for metadata in snapshot.stage_metadata.values_mut() {
+            metadata.flow_id = Some(flow_id);
+        }
+        for stage in [sink, totals] {
+            snapshot.flow_latency_seconds.insert(
+                (stage, WorkStatus::Success),
+                counted(&[MetricsDuration::from_millis(3)]),
+            );
+        }
+        let output = rendered(snapshot);
+        for (name, stage) in [("paid_orders", sink), ("day_totals", totals)] {
+            let count = format!(
+                "obzenflow_flow_latency_seconds_count{{flow=\"order_flow\",flow_id=\"{flow_id}\",stage=\"{name}\",stage_id=\"{stage}\",status=\"success\"}} 1"
+            );
+            assert!(output.contains(&count), "missing {count}");
+        }
+    }
+
+    #[test]
+    fn latency_error_counts_renders_status_series() {
+        use obzenflow_core::time::MetricsDuration;
+        let sink = StageId::new();
+        let mut snapshot = histogram_snapshot(&[(
+            sink,
+            "paid_orders",
+            obzenflow_core::event::context::StageType::Sink,
+        )]);
+        snapshot.flow_latency_seconds.insert(
+            (sink, WorkStatus::Success),
+            counted(&[
+                MetricsDuration::from_millis(2),
+                MetricsDuration::from_millis(3),
+            ]),
+        );
+        snapshot.flow_latency_seconds.insert(
+            (sink, WorkStatus::Error),
+            counted(&[MetricsDuration::from_secs(2)]),
+        );
+        let output = rendered(snapshot);
+        for (status, count) in [("success", 2), ("error", 1)] {
+            let labels = format!("stage_id=\"{sink}\",status=\"{status}\"");
+            let infinite = series_lines(&output, "obzenflow_flow_latency_seconds_bucket", &labels)
+                .into_iter()
+                .find(|line| line.contains("le=\"+Inf\""))
+                .unwrap();
+            assert!(infinite.ends_with(&format!(" {count}")));
+            assert!(output.contains(&format!(
+                "obzenflow_flow_latency_seconds_count{{flow=\"order_flow\",stage=\"paid_orders\",{labels}}} {count}"
+            )));
+        }
     }
 
     fn retry_view(

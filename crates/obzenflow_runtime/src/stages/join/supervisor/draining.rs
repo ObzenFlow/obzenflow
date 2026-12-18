@@ -86,6 +86,7 @@ async fn finalize<H: UnifiedJoinHandler + Clone + std::fmt::Debug + Send + Sync 
     let empty_state = handler.initial_state();
     let mut final_state = std::mem::replace(&mut ctx.handler_state, empty_state);
 
+    ctx.instrumentation.invocation_started();
     let mut events = match handler.on_stream_eof(
         &mut final_state,
         final_eof.authored(),
@@ -122,6 +123,7 @@ async fn finalize<H: UnifiedJoinHandler + Clone + std::fmt::Debug + Send + Sync 
             causal: crate::supervised_base::publication::capture(),
             event,
             scope,
+            held: None,
         }));
     if !ctx.pending_outputs.is_empty() {
         ctx.pending_parent = Some(final_eof.clone());

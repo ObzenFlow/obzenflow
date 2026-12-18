@@ -4,6 +4,7 @@
 
 use crate::messaging::DeliveredRecord;
 use crate::messaging::PollResult;
+use crate::metrics::instrumentation::HeldInput;
 use crate::stages::common::handlers::UnifiedJoinHandler;
 use crate::stages::common::heartbeat::HeartbeatProcessingGuard;
 use crate::stages::common::supervision::backpressure_drain::{
@@ -15,6 +16,7 @@ use obzenflow_core::event::provenance::FlowContext;
 use obzenflow_core::event::vector_clock::CausalOrderingService;
 use obzenflow_core::event::{ChainEventFactory, ChainPayload};
 use obzenflow_core::journal::AppendOptions;
+use obzenflow_core::metrics::WorkStatus;
 use obzenflow_core::{ChainEvent, WriterId};
 use obzenflow_fsm::StateVariant;
 use std::collections::VecDeque;
@@ -214,6 +216,7 @@ async fn handle_reference_envelope<
             let heartbeat_state = ctx.heartbeat.as_ref().map(|h| h.state.clone());
             common::observe_join_input(ctx, scope, delivery_snapshot.as_ref(), None).await?;
 
+            ctx.instrumentation.invocation_started();
             ctx.instrumentation
                 .in_flight_count
                 .fetch_add(1, Ordering::Relaxed);
@@ -235,17 +238,9 @@ async fn handle_reference_envelope<
             if let Some(state) = &heartbeat_state {
                 state.record_last_consumed(event_id);
             }
-            let duration = start.elapsed();
             ctx.instrumentation
                 .in_flight_count
                 .fetch_sub(1, Ordering::Relaxed);
-
-            ctx.instrumentation.record_processing_time(duration);
-            if ctx.instrumentation.check_anomaly(duration) {
-                ctx.instrumentation
-                    .anomalies_total
-                    .fetch_add(1, Ordering::Relaxed);
-            }
             ctx.instrumentation
                 .events_processed_total
                 .fetch_add(1, Ordering::Relaxed);
@@ -270,10 +265,12 @@ async fn handle_reference_envelope<
                         source_id,
                         events.into(),
                         Some(&envelope),
+                        HeldInput::new(start, WorkStatus::Success),
                     )
                     .await?;
                 }
                 Err(err) => {
+                    HeldInput::new(start, WorkStatus::Error).release(&ctx.instrumentation);
                     if let Some(fatal) = err.as_fatal() {
                         common::record_join_stage_fatal(
                             ctx,
@@ -437,6 +434,7 @@ async fn handle_stream_envelope<
 
             let merged_parent = envelope.clone();
 
+            ctx.instrumentation.invocation_started();
             ctx.instrumentation
                 .in_flight_count
                 .fetch_add(1, Ordering::Relaxed);
@@ -458,17 +456,9 @@ async fn handle_stream_envelope<
             if let Some(state) = &heartbeat_state {
                 state.record_last_consumed(event_id);
             }
-            let duration = start.elapsed();
             ctx.instrumentation
                 .in_flight_count
                 .fetch_sub(1, Ordering::Relaxed);
-
-            ctx.instrumentation.record_processing_time(duration);
-            if ctx.instrumentation.check_anomaly(duration) {
-                ctx.instrumentation
-                    .anomalies_total
-                    .fetch_add(1, Ordering::Relaxed);
-            }
             ctx.instrumentation
                 .events_processed_total
                 .fetch_add(1, Ordering::Relaxed);
@@ -497,10 +487,12 @@ async fn handle_stream_envelope<
                         source_id,
                         events.into(),
                         Some(&merged_parent),
+                        HeldInput::new(start, WorkStatus::Success),
                     )
                     .await?;
                 }
                 Err(err) => {
+                    HeldInput::new(start, WorkStatus::Error).release(&ctx.instrumentation);
                     if let Some(fatal) = err.as_fatal() {
                         common::record_join_stage_fatal(
                             ctx,
@@ -1204,8 +1196,10 @@ async fn write_outputs_and_ack<H: UnifiedJoinHandler>(
     source_id: obzenflow_core::StageId,
     outputs: VecDeque<ChainEvent>,
     pending_parent: Option<&DeliveredRecord<ChainPayload>>,
+    held: HeldInput,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if outputs.is_empty() {
+        held.release(&ctx.instrumentation);
         if let Some(reader) = ctx.backpressure_readers.get(&source_id) {
             reader.ack_consumed(1);
         }
@@ -1223,12 +1217,15 @@ async fn write_outputs_and_ack<H: UnifiedJoinHandler>(
         subscription.last_delivered_stage_input_position(),
         subscription.last_delivered_generation(),
     );
+    let last = outputs.len() - 1;
     let mut outputs: VecDeque<PendingOutput> = outputs
         .into_iter()
-        .map(|event| PendingOutput {
+        .enumerate()
+        .map(|(index, event)| PendingOutput {
             causal: publication::capture(),
             event,
             scope,
+            held: (index == last).then_some(held),
         })
         .collect();
 

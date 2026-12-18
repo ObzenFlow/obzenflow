@@ -10,8 +10,8 @@
 #[doc(hidden)]
 pub mod composite;
 pub mod control_unit;
+pub mod duration_buckets;
 pub mod observer;
-pub mod percentile;
 pub mod primitives;
 pub mod snapshot_exporter;
 pub mod snapshots;
@@ -29,7 +29,7 @@ pub use composite::{
     CompositeDurationAccumulator,
 };
 pub use control_unit::{ControlSurface, ControlUnit, ControlUnitOwner};
-pub use percentile::{Percentile, PercentileExt};
+pub use duration_buckets::DurationBuckets;
 pub use primitives::{Counter, Gauge, Histogram};
 pub use snapshot_exporter::MetricsSnapshotExporter;
 pub use snapshots::{
@@ -37,5 +37,5 @@ pub use snapshots::{
     ContractMetricViolationKey, ContractMetricsSnapshot, ContractViolationCauseLabel,
     FlowLifecycleMetricsSnapshot, FlowMetricsSnapshot, HistogramSnapshot, InfraMetricsSnapshot,
     JournalMetricsSnapshot, JournalReaderPosition, JournalWriteHealth, StageInfraMetrics,
-    StageMetadata, StageMetricsSnapshot,
+    StageMetadata, StageMetricsSnapshot, WorkStatus,
 };

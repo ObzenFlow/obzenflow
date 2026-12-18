@@ -656,7 +656,7 @@ impl<H: Send + Sync + 'static> FiniteSourceAction<H> {
                         obzenflow_core::event::context::StageType::FiniteSource,
                     ),
                     message,
-                    ctx.instrumentation.as_ref(),
+                    &ctx.instrumentation,
                     ctx.failure_causal_event_id,
                 )
                 .await?;

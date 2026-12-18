@@ -25,7 +25,7 @@ use crate::metrics::composite::{
     CompositeDurationInvalid, CompositeMemberHealth,
 };
 use crate::metrics::control_unit::ControlUnit;
-use crate::metrics::Percentile;
+use crate::metrics::DurationBuckets;
 use crate::time::MetricsDuration;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -59,8 +59,7 @@ pub struct AppMetricsSnapshot {
     /// Error counts by stage and ErrorKind
     pub error_counts_by_kind: HashMap<StageId, HashMap<ErrorKind, u64>>,
 
-    /// Processing time histograms by stage (in seconds)
-    pub processing_times: HashMap<StageId, HistogramSnapshot>,
+    pub processing_times: HashMap<(StageId, WorkStatus), HistogramSnapshot>,
 
     /// In-flight events by stage
     pub in_flight: HashMap<StageId, f64>,
@@ -83,8 +82,7 @@ pub struct AppMetricsSnapshot {
     /// Event loops with work by stage
     pub event_loops_with_work_total: HashMap<StageId, u64>,
 
-    /// Flow-level latency histograms by flow name (in seconds)
-    pub flow_latency_seconds: HashMap<StageId, HistogramSnapshot>,
+    pub flow_latency_seconds: HashMap<(StageId, WorkStatus), HistogramSnapshot>,
 
     /// Dropped events by flow name
     pub dropped_events: HashMap<StageId, f64>,
@@ -341,23 +339,45 @@ pub struct AiChunkingMetricsSnapshot {
     pub budget_overhead_tokens: Option<u64>,
 }
 
-/// Histogram data for a single metric
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// `HistogramSnapshot` holds one counted population of durations. Each entry of `buckets`
+/// is the number of durations at or under the bound of `DurationBuckets::BOUNDS` at the
+/// same position.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HistogramSnapshot {
-    /// Number of observations
     pub count: u64,
+    pub sum: MetricsDuration,
+    pub buckets: [u64; DurationBuckets::LEN],
+}
 
-    /// Sum of all observations
-    pub sum: f64,
+impl HistogramSnapshot {
+    /// `HistogramSnapshot::counted` makes the snapshot of a population from its count, its
+    /// sum in nanoseconds and its counted buckets.
+    pub fn counted(count: u64, sum_nanos: u64, buckets: &DurationBuckets) -> Self {
+        Self {
+            count,
+            sum: MetricsDuration::from_nanos(sum_nanos),
+            buckets: buckets.cumulative(),
+        }
+    }
+}
 
-    /// Minimum value observed
-    pub min: f64,
+/// `WorkStatus` is the outcome of the work that a duration or a latency series counts:
+/// served work or failed work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkStatus {
+    Success,
+    Error,
+}
 
-    /// Maximum value observed
-    pub max: f64,
-
-    /// Percentiles (0.5, 0.9, 0.95, 0.99)
-    pub percentiles: HashMap<Percentile, f64>,
+impl WorkStatus {
+    /// `WorkStatus::label` gives the value of the `status` label of the series.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Error => "error",
+        }
+    }
 }
 
 /// Flow-level metrics
@@ -414,13 +434,6 @@ pub struct StageMetricsSnapshot {
 
     /// Number of in-flight events at snapshot time
     pub in_flight: Option<u32>,
-
-    /// Recent latency percentiles in milliseconds
-    pub recent_p50_ms: Option<u64>,
-    pub recent_p90_ms: Option<u64>,
-    pub recent_p95_ms: Option<u64>,
-    pub recent_p99_ms: Option<u64>,
-    pub recent_p999_ms: Option<u64>,
 
     /// Actual sum of processing times (nanoseconds) - never reconstructed from percentiles
     /// FLOWIP-059a-3: This field tracks the real sum for accurate histogram _sum export.
@@ -630,10 +643,8 @@ impl Default for HistogramSnapshot {
     fn default() -> Self {
         Self {
             count: 0,
-            sum: 0.0,
-            min: f64::INFINITY,
-            max: f64::NEG_INFINITY,
-            percentiles: HashMap::new(),
+            sum: MetricsDuration::ZERO,
+            buckets: [0; DurationBuckets::LEN],
         }
     }
 }

@@ -49,11 +49,17 @@ pub struct SourcePollReport {
     /// boundary policy, output staging, and idle delay are excluded.
     pub poll_duration: Duration,
     pub retry_after: Option<Duration>,
+    pub held_since: std::time::Instant,
 }
 
 impl SourcePollReport {
-    pub(crate) fn from_erased(invocation: ErasedSourceInvocation, poll_duration: Duration) -> Self {
+    pub(crate) fn from_erased(
+        invocation: ErasedSourceInvocation,
+        poll_duration: Duration,
+        poll_started: std::time::Instant,
+    ) -> Self {
         let retry_after = invocation.retry_after();
+        let held_since = invocation.found_at().unwrap_or(poll_started);
         let result = match invocation.into_outcome() {
             ErasedSourceOutcome::Completed(ErasedSourceCompletion::Batch(events)) => {
                 SourcePollResult::Completed(SourcePollCompletion::Batch(events))
@@ -68,6 +74,7 @@ impl SourcePollReport {
             result,
             poll_duration,
             retry_after,
+            held_since,
         }
     }
 }

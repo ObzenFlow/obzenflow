@@ -1544,6 +1544,62 @@ async fn held_member_past_deadline_commits_once() {
     assert_eq!(facts(&rows), 1, "the held member advances to its record");
 }
 
+#[tokio::test]
+async fn push_source_wait_counts_no_duration() {
+    let wait = Duration::from_millis(300);
+    let (sender, receiver) = crate::events::source_channel::<Row>(1);
+    let (source, ports, declarations) = admitted::<
+        dyn crate::stages::common::handlers::UnifiedAsyncInfiniteSourceHandler,
+        _,
+    >(ChannelRows(crate::systems::Port::to(receiver)));
+    let (stage, resources, journals) = resources_with_ports(ports, declarations).await;
+    let config = infinite::InfiniteSourceConfig::new(stage, "input", "lifecycle");
+    let handle = infinite::AsyncInfiniteSourceBuilder::new(source, config, resources)
+        .build()
+        .await
+        .unwrap();
+    for event in [
+        infinite::InfiniteSourceEvent::Initialize,
+        infinite::InfiniteSourceEvent::Ready,
+        infinite::InfiniteSourceEvent::Start,
+    ] {
+        handle.send_event(event).await.unwrap();
+    }
+    tokio::time::sleep(wait).await;
+    sender.send(Row).await.expect("the channel has space");
+    let fact = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let rows = journals.data.read_all_unordered().await.unwrap();
+            if let Some(fact) = rows
+                .into_iter()
+                .find(|row| matches!(row.payload, ChainPayload::Fact(_)))
+            {
+                break fact;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the pushed event publishes its record");
+    handle
+        .send_event(infinite::InfiniteSourceEvent::BeginDrain)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), handle.wait_for_completion())
+        .await
+        .expect("source terminates")
+        .expect("source completes");
+
+    let packet = fact.envelope.observability.clone().expect("a capture");
+    let duration = packet.processing_time.expect("the record ends its poll");
+    assert!(
+        duration < obzenflow_core::time::MetricsDuration::from_millis(250),
+        "the wait for the event counts in the duration: {duration:?}"
+    );
+    let timing = packet.runtime.unwrap().timing.unwrap();
+    assert_eq!(timing.success.processing_time_count, 1);
+}
+
 mod channel_lifecycle {
     use super::*;
     use crate::events::{

@@ -5,8 +5,9 @@
 use super::*;
 use crate::ai::{AiProvider, LlmHashes, LlmObservability};
 use crate::event::observability::{
-    CaptureReason, CaptureScope, CaptureSeq, CaptureStamp, ExecutionProgress, ObservabilityContext,
-    RuntimeObservability, RuntimeSnapshot,
+    CaptureReason, CaptureScope, CaptureSeq, CaptureStamp, ExecutionProgress, FlowLatency,
+    LatencyPopulation, MeasurementWindow, ObservabilityContext, RuntimeObservability,
+    RuntimeSnapshot, TimingMeasurements, TimingPopulation,
 };
 use crate::event::payloads::execution_payload::ExecutionPayload;
 use crate::event::payloads::system_payload::PipelineLifecycleEvent;
@@ -20,6 +21,8 @@ use crate::event::status::processing_status::ProcessingStatus;
 use crate::event::vector_clock::VectorClock;
 use crate::event::EventKind;
 use crate::id::{CompositeId, FlowId, SystemId};
+use crate::metrics::DurationBuckets;
+use crate::time::MetricsDuration;
 use crate::{ChainEvent, EventId, JournalWriterId, ReaderGeneration, StageId, WriterId};
 use chrono::{TimeZone, Utc};
 use serde_json::json;
@@ -404,7 +407,6 @@ fn invalid_or_oversized_observations_are_omitted_without_changing_the_committed_
 
 #[test]
 fn malformed_timing_omits_only_its_family_and_measured_zero_remains_present() {
-    use crate::event::observability::{MeasurementWindow, TimingMeasurements};
     let original = chain_record(ChainPayload::Fact(Value::Null), "example.null");
     let journal = original.envelope.provenance.journal.clone();
     let mut authored = original.into_authored();
@@ -417,13 +419,12 @@ fn malformed_timing_omits_only_its_family_and_measured_zero_remains_present() {
         .as_mut()
         .unwrap()
         .timing = Some(TimingMeasurements {
-        processing_time_count: 0,
-        processing_time_sum_nanos: 0,
-        recent_p50_ms: Some(0),
-        recent_p90_ms: None,
-        recent_p95_ms: None,
-        recent_p99_ms: None,
-        recent_p999_ms: None,
+        success: TimingPopulation {
+            processing_time_count: 0,
+            processing_time_sum_nanos: 0,
+            processing_time_buckets: DurationBuckets::from_counts(one_count_at_first_bound()),
+        },
+        error: None,
         window: MeasurementWindow {
             started_at_ms: 1,
             ended_at_ms: 2,
@@ -439,6 +440,81 @@ fn malformed_timing_omits_only_its_family_and_measured_zero_remains_present() {
         .unwrap();
     assert_eq!(runtime.in_flight, Some(0));
     assert!(runtime.timing.is_none());
+}
+
+fn one_count_at_first_bound() -> [u64; DurationBuckets::LEN] {
+    let mut counts = [0; DurationBuckets::LEN];
+    counts[0] = 1;
+    counts
+}
+
+fn latency_with_success(population: LatencyPopulation) -> FlowLatency {
+    FlowLatency {
+        success: population,
+        error: None,
+        window: MeasurementWindow {
+            started_at_ms: 1,
+            ended_at_ms: 2,
+        },
+    }
+}
+
+#[test]
+fn latency_unbalanced_buckets_fails_validation() {
+    let unbalanced = latency_with_success(LatencyPopulation {
+        flow_latency_count: 0,
+        flow_latency_sum_nanos: 0,
+        flow_latency_buckets: DurationBuckets::from_counts(one_count_at_first_bound()),
+    });
+    assert!(!unbalanced.is_valid());
+    let mut balanced = LatencyPopulation::default();
+    balanced.record(MetricsDuration::from_micros(40));
+    assert!(latency_with_success(balanced).is_valid());
+    let empty_error = FlowLatency {
+        error: Some(LatencyPopulation::default()),
+        ..latency_with_success(balanced)
+    };
+    assert!(!empty_error.is_valid());
+}
+
+#[test]
+fn latency_malformed_capture_keeps_timing() {
+    let original = chain_record(ChainPayload::Fact(Value::Null), "example.null");
+    let journal = original.envelope.provenance.journal.clone();
+    let mut authored = original.into_authored();
+    let mut served = TimingPopulation::default();
+    served.record(MetricsDuration::from_millis(3));
+    let runtime = authored
+        .envelope
+        .observability
+        .as_mut()
+        .unwrap()
+        .runtime
+        .as_mut()
+        .unwrap();
+    runtime.timing = Some(TimingMeasurements {
+        success: served,
+        error: None,
+        window: MeasurementWindow {
+            started_at_ms: 1,
+            ended_at_ms: 2,
+        },
+    });
+    runtime.latency = Some(latency_with_success(LatencyPopulation {
+        flow_latency_count: 0,
+        flow_latency_sum_nanos: 7,
+        flow_latency_buckets: DurationBuckets::default(),
+    }));
+    let committed = JournalRecord::<ChainPayload>::commit_event(authored, journal).unwrap();
+    let runtime = committed
+        .into_parts()
+        .0
+        .observability
+        .unwrap()
+        .runtime
+        .unwrap();
+    assert!(runtime.latency.is_none());
+    assert_eq!(runtime.timing.unwrap().success, served);
 }
 
 #[test]

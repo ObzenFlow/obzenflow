@@ -6,9 +6,10 @@
 
 use crate::backpressure::BackpressureReader;
 use crate::effects::EffectInvocationContext;
-use crate::metrics::instrumentation::process_with_instrumentation_no_count;
+use crate::metrics::instrumentation::{latency_since, HeldInput};
 use crate::stages::common::handlers::{
-    StatefulOutputContext, StatefulTerminationKind, TerminalValidation, UnifiedStatefulHandler,
+    StatefulOutputContext, StatefulOutputs, StatefulTerminationKind, TerminalValidation,
+    UnifiedStatefulHandler,
 };
 use crate::stages::common::heartbeat::HeartbeatProcessingGuard;
 use crate::stages::common::supervision::backpressure_drain::{
@@ -30,6 +31,7 @@ use obzenflow_core::event::payloads::flow_control_payload::{EofKind, FlowControl
 use obzenflow_core::event::status::processing_status::ErrorKind;
 use obzenflow_core::event::ChainPayload;
 use obzenflow_core::journal::AppendOptions;
+use obzenflow_core::metrics::WorkStatus;
 use obzenflow_core::{StageId, WriterId};
 use obzenflow_fsm::StateVariant;
 use std::collections::HashMap;
@@ -189,6 +191,7 @@ pub(super) async fn dispatch_draining<
                     }
                     let heartbeat_state = ctx.heartbeat.as_ref().map(|h| h.state.clone());
 
+                    ctx.instrumentation.invocation_started();
                     ctx.instrumentation
                         .in_flight_count
                         .fetch_add(1, Ordering::Relaxed);
@@ -245,11 +248,10 @@ pub(super) async fn dispatch_draining<
                             ));
                         }
                         if let Some(fatal) = err.as_fatal() {
-                            let duration = start.elapsed();
                             ctx.instrumentation
                                 .in_flight_count
                                 .fetch_sub(1, Ordering::Relaxed);
-                            ctx.instrumentation.record_processing_time(duration);
+                            HeldInput::new(start, WorkStatus::Error).release(&ctx.instrumentation);
                             ctx.instrumentation.record_error(err.kind());
                             let writer_id = ctx.writer_id.ok_or_else(|| {
                                 "fatal stateful drain input has no stage writer id".to_string()
@@ -284,16 +286,10 @@ pub(super) async fn dispatch_draining<
                             envelope.view(),
                             &ctx.stage_name,
                         ) {
-                            let duration = start.elapsed();
                             ctx.instrumentation
                                 .in_flight_count
                                 .fetch_sub(1, Ordering::Relaxed);
-                            ctx.instrumentation.record_processing_time(duration);
-                            if ctx.instrumentation.check_anomaly(duration) {
-                                ctx.instrumentation
-                                    .anomalies_total
-                                    .fetch_add(1, Ordering::Relaxed);
-                            }
+                            HeldInput::new(start, WorkStatus::Error).release(&ctx.instrumentation);
                             ctx.instrumentation.record_error(err.kind());
                             return Ok(directive);
                         }
@@ -303,16 +299,26 @@ pub(super) async fn dispatch_draining<
                     if let Some(state) = &heartbeat_state {
                         state.record_last_consumed(event_id);
                     }
-                    let duration = start.elapsed();
                     ctx.instrumentation
                         .in_flight_count
                         .fetch_sub(1, Ordering::Relaxed);
-
-                    ctx.instrumentation.record_processing_time(duration);
-                    if ctx.instrumentation.check_anomaly(duration) {
-                        ctx.instrumentation
-                            .anomalies_total
-                            .fetch_add(1, Ordering::Relaxed);
+                    let status = if accumulate_result.is_ok() {
+                        WorkStatus::Success
+                    } else {
+                        WorkStatus::Error
+                    };
+                    HeldInput::new(start, status).release(&ctx.instrumentation);
+                    if status == WorkStatus::Success
+                        && H::outputs() == StatefulOutputs::Accumulated
+                        && !scope.is_deterministic_replay()
+                    {
+                        if let Some(sample) = envelope
+                            .correlation_payload()
+                            .and_then(|origin| latency_since(origin.entry_time_ns))
+                        {
+                            ctx.instrumentation
+                                .record_latency(sample, WorkStatus::Success);
+                        }
                     }
                     ctx.instrumentation
                         .events_processed_total
@@ -383,6 +389,7 @@ pub(super) async fn dispatch_draining<
                                 ),
                             });
 
+                        ctx.instrumentation.invocation_started();
                         match handler.emit_with_context(&mut ctx.current_state, output_context) {
                             Ok(mut events_to_emit) => {
                                 if !events_to_emit.is_empty() {
@@ -438,6 +445,7 @@ pub(super) async fn dispatch_draining<
                                             causal: publication::capture(),
                                             event: out,
                                             scope,
+                                            held: None,
                                         });
                                     }
 
@@ -713,13 +721,17 @@ pub(super) async fn produce_final_output<
                 ),
             });
 
-    let drain_result = process_with_instrumentation_no_count(&ctx.instrumentation, || async move {
+    let drain_result = {
+        let _processing = ctx
+            .heartbeat
+            .as_ref()
+            .map(|heartbeat| HeartbeatProcessingGuard::emission(heartbeat.state.clone()));
+        instrumentation.invocation_started();
         handler
             .drain_with_context(final_state, output_context)
             .await
             .inspect_err(|_| instrumentation.record_error(ErrorKind::Unknown))
-    })
-    .await;
+    };
 
     match drain_result {
         Ok(mut drain_events) => {
@@ -773,6 +785,7 @@ pub(super) async fn produce_final_output<
                     causal: publication::capture(),
                     event,
                     scope,
+                    held: None,
                 });
             }
 
@@ -1498,5 +1511,490 @@ mod tests {
                 .await
                 .expect("produce the final output");
         total.assert_failed_on(&input, directive).await;
+    }
+
+    mod measurements {
+        use super::*;
+        use crate::stages::common::heartbeat::{
+            new_liveness_snapshots, spawn_heartbeat, HeartbeatConfig, HeartbeatState,
+        };
+        use obzenflow_core::event::observability::{
+            FlowLatency, ObservabilityContext, TimingMeasurements,
+        };
+        use obzenflow_core::event::payloads::correlation_payload::CorrelationPayload;
+        use obzenflow_core::event::CorrelationId;
+        use obzenflow_core::ingress::{IngressAttemptSeq, IngressContext};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        #[derive(Clone, Debug, Default)]
+        struct Tally {
+            ready: Arc<AtomicBool>,
+            emit_work: Duration,
+        }
+
+        impl TypedStatefulHandler for Tally {
+            type State = u64;
+            type Input = Reading;
+            type Output = Reading;
+
+            fn initial_state(&self) -> u64 {
+                0
+            }
+
+            fn accumulate(&self, total: &mut u64, reading: Reading) {
+                *total += reading.value;
+            }
+
+            fn should_emit(&self, total: &u64) -> bool {
+                self.ready.load(Ordering::SeqCst) && *total > 0
+            }
+
+            fn emit(&self, total: &u64) -> StatefulEmission<Reading> {
+                std::thread::sleep(self.emit_work);
+                StatefulEmission::ResetEpoch {
+                    outputs: vec![Reading { value: *total }],
+                }
+            }
+
+            fn post_emit(&self, total: &mut u64) {
+                *total = 0;
+            }
+        }
+
+        type Stage = TypedStatefulHandlerAdapter<Tally>;
+
+        struct TallyStage {
+            supervisor: StatefulSupervisor<Stage>,
+            context: StatefulContext<Stage>,
+            upstream_writer: BackpressureWriter,
+            upstream: StageId,
+            upstream_journal: Arc<dyn Journal<ChainEvent>>,
+            data_journal: Arc<dyn Journal<ChainEvent>>,
+            heartbeat: Arc<HeartbeatState>,
+        }
+
+        async fn tally(tally: Tally, heartbeat_interval: u64) -> TallyStage {
+            let mut builder = TopologyBuilder::new();
+            let upstream = StageId::from_topology_id(builder.add_stage(Some("upstream".into())));
+            let stage = StageId::from_topology_id(builder.add_stage(Some("tally".into())));
+            let downstream = StageId::from_topology_id(builder.add_stage(Some("sink".into())));
+            let topology = builder.build_unchecked().expect("topology");
+            let window = NonZeroU64::new(4).expect("window");
+            let plan = BackpressurePlan::disabled()
+                .with_stage_enforced(upstream, window, Duration::from_secs(30))
+                .with_stage_enforced(stage, window, Duration::from_secs(30));
+            let registry = BackpressureRegistry::new(&topology, &plan);
+            let upstream_journal = TestJournal::owned_by(upstream);
+            let data_journal = TestJournal::owned_by(stage);
+            let mut upstream_subscription_factory = SubscriptionFactory::new(HashMap::from([
+                (upstream, "upstream".to_string()),
+                (stage, "tally".to_string()),
+                (downstream, "sink".to_string()),
+            ]))
+            .bind(&[(upstream, upstream_journal.clone())]);
+            upstream_subscription_factory.owner_label = "tally".to_string();
+            let mut handler = TypedStatefulHandlerAdapter::new(tally);
+            handler.install_writer_id(WriterId::from(stage));
+            let current_state = handler.initial_state();
+            let instrumentation = Arc::new(StageInstrumentation::new());
+            let runtime_execution = RuntimeExecution::new(RuntimeMode::Live, None);
+            let flow_id = FlowId::new();
+            instrumentation.bind_observations(flow_id, stage.into(), &runtime_execution);
+            let flow_context = Arc::new(make_flow_context(
+                "tally_flow",
+                &flow_id.to_string(),
+                "tally",
+                stage,
+                StageType::Stateful,
+            ));
+            let heartbeat_state = HeartbeatState::new(vec![upstream]);
+            let heartbeat = spawn_heartbeat(
+                stage,
+                "tally".to_string(),
+                instrumentation.clone(),
+                new_liveness_snapshots(),
+                heartbeat_state.clone(),
+                HeartbeatConfig {
+                    enabled: false,
+                    ..HeartbeatConfig::default()
+                },
+                runtime_execution.clone(),
+            );
+            let catch_up = CatchUpHandle::producing(
+                FlowContext::clone(&flow_context),
+                data_journal.clone(),
+                instrumentation.clone(),
+                runtime_execution.clone(),
+            );
+            let mut context = StatefulContext::new(StatefulResources {
+                handler: Some(Arc::new(handler)),
+                stage_id: stage,
+                stage_name: "tally".to_string(),
+                observers: StageObserverBundle::default(),
+                flow_name: "tally_flow".to_string(),
+                flow_id,
+                current_state,
+                data_journal: data_journal.clone(),
+                effect_history: None,
+                current_run_history: CurrentRunHistory::new(data_journal.clone()),
+                runtime_execution,
+                effect_ports: EffectPortRegistry::new(),
+                effect_declarations: Vec::new(),
+                last_input_position: None,
+                error_journal: TestJournal::owned_by(stage),
+                bus: Arc::new(FsmMessageBus::new()),
+                writer_id: None,
+                lineage_policy: LineagePolicy::default(),
+                subscription: None,
+                contract_state: Vec::new(),
+                last_contract_check: None,
+                control_strategy: Arc::new(JonestownSignalStrategy),
+                processing_context: ProcessingContext::default(),
+                buffered_eof: None,
+                terminal_envelope: None,
+                terminal_eof_kind: None,
+                terminal_eof_cause: Default::default(),
+                last_consumed_envelope: None,
+                instrumentation,
+                upstream_subscription_factory,
+                events_since_last_heartbeat: 0,
+                heartbeat_interval,
+                last_data_event_time: None,
+                emit_interval: None,
+                backpressure_writer: registry.writer(stage),
+                output_contract: OutcomeContract::empty(),
+                backpressure_readers: HashMap::from([(upstream, registry.reader(upstream, stage))]),
+                pending_outputs: VecDeque::new(),
+                pending_transition: None,
+                pending_ack_upstream: None,
+                backpressure_pulse: BackpressureActivityPulse::new(),
+                backpressure_stall: Default::default(),
+                heartbeat: Some(heartbeat),
+                catch_up,
+                flow_context,
+                stage_constants: None,
+            });
+            StatefulAction::AllocateResources
+                .execute(&mut context)
+                .await
+                .expect("allocate resources");
+            TallyStage {
+                supervisor: StatefulSupervisor {
+                    name: "tally".to_string(),
+                    stage_id: stage,
+                    subscription: None,
+                    _marker: PhantomData,
+                },
+                context,
+                upstream_writer: registry.writer(upstream),
+                upstream,
+                upstream_journal,
+                data_journal,
+                heartbeat: heartbeat_state,
+            }
+        }
+
+        fn now_ns() -> u64 {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos() as u64
+        }
+
+        impl TallyStage {
+            async fn send(&mut self, payload: Value, origin: Option<(CorrelationId, u64)>) {
+                self.upstream_writer
+                    .reserve(1)
+                    .expect("upstream credit")
+                    .commit(1);
+                let mut event = ChainEventFactory::data_event(
+                    WriterId::from(self.upstream),
+                    Reading::event_type_name(),
+                    Reading::payload_schema_version(),
+                    payload,
+                );
+                if let Some((correlation, entered_ns)) = origin {
+                    let payload = CorrelationPayload {
+                        entry_time_ns: entered_ns,
+                        entry_event_id: event.id,
+                        metadata: None,
+                    };
+                    event.set_single_correlation(correlation, Some(payload));
+                }
+                self.upstream_journal
+                    .append(event, AppendOptions::default())
+                    .await
+                    .expect("append the reading");
+            }
+
+            async fn dispatch(
+                &mut self,
+                state: StatefulState<Stage>,
+            ) -> EventLoopDirective<StatefulEvent<Stage>> {
+                self.supervisor
+                    .dispatch_state(&state, &mut self.context)
+                    .await
+                    .expect("dispatch the stage")
+            }
+
+            async fn emission(&mut self) -> ChainEvent {
+                self.dispatch(StatefulState::Emitting).await;
+                let directive = self.dispatch(StatefulState::Emitting).await;
+                assert!(
+                    matches!(
+                        directive,
+                        EventLoopDirective::Transition(StatefulEvent::EmitComplete)
+                    ),
+                    "{directive:?}"
+                );
+                self.records()
+                    .await
+                    .into_iter()
+                    .find(|record| record.consumes_data_credit())
+                    .expect("the emission")
+            }
+
+            async fn records(&self) -> Vec<ChainEvent> {
+                self.data_journal
+                    .read_causally_ordered()
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|record| record.authored())
+                    .collect()
+            }
+
+            fn live(&mut self) -> Arc<StageInstrumentation> {
+                self.context
+                    .resources_mut()
+                    .unwrap()
+                    .instrumentation
+                    .clone()
+            }
+
+            fn timing(&mut self) -> TimingMeasurements {
+                self.live()
+                    .capture_observability(
+                        obzenflow_core::event::observability::CaptureReason::Record,
+                    )
+                    .unwrap()
+                    .runtime
+                    .unwrap()
+                    .timing
+                    .unwrap()
+            }
+
+            fn latency(&mut self) -> Option<FlowLatency> {
+                self.live()
+                    .capture_observability(
+                        obzenflow_core::event::observability::CaptureReason::Record,
+                    )
+                    .unwrap()
+                    .runtime
+                    .unwrap()
+                    .latency
+            }
+        }
+
+        fn packet(record: &ChainEvent) -> ObservabilityContext {
+            record
+                .envelope
+                .observability
+                .clone()
+                .expect("the record carries a capture")
+        }
+
+        #[tokio::test]
+        async fn stateful_accumulated_input_counts_sample() {
+            let mut stage = tally(Tally::default(), 0).await;
+            let entered = now_ns() - 30_000_000;
+            stage
+                .send(json!({"value": 2}), Some((CorrelationId::new(), entered)))
+                .await;
+            stage.dispatch(StatefulState::Accumulating).await;
+            let latency = stage.latency().expect("an accumulation counts its input");
+            assert_eq!(latency.success.flow_latency_count, 1);
+            assert!(latency.success.flow_latency_sum_nanos >= 30_000_000);
+            assert!(latency.error.is_none());
+        }
+
+        #[tokio::test]
+        async fn stateful_failed_accumulate_counts_nothing() {
+            let mut stage = tally(Tally::default(), 0).await;
+            stage
+                .send(
+                    json!({"value": "two"}),
+                    Some((CorrelationId::new(), now_ns() - 30_000_000)),
+                )
+                .await;
+            stage.dispatch(StatefulState::Accumulating).await;
+            assert!(stage.latency().is_none());
+            let timing = stage.timing();
+            assert_eq!(timing.success.processing_time_count, 0);
+            assert_eq!(timing.error.unwrap().processing_time_count, 1);
+        }
+
+        #[tokio::test]
+        async fn stateful_live_emission_sets_origin() {
+            let tally_handler = Tally::default();
+            tally_handler.ready.store(true, Ordering::SeqCst);
+            let mut stage = tally(tally_handler, 0).await;
+            stage.upstream_writer.reserve(1).expect("credit").commit(1);
+            let accepted_at_ns = now_ns() - 60_000_000_000;
+            let input = ChainEventFactory::data_event(
+                WriterId::from(stage.upstream),
+                Reading::event_type_name(),
+                Reading::payload_schema_version(),
+                json!({"value": 3}),
+            )
+            .with_new_correlation()
+            .with_ingress_context(IngressContext {
+                accepted_at_ns,
+                ingress_key: "readings".into(),
+                batch_index: None,
+                attempt_seq: IngressAttemptSeq(0),
+                request: None,
+            });
+            stage
+                .upstream_journal
+                .append(input, AppendOptions::default())
+                .await
+                .unwrap();
+            let directive = stage.dispatch(StatefulState::Accumulating).await;
+            assert!(matches!(
+                directive,
+                EventLoopDirective::Transition(StatefulEvent::ShouldEmit)
+            ));
+            let emitted = stage.emission().await;
+            let origin = emitted
+                .correlation_payload()
+                .expect("an emission has an origin");
+            assert_eq!(origin.entry_event_id, emitted.id);
+            assert!(origin.entry_time_ns > accepted_at_ns + 59_000_000_000);
+        }
+
+        #[tokio::test]
+        async fn stateful_mixed_inputs_keeps_correlation_ids() {
+            let tally_handler = Tally::default();
+            let ready = tally_handler.ready.clone();
+            let mut stage = tally(tally_handler, 0).await;
+            let first = CorrelationId::new();
+            let second = CorrelationId::new();
+            stage
+                .send(json!({"value": 1}), Some((first, now_ns())))
+                .await;
+            stage.dispatch(StatefulState::Accumulating).await;
+            ready.store(true, Ordering::SeqCst);
+            stage
+                .send(json!({"value": 2}), Some((second, now_ns())))
+                .await;
+            stage.dispatch(StatefulState::Accumulating).await;
+            let emitted = stage.emission().await;
+            let correlation = emitted
+                .correlation
+                .clone()
+                .expect("the aggregate keeps its ids");
+            assert!(correlation.ids.contains(&first));
+            assert!(correlation.ids.contains(&second));
+            assert_eq!(
+                emitted.correlation_payload().unwrap().entry_event_id,
+                emitted.id
+            );
+        }
+
+        #[tokio::test]
+        async fn stateful_progress_heartbeat_carries_measurements() {
+            let mut stage = tally(Tally::default(), 1).await;
+            stage
+                .send(json!({"value": 2}), Some((CorrelationId::new(), now_ns())))
+                .await;
+            stage.dispatch(StatefulState::Accumulating).await;
+            let progress = stage
+                .records()
+                .await
+                .into_iter()
+                .find(|record| {
+                    matches!(
+                        record.payload,
+                        ChainPayload::Execution(ExecutionPayload::AccumulatorProgress { .. })
+                    )
+                })
+                .expect("the progress record");
+            let packet = packet(&progress);
+            assert!(packet.processing_time.is_none());
+            let runtime = packet.runtime.unwrap();
+            assert_eq!(runtime.timing.unwrap().success.processing_time_count, 1);
+            assert_eq!(runtime.latency.unwrap().success.flow_latency_count, 1);
+        }
+
+        #[tokio::test]
+        async fn stateful_emission_records_no_duration() {
+            let tally_handler = Tally::default();
+            tally_handler.ready.store(true, Ordering::SeqCst);
+            let mut stage = tally(tally_handler, 0).await;
+            stage.send(json!({"value": 2}), None).await;
+            stage.dispatch(StatefulState::Accumulating).await;
+            stage.emission().await;
+            assert_eq!(stage.timing().success.processing_time_count, 1);
+        }
+
+        #[tokio::test]
+        async fn stateful_emission_reports_processing() {
+            use obzenflow_core::event::observability::StageActivityKind;
+            let tally_handler = Tally {
+                emit_work: Duration::from_millis(40),
+                ..Tally::default()
+            };
+            tally_handler.ready.store(true, Ordering::SeqCst);
+            let mut stage = tally(tally_handler, 0).await;
+            stage.send(json!({"value": 2}), None).await;
+            stage.dispatch(StatefulState::Accumulating).await;
+            let before = stage
+                .heartbeat
+                .activity_seconds()
+                .get(StageActivityKind::Processing);
+            stage.emission().await;
+            let after = stage
+                .heartbeat
+                .activity_seconds()
+                .get(StageActivityKind::Processing);
+            assert!(after - before >= 0.04, "{before} then {after}");
+        }
+
+        #[tokio::test]
+        async fn stateful_live_emission_omits_processing_time() {
+            let tally_handler = Tally::default();
+            tally_handler.ready.store(true, Ordering::SeqCst);
+            let mut stage = tally(tally_handler, 0).await;
+            stage.send(json!({"value": 2}), None).await;
+            stage.dispatch(StatefulState::Accumulating).await;
+            let emitted = stage.emission().await;
+            assert!(packet(&emitted).processing_time.is_none());
+        }
+
+        #[tokio::test]
+        async fn stateful_below_interval_publishes_within_tick() {
+            let mut stage = tally(Tally::default(), 1_000).await;
+            stage
+                .send(json!({"value": 2}), Some((CorrelationId::new(), now_ns())))
+                .await;
+            stage.dispatch(StatefulState::Accumulating).await;
+            let report = stage
+                .records()
+                .await
+                .into_iter()
+                .find(|record| {
+                    matches!(
+                        record.payload,
+                        ChainPayload::FlowControl(
+                            obzenflow_core::event::payloads::flow_control_payload::FlowControlPayload::ConsumptionProgress { .. }
+                        )
+                    )
+                })
+                .expect("the contract check reports progress");
+            let runtime = packet(&report).runtime.unwrap();
+            assert_eq!(runtime.timing.unwrap().success.processing_time_count, 1);
+            assert_eq!(runtime.latency.unwrap().success.flow_latency_count, 1);
+        }
     }
 }

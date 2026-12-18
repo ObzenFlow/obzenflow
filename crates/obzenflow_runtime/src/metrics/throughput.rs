@@ -397,7 +397,7 @@ mod tests {
         metrics
             .events_processed_total
             .store(1_000_000, Ordering::Relaxed);
-        let _histogram = metrics.processing_time_histogram.write().unwrap();
+        let _histogram = metrics.processing_times.write().unwrap();
         sampler.sample(
             live.observations(),
             &metadata,

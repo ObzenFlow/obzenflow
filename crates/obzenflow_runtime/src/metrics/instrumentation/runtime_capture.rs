@@ -4,9 +4,9 @@
 
 //! Record-boundary capture, split into protected accounting and optional diagnostics.
 
-use super::StageInstrumentation;
+use super::{ByStatus, StageInstrumentation};
 use obzenflow_core::event::observability::{
-    CaptureReason, ExecutionProgress, ObservabilityContext, RuntimeSnapshot,
+    CaptureReason, ExecutionProgress, LatencyPopulation, ObservabilityContext, RuntimeSnapshot,
 };
 use obzenflow_core::event::provenance::{ExecutionAccounting, RuntimeProvenance};
 use obzenflow_core::{ChainEvent, MiddlewareExecutionScope};
@@ -19,18 +19,37 @@ pub(crate) struct RuntimeCapture {
     pub observation: Option<RuntimeSnapshot>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MeasurementCarrier {
+    Output,
+    Report,
+}
+
 pub(crate) struct CaptureProjection {
     pub emitted: u64,
-    pub measurements: bool,
+    pub measurements: Option<MeasurementCarrier>,
     pub last_emission: Option<(obzenflow_core::EventId, obzenflow_core::WriterId)>,
+    pub pending: ByStatus<LatencyPopulation>,
+}
+
+impl CaptureProjection {
+    pub(crate) fn report() -> Self {
+        Self {
+            emitted: 0,
+            measurements: Some(MeasurementCarrier::Report),
+            last_emission: None,
+            pending: ByStatus::default(),
+        }
+    }
 }
 
 impl From<(u64, bool)> for CaptureProjection {
     fn from((emitted, measurements): (u64, bool)) -> Self {
         Self {
             emitted,
-            measurements,
+            measurements: measurements.then_some(MeasurementCarrier::Output),
             last_emission: None,
+            pending: ByStatus::default(),
         }
     }
 }
@@ -92,8 +111,12 @@ impl StageInstrumentation {
         JournalCapture::Live(Some(Box::new(move |index, event| {
             let projection = &projections[index];
             let mut packet = event.envelope.observability.clone();
-            if projection.measurements {
-                let captured = instrumentation.capture_for_record_in_scope(scope);
+            if let Some(carrier) = projection.measurements {
+                let captured = if projection.pending.is_empty() {
+                    instrumentation.capture_for_record_in_scope(scope, carrier)
+                } else {
+                    instrumentation.capture_pending_in_scope(scope, &projection.pending)
+                };
                 if packet.is_none() {
                     packet = captured;
                 }

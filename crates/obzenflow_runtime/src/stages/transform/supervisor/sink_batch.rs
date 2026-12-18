@@ -5,6 +5,7 @@
 use super::{TransformEvent, TransformResources};
 use crate::effects::EffectInvocationContext;
 use crate::messaging::{upstream_subscription::StageInputPosition, DeliveredRecord};
+use crate::metrics::instrumentation::HeldInput;
 use crate::stages::common::handler_error::StageFatal;
 use crate::stages::common::handlers::transform::traits::UnifiedTransformHandler;
 use crate::stages::common::heartbeat::HeartbeatProcessingGuard;
@@ -15,6 +16,7 @@ use crate::stages::observer::dispatch::{
 };
 use obzenflow_core::event::{provenance::FlowContext, ChainPayload};
 use obzenflow_core::journal::AppendOptions;
+use obzenflow_core::metrics::WorkStatus;
 use obzenflow_core::{StageId, WriterId};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -176,11 +178,17 @@ pub(super) async fn flush<H: UnifiedTransformHandler>(
                 first.parent.view().id,
             )
         });
-        crate::metrics::instrumentation::process_with_instrumentation_no_count(
-            &ctx.instrumentation,
-            || group.finish(),
-        )
-        .await
+        ctx.instrumentation.invocation_started();
+        let start = std::time::Instant::now();
+        let results = group.finish().await;
+        let status = match &results {
+            Ok(results) if results.len() == inputs.len() && results.iter().any(Result::is_ok) => {
+                WorkStatus::Success
+            }
+            _ => WorkStatus::Error,
+        };
+        HeldInput::new(start, status).release(&ctx.instrumentation);
+        results
     };
     let results = match results {
         Ok(results) => results,
