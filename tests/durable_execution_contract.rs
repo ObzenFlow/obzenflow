@@ -4190,6 +4190,7 @@ mod payment_demo {
     const FIRST_RECOVERY_PAUSE: Duration = Duration::from_millis(5_250);
     const GATEWAY_CALLS_PER_SECOND: f64 = 20.0;
     const METERED_GATEWAY_CALLS_PER_SECOND: f64 = 1.0;
+    const ORDERS_PER_SECOND: f64 = 20.0;
     const UNAVAILABLE: &str = "unavailable";
     const WARMUP_ORDERS: usize = 8;
     const RECOVERY_ROUTES: [(&str, &str); 5] = [
@@ -4236,14 +4237,14 @@ mod payment_demo {
         let (web_orders, store_orders, first_recovery_pause, calls_per_second) =
             match scenario.graph {
                 Graph::MeteredPaymentDemo => (
-                    without_outage(fixtures::scripted_web_orders()),
-                    without_outage(fixtures::scripted_store_orders()),
+                    without_outage(fixtures::scripted_web_orders(WARMUP_ORDERS)),
+                    without_outage(fixtures::scripted_store_orders(WARMUP_ORDERS)),
                     None,
                     METERED_GATEWAY_CALLS_PER_SECOND,
                 ),
                 _ => (
-                    fixtures::scripted_web_orders(),
-                    fixtures::scripted_store_orders(),
+                    fixtures::scripted_web_orders(WARMUP_ORDERS),
+                    fixtures::scripted_store_orders(WARMUP_ORDERS),
                     Some(FIRST_RECOVERY_PAUSE),
                     GATEWAY_CALLS_PER_SECOND,
                 ),
@@ -4251,6 +4252,7 @@ mod payment_demo {
         gateway_demo::flow::assemble_flow(
             web_orders,
             store_orders,
+            ORDERS_PER_SECOND,
             first_recovery_pause,
             calls_per_second,
             scenario.journals(),
@@ -4794,9 +4796,9 @@ mod payment_demo {
             panic!("{name}: the killed and resumed runs name one lineage: {check:?}");
         };
         assert_eq!(logs[0].verdict, CallLogVerdict::Passed, "{name}: {logs:?}");
-        let phases: BTreeMap<String, TrafficPhase> = fixtures::scripted_web_orders()
+        let phases: BTreeMap<String, TrafficPhase> = fixtures::scripted_web_orders(WARMUP_ORDERS)
             .into_iter()
-            .chain(fixtures::scripted_store_orders())
+            .chain(fixtures::scripted_store_orders(WARMUP_ORDERS))
             .map(|order| (order.order_id, order.phase))
             .collect();
         let calls: Vec<GatewayCall> = read_lines(&gateway_calls(&scenario));
@@ -10743,12 +10745,11 @@ async fn reproduced_outcome_commit_keeps_recorded_stamp() {
 #[tokio::test(flavor = "multi_thread")]
 async fn resumed_prefix_input_counts_no_latency() {
     let (killed, resumed) = resumed_payment("latency_resumed_prefix").await;
-    let prefix = killed.own_deliveries("receipts");
-    let settled = resumed.own_deliveries("receipts");
-    assert!(prefix > 0 && settled > prefix);
+    let live = resumed.own_deliveries("receipts");
+    assert!(killed.own_deliveries("receipts") > 0 && live > 0);
     assert_eq!(
         resumed.own_samples("receipts"),
-        settled - prefix,
+        live,
         "only the deliveries that the resumed process settles live count"
     );
     assert!(resumed
