@@ -17,6 +17,7 @@ use obzenflow_core::event::payloads::execution_payload::{ExecutionPayload, Recov
 use obzenflow_core::event::provenance::{
     ControlAccounting, EventTypeCountContext, UpstreamEventTypeCountContext,
 };
+use obzenflow_core::event::status::processing_status::ProcessingStatus;
 use obzenflow_core::event::types::SeqNo;
 use obzenflow_core::event::vector_clock::VectorClock;
 use obzenflow_core::event::ChainPayload;
@@ -28,7 +29,7 @@ use obzenflow_core::{
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::constants::{HISTOGRAM_MAX_MS, HISTOGRAM_MIN_MS, HISTOGRAM_SIGFIGS, QUANTILE_P99};
@@ -601,7 +602,7 @@ impl StageInstrumentation {
         let mut times = self
             .processing_times
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(PoisonError::into_inner);
         let nanos = duration.as_nanos().min(u128::from(u64::MAX)) as u64;
         if self.config.enable_histograms {
             let millis =
@@ -625,7 +626,7 @@ impl StageInstrumentation {
         }
         self.latency_samples
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .of_mut(status)
             .record(sample);
     }
@@ -636,7 +637,7 @@ impl StageInstrumentation {
         }
         self.latency_samples
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .merge(pending);
     }
 
@@ -753,12 +754,10 @@ impl HeldInput {
 }
 
 pub(crate) fn work_status(outputs: &[ChainEvent]) -> WorkStatus {
-    if outputs.iter().any(|event| {
-        matches!(
-            event.processing.status,
-            obzenflow_core::event::status::processing_status::ProcessingStatus::Error { .. }
-        )
-    }) {
+    if outputs
+        .iter()
+        .any(|event| matches!(event.processing.status, ProcessingStatus::Error { .. }))
+    {
         WorkStatus::Error
     } else {
         WorkStatus::Success

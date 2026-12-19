@@ -29,6 +29,7 @@ use std::sync::Arc;
 
 use super::config::{JoinReferenceMode, LiveStream, PhaseWitnesses};
 use super::phase::{check_crossing_phase, observe_hold, CrossingPhase, HoldOutcome};
+use super::supervisor::common::emit_join_heartbeat_if_due;
 use crate::backpressure::{BackpressureReader, BackpressureWriter};
 use crate::feed_plan::OutcomeContract;
 use crate::messaging::upstream_subscription::{
@@ -806,7 +807,7 @@ impl<H: UnifiedJoinHandler + Clone + Send + Sync + 'static> JoinAction<H> {
 
             JoinAction::EmitHydrationHeartbeat => {
                 if ctx.events_since_last_heartbeat > 0 {
-                    super::supervisor::common::emit_join_heartbeat_if_due(ctx, ctx.stage_id, true)
+                    emit_join_heartbeat_if_due(ctx, ctx.stage_id, true)
                         .await
                         .map_err(|error| {
                             obzenflow_fsm::FsmError::HandlerError(error.to_string())

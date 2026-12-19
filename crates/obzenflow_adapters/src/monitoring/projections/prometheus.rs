@@ -2799,6 +2799,7 @@ fn format_labels(labels: &[(&str, &str)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use obzenflow_core::event::context::StageType;
     use obzenflow_core::event::observability::{
         HttpPullMeasurements, HttpSurfaceRouteMetricsSnapshot,
     };
@@ -2811,7 +2812,9 @@ mod tests {
         CompositeDurationHistogram, CompositeDurationInvalid, CompositeMemberHealth,
         ContractViolationCauseLabel, InfraMetricsSnapshot,
     };
+    use obzenflow_core::time::MetricsDuration;
     use std::collections::HashMap;
+    use std::sync::Arc;
 
     #[test]
     fn test_prometheus_format() {
@@ -2829,7 +2832,7 @@ mod tests {
             StageMetadata {
                 name: "validation".to_string(),
                 flow_name: "order_flow".to_string(),
-                stage_type: obzenflow_core::event::context::StageType::Transform,
+                stage_type: StageType::Transform,
                 reference_mode: None,
                 flow_id: None,
             },
@@ -2842,7 +2845,7 @@ mod tests {
 
         // Update and render
         let view = MetricsReadView {
-            app: Some(std::sync::Arc::new(snapshot)),
+            app: Some(Arc::new(snapshot)),
             ..Default::default()
         };
         let output = exporter.render(&view).unwrap();
@@ -2856,7 +2859,7 @@ mod tests {
         assert!(output.contains(&expected));
     }
 
-    fn counted(durations: &[obzenflow_core::time::MetricsDuration]) -> HistogramSnapshot {
+    fn counted(durations: &[MetricsDuration]) -> HistogramSnapshot {
         let mut buckets = DurationBuckets::default();
         let mut sum_nanos = 0u64;
         for duration in durations {
@@ -2866,9 +2869,7 @@ mod tests {
         HistogramSnapshot::counted(durations.len() as u64, sum_nanos, &buckets)
     }
 
-    fn histogram_snapshot(
-        stages: &[(StageId, &str, obzenflow_core::event::context::StageType)],
-    ) -> AppMetricsSnapshot {
+    fn histogram_snapshot(stages: &[(StageId, &str, StageType)]) -> AppMetricsSnapshot {
         let mut snapshot = AppMetricsSnapshot::default();
         for (stage_id, name, stage_type) in stages {
             snapshot.stage_metadata.insert(
@@ -2888,7 +2889,7 @@ mod tests {
     fn rendered(snapshot: AppMetricsSnapshot) -> String {
         PrometheusProjection::new()
             .render(&MetricsReadView {
-                app: Some(std::sync::Arc::new(snapshot)),
+                app: Some(Arc::new(snapshot)),
                 ..Default::default()
             })
             .unwrap()
@@ -2903,13 +2904,8 @@ mod tests {
 
     #[test]
     fn processing_histogram_known_counts_renders_cumulative() {
-        use obzenflow_core::time::MetricsDuration;
         let stage = StageId::new();
-        let mut snapshot = histogram_snapshot(&[(
-            stage,
-            "validation",
-            obzenflow_core::event::context::StageType::Transform,
-        )]);
+        let mut snapshot = histogram_snapshot(&[(stage, "validation", StageType::Transform)]);
         snapshot.processing_times.insert(
             (stage, WorkStatus::Success),
             counted(&[
@@ -2948,13 +2944,8 @@ mod tests {
 
     #[test]
     fn latency_histogram_known_counts_renders_cumulative() {
-        use obzenflow_core::time::MetricsDuration;
         let sink = StageId::new();
-        let mut snapshot = histogram_snapshot(&[(
-            sink,
-            "paid_orders",
-            obzenflow_core::event::context::StageType::Sink,
-        )]);
+        let mut snapshot = histogram_snapshot(&[(sink, "paid_orders", StageType::Sink)]);
         snapshot.flow_latency_seconds.insert(
             (sink, WorkStatus::Success),
             counted(&[
@@ -2981,8 +2972,6 @@ mod tests {
 
     #[test]
     fn flow_latency_series_returns_sink_labels() {
-        use obzenflow_core::event::context::StageType;
-        use obzenflow_core::time::MetricsDuration;
         let sink = StageId::new();
         let totals = StageId::new();
         let flow_id = FlowId::new();
@@ -3010,13 +2999,8 @@ mod tests {
 
     #[test]
     fn latency_error_counts_renders_status_series() {
-        use obzenflow_core::time::MetricsDuration;
         let sink = StageId::new();
-        let mut snapshot = histogram_snapshot(&[(
-            sink,
-            "paid_orders",
-            obzenflow_core::event::context::StageType::Sink,
-        )]);
+        let mut snapshot = histogram_snapshot(&[(sink, "paid_orders", StageType::Sink)]);
         snapshot.flow_latency_seconds.insert(
             (sink, WorkStatus::Success),
             counted(&[
@@ -3052,7 +3036,7 @@ mod tests {
             StageMetadata {
                 name: "authorize_payment".to_string(),
                 flow_name: "payment_gateway_resilience_demo".to_string(),
-                stage_type: obzenflow_core::event::context::StageType::Transform,
+                stage_type: StageType::Transform,
                 reference_mode: None,
                 flow_id: None,
             },
@@ -3061,17 +3045,14 @@ mod tests {
             (
                 ControlUnit::new(
                     ControlUnitOwner::Stage(stage_id),
-                    ControlSurface::of_call(
-                        obzenflow_core::event::context::StageType::Transform,
-                        &"payment.authorize".into(),
-                    ),
+                    ControlSurface::of_call(StageType::Transform, &"payment.authorize".into()),
                 ),
                 stage_id,
             ),
             retry,
         );
         let view = MetricsReadView {
-            app: Some(std::sync::Arc::new(snapshot)),
+            app: Some(Arc::new(snapshot)),
             ..Default::default()
         };
         (stage_id, view)
@@ -3124,7 +3105,7 @@ mod tests {
             StageMetadata {
                 name: "notify_customer".to_string(),
                 flow_name: "parcel".to_string(),
-                stage_type: obzenflow_core::event::context::StageType::Transform,
+                stage_type: StageType::Transform,
                 reference_mode: None,
                 flow_id: None,
             },
@@ -3134,10 +3115,7 @@ mod tests {
                 (
                     ControlUnit::new(
                         ControlUnitOwner::Stage(stage_id),
-                        ControlSurface::of_call(
-                            obzenflow_core::event::context::StageType::Transform,
-                            &effect_type.into(),
-                        ),
+                        ControlSurface::of_call(StageType::Transform, &effect_type.into()),
                     ),
                     stage_id,
                 ),
@@ -3148,7 +3126,7 @@ mod tests {
             );
         }
         let view = MetricsReadView {
-            app: Some(std::sync::Arc::new(snapshot)),
+            app: Some(Arc::new(snapshot)),
             ..Default::default()
         };
         let output = PrometheusProjection::new().render(&view).unwrap();
@@ -3184,7 +3162,7 @@ mod tests {
             StageMetadata {
                 name: "authorize_payment".to_string(),
                 flow_name: "payment_gateway_resilience_demo".to_string(),
-                stage_type: obzenflow_core::event::context::StageType::Transform,
+                stage_type: StageType::Transform,
                 reference_mode: None,
                 flow_id: None,
             },
@@ -3192,10 +3170,7 @@ mod tests {
         snapshot.rate_limiter_mode.insert(
             ControlUnit::new(
                 ControlUnitOwner::Stage(stage_id),
-                ControlSurface::of_call(
-                    obzenflow_core::event::context::StageType::Transform,
-                    &"payment.authorize".into(),
-                ),
+                ControlSurface::of_call(StageType::Transform, &"payment.authorize".into()),
             ),
             RateLimiterMode::Limiting,
         );
@@ -3207,7 +3182,7 @@ mod tests {
             RateLimiterMode::Normal,
         );
         let view = MetricsReadView {
-            app: Some(std::sync::Arc::new(snapshot)),
+            app: Some(Arc::new(snapshot)),
             ..Default::default()
         };
         let output = PrometheusProjection::new().render(&view).unwrap();
@@ -3233,10 +3208,7 @@ mod tests {
         let mut snapshot = AppMetricsSnapshot::default();
         let unit = ControlUnit::new(
             ControlUnitOwner::Composite("digest".into()),
-            ControlSurface::of_call(
-                obzenflow_core::event::context::StageType::Transform,
-                &"obzenflow.ai.chat_completion".into(),
-            ),
+            ControlSurface::of_call(StageType::Transform, &"obzenflow.ai.chat_completion".into()),
         );
         for name in ["digest__map", "digest__reduce"] {
             let stage_id = StageId::new();
@@ -3245,7 +3217,7 @@ mod tests {
                 StageMetadata {
                     name: name.to_string(),
                     flow_name: "hn_ai_digest_demo".to_string(),
-                    stage_type: obzenflow_core::event::context::StageType::Transform,
+                    stage_type: StageType::Transform,
                     reference_mode: None,
                     flow_id: None,
                 },
@@ -3255,7 +3227,7 @@ mod tests {
                 .insert((unit.clone(), stage_id), Default::default());
         }
         let view = MetricsReadView {
-            app: Some(std::sync::Arc::new(snapshot)),
+            app: Some(Arc::new(snapshot)),
             ..Default::default()
         };
         let output = PrometheusProjection::new().render(&view).unwrap();
@@ -3312,16 +3284,14 @@ mod tests {
                 StageMetadata {
                     name: name.to_string(),
                     flow_name: "hn_ai_digest".to_string(),
-                    stage_type: obzenflow_core::event::context::StageType::Transform,
+                    stage_type: StageType::Transform,
                     reference_mode: None,
                     flow_id: None,
                 },
             );
         }
-        let chat = ControlSurface::of_call(
-            obzenflow_core::event::context::StageType::Transform,
-            &"obzenflow.ai.chat_completion".into(),
-        );
+        let chat =
+            ControlSurface::of_call(StageType::Transform, &"obzenflow.ai.chat_completion".into());
         let digest = ControlUnit::new(ControlUnitOwner::Composite("digest".into()), chat.clone());
         let other_unit = ControlUnit::new(ControlUnitOwner::Stage(other), chat);
         snapshot
@@ -3338,7 +3308,7 @@ mod tests {
             .insert(other_unit, 3);
         snapshot.rate_limiter_utilization.insert(digest, 0.5);
         let view = MetricsReadView {
-            app: Some(std::sync::Arc::new(snapshot)),
+            app: Some(Arc::new(snapshot)),
             ..Default::default()
         };
 
@@ -3388,7 +3358,7 @@ mod tests {
                 StageMetadata {
                     name: name.to_string(),
                     flow_name: "http_ingestion_piggy_bank_demo".to_string(),
-                    stage_type: obzenflow_core::event::context::StageType::Transform,
+                    stage_type: StageType::Transform,
                     reference_mode: None,
                     flow_id: None,
                 },
@@ -3398,7 +3368,7 @@ mod tests {
             .backpressure_hold_renewals_total
             .insert((upstream, downstream), 41872);
         let view = MetricsReadView {
-            app: Some(std::sync::Arc::new(snapshot)),
+            app: Some(Arc::new(snapshot)),
             ..Default::default()
         };
 
@@ -3416,7 +3386,7 @@ mod tests {
         // FLOWIP-084l: ingress attempts are read through journal facts; no
         // `http_ingestion_*` series claims to count them.
         let view = MetricsReadView {
-            app: Some(std::sync::Arc::new(AppMetricsSnapshot::default())),
+            app: Some(Arc::new(AppMetricsSnapshot::default())),
             ..Default::default()
         };
         let output = PrometheusProjection::new().render(&view).unwrap();
@@ -3442,7 +3412,7 @@ mod tests {
                 .edge_liveness_state
                 .insert((upstream, downstream), state);
             let view = MetricsReadView {
-                app: Some(std::sync::Arc::new(snapshot)),
+                app: Some(Arc::new(snapshot)),
                 ..Default::default()
             };
             let output = PrometheusProjection::new().render(&view).unwrap();
@@ -3478,7 +3448,7 @@ mod tests {
                 .stage_activity
                 .insert(downstream, activity);
             let view = MetricsReadView {
-                infra: Some(std::sync::Arc::new(snapshot)),
+                infra: Some(Arc::new(snapshot)),
                 ..Default::default()
             };
             let output = PrometheusProjection::new().render(&view).unwrap();
@@ -3511,7 +3481,7 @@ mod tests {
             .stage_activity_seconds
             .insert(idle, StageActivitySeconds::default());
         let view = MetricsReadView {
-            infra: Some(std::sync::Arc::new(snapshot)),
+            infra: Some(Arc::new(snapshot)),
             ..Default::default()
         };
         let output = PrometheusProjection::new().render(&view).unwrap();
@@ -3575,7 +3545,7 @@ mod tests {
             .insert((upstream, downstream), 3.25);
 
         let view = MetricsReadView {
-            infra: Some(std::sync::Arc::new(snapshot)),
+            infra: Some(Arc::new(snapshot)),
             ..Default::default()
         };
         let output = exporter.render(&view).unwrap();
@@ -3619,7 +3589,7 @@ mod tests {
             });
 
         let view = MetricsReadView {
-            app: Some(std::sync::Arc::new(snapshot)),
+            app: Some(Arc::new(snapshot)),
             ..Default::default()
         };
         let output = exporter.render(&view).unwrap();
@@ -3649,7 +3619,7 @@ mod tests {
             StageMetadata {
                 name: "store_orders".to_string(),
                 flow_name: "payment".to_string(),
-                stage_type: obzenflow_core::event::context::StageType::FiniteSource,
+                stage_type: StageType::FiniteSource,
                 reference_mode: None,
                 flow_id: None,
             },
@@ -3658,7 +3628,7 @@ mod tests {
             snapshot.source_remaining.insert(stage_id, records);
         }
         let view = MetricsReadView {
-            app: Some(std::sync::Arc::new(snapshot)),
+            app: Some(Arc::new(snapshot)),
             ..Default::default()
         };
         let output = PrometheusProjection::new().render(&view).unwrap();
@@ -3691,7 +3661,7 @@ mod tests {
             StageMetadata {
                 name: "http_pull".to_string(),
                 flow_name: "order_flow".to_string(),
-                stage_type: obzenflow_core::event::context::StageType::FiniteSource,
+                stage_type: StageType::FiniteSource,
                 reference_mode: None,
                 flow_id: None,
             },
@@ -3714,7 +3684,7 @@ mod tests {
         snapshot.http_pull_metrics = http_pull_metrics;
 
         let view = MetricsReadView {
-            app: Some(std::sync::Arc::new(snapshot)),
+            app: Some(Arc::new(snapshot)),
             ..Default::default()
         };
         let output = exporter.render(&view).unwrap();
@@ -3741,7 +3711,7 @@ mod tests {
             StageMetadata {
                 name: "chunk".to_string(),
                 flow_name: "order_flow".to_string(),
-                stage_type: obzenflow_core::event::context::StageType::Transform,
+                stage_type: StageType::Transform,
                 reference_mode: None,
                 flow_id: None,
             },
@@ -3767,7 +3737,7 @@ mod tests {
         snapshot.ai_chunking_metrics = ai_chunking_metrics;
 
         let view = MetricsReadView {
-            app: Some(std::sync::Arc::new(snapshot)),
+            app: Some(Arc::new(snapshot)),
             ..Default::default()
         };
         let output = exporter.render(&view).unwrap();
@@ -3796,7 +3766,7 @@ mod tests {
             StageMetadata {
                 name: "chunk".into(),
                 flow_name: "test".into(),
-                stage_type: obzenflow_core::event::context::StageType::Transform,
+                stage_type: StageType::Transform,
                 reference_mode: None,
                 flow_id: None,
             },
@@ -3810,7 +3780,7 @@ mod tests {
         );
         let output = PrometheusProjection::new()
             .render(&MetricsReadView {
-                app: Some(std::sync::Arc::new(snapshot)),
+                app: Some(Arc::new(snapshot)),
                 ..Default::default()
             })
             .unwrap();
@@ -3919,7 +3889,7 @@ mod tests {
         snapshot.composite_contracts = vec![contract, dimensionless_contract];
 
         let view = MetricsReadView {
-            app: Some(std::sync::Arc::new(snapshot)),
+            app: Some(Arc::new(snapshot)),
             ..Default::default()
         };
         let output = exporter.render(&view).unwrap();
@@ -3994,7 +3964,7 @@ mod tests {
             stage: Some(obzenflow_core::journal::read::RunStage {
                 key: "authorize_payment".into(),
                 id: stage_id,
-                stage_type: obzenflow_core::event::context::StageType::Transform,
+                stage_type: StageType::Transform,
                 is_effectful: true,
             }),
         };
@@ -4009,7 +3979,7 @@ mod tests {
             ..InfraMetricsSnapshot::default()
         };
         let view = MetricsReadView {
-            infra: Some(std::sync::Arc::new(snapshot)),
+            infra: Some(Arc::new(snapshot)),
             ..Default::default()
         };
         let identity = format!("flow_id=\"{flow_id}\",journal_id=\"{}\"", journal.id);
@@ -4033,7 +4003,7 @@ mod tests {
             failed_appends: 1,
             appended_records: 3,
             append_duration_buckets: buckets,
-            append_duration_sum: obzenflow_core::time::MetricsDuration::from_millis(6_001),
+            append_duration_sum: MetricsDuration::from_millis(6_001),
             ..JournalWriteHealth::default()
         };
         let RenderedJournal { output, series, .. } = render_journal(None, health);
@@ -4101,7 +4071,7 @@ mod tests {
             ..InfraMetricsSnapshot::default()
         };
         let view = MetricsReadView {
-            infra: Some(std::sync::Arc::new(snapshot)),
+            infra: Some(Arc::new(snapshot)),
             ..Default::default()
         };
         PrometheusProjection::new().render(&view).unwrap()
@@ -4182,7 +4152,7 @@ mod tests {
             ..InfraMetricsSnapshot::default()
         };
         let view = MetricsReadView {
-            infra: Some(std::sync::Arc::new(snapshot)),
+            infra: Some(Arc::new(snapshot)),
             ..Default::default()
         };
         let output = PrometheusProjection::new().render(&view).unwrap();

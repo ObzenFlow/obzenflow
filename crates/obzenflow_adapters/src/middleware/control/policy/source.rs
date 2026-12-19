@@ -314,7 +314,7 @@ mod tests {
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     struct RecordingPolicy {
         label: &'static str,
@@ -423,7 +423,7 @@ mod tests {
                         ])),
                         poll_duration,
                         retry_after: None,
-                        held_since: std::time::Instant::now(),
+                        held_since: Instant::now(),
                     }
                 }),
                 obzenflow_runtime::effects::InputHolds::default(),
@@ -469,7 +469,7 @@ mod tests {
                         ])),
                         poll_duration: Duration::from_millis(1),
                         retry_after: None,
-                        held_since: std::time::Instant::now(),
+                        held_since: Instant::now(),
                     }
                 }),
                 obzenflow_runtime::effects::InputHolds::default(),
@@ -567,7 +567,7 @@ mod tests {
                         ])),
                         poll_duration: Duration::from_millis(1),
                         retry_after: None,
-                        held_since: std::time::Instant::now(),
+                        held_since: Instant::now(),
                     }
                 }),
                 obzenflow_runtime::effects::InputHolds::default(),

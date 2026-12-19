@@ -12,7 +12,7 @@ use obzenflow_core::event::EventId;
 use obzenflow_core::StageId;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -230,7 +230,7 @@ impl HeartbeatState {
     fn begin_wait(&self, wait: PolicyWait) {
         let mut waits = self.waits[wait.index()]
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(PoisonError::into_inner);
         waits.open = waits.open.saturating_add(1);
         if waits.open == 1 {
             waits.started_at = Some(Instant::now());
@@ -244,7 +244,7 @@ impl HeartbeatState {
     fn end_wait(&self, wait: PolicyWait) {
         let mut waits = self.waits[wait.index()]
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(PoisonError::into_inner);
         waits.open = waits.open.saturating_sub(1);
         if waits.open > 0 {
             return;
@@ -266,7 +266,7 @@ impl HeartbeatState {
         let mut entered_at = self
             .handler_entered_at
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(PoisonError::into_inner);
         if let (Some(entered_at), Some(started_at)) = (entered_at.as_mut(), started_at) {
             *entered_at += started_at.elapsed();
         }
@@ -304,10 +304,7 @@ impl HeartbeatState {
     }
 
     fn account(&self) {
-        let mut clock = self
-            .clock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut clock = self.clock.lock().unwrap_or_else(PoisonError::into_inner);
         let kind = self.kind_now();
         if clock.kind == kind {
             return;
@@ -321,10 +318,7 @@ impl HeartbeatState {
     }
 
     pub fn activity_seconds(&self) -> StageActivitySeconds {
-        let clock = self
-            .clock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let clock = self.clock.lock().unwrap_or_else(PoisonError::into_inner);
         let open = Instant::now().saturating_duration_since(clock.since);
         StageActivitySeconds::from_fn(|kind| {
             let total = clock.totals[usize::from(kind.code())];
@@ -534,10 +528,7 @@ impl LivenessSnapshots {
     /// Every lock holder is a short synchronous section, so waiting is bounded;
     /// skipping on contention dropped whole ticks for heartbeats in lockstep.
     pub fn upsert(&self, stage_id: StageId, snapshot: StageLivenessSnapshot) {
-        let mut guard = self
-            .inner
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
         guard.insert(stage_id, snapshot);
     }
 
@@ -545,10 +536,10 @@ impl LivenessSnapshots {
         let mut finished = self
             .finished
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(PoisonError::into_inner);
         self.inner
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .remove(&stage_id);
         if let Some(seconds) = seconds {
             finished.insert(stage_id, seconds);
@@ -802,7 +793,7 @@ pub fn spawn_heartbeat(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::execution::RuntimeMode;
+    use crate::execution::{ResumeControl, RuntimeMode};
     use crate::metrics::instrumentation::StageInstrumentation;
     use async_trait::async_trait;
     use obzenflow_core::event::context::StageType;
@@ -1343,7 +1334,7 @@ mod tests {
 
     fn ended_heartbeat_seconds(
         execution: RuntimeExecution,
-        crossed: Option<&crate::execution::ResumeControl>,
+        crossed: Option<&ResumeControl>,
     ) -> (StageId, LivenessSnapshots) {
         let stage_id = StageId::new();
         let state = HeartbeatState::new(Vec::new());

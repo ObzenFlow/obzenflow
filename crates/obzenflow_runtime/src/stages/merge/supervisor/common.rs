@@ -5,6 +5,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Instant;
 
 use obzenflow_core::event::payloads::flow_control_payload::FlowControlPayload;
 use obzenflow_core::event::{ChainEventFactory, ChainPayload};
@@ -111,7 +112,7 @@ fn queue_row(
     envelope: DeliveredRecord<ChainPayload>,
 ) -> Result<(), BoxError> {
     ctx.instrumentation.invocation_started();
-    let held = HeldInput::new(std::time::Instant::now(), WorkStatus::Success);
+    let held = HeldInput::new(Instant::now(), WorkStatus::Success);
     let upstream = subscription.last_delivered_upstream_stage();
     let scope = ctx.runtime_execution.dispatch_scope(
         ctx.stage_id,

@@ -71,14 +71,16 @@ use obzenflow::stages::sources::{
 use obzenflow::stages::stateful::{Accumulator, OnEOF, StatefulWithEmission};
 use obzenflow::stages::transforms::EffectfulTransformHandler;
 use obzenflow::systems::Port;
+use obzenflow_core::event::observability::{FlowLatency, ObservabilityContext};
 use obzenflow_core::event::payloads::execution_payload::{ReattachGuarantee, SourceReattachedFact};
 use obzenflow_core::event::payloads::flow_control_payload::EofKind;
 use obzenflow_core::event::vector_clock::CausalOrderingService;
+use obzenflow_core::event::CorrelationContext;
 use obzenflow_core::EventId;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -10448,12 +10450,8 @@ impl Archive {
     fn own_captures<'a>(
         &'a self,
         stage: &'a str,
-    ) -> impl Iterator<
-        Item = (
-            &'a JournalRecord<ChainPayload>,
-            &'a obzenflow_core::event::observability::ObservabilityContext,
-        ),
-    > + 'a {
+    ) -> impl Iterator<Item = (&'a JournalRecord<ChainPayload>, &'a ObservabilityContext)> + 'a
+    {
         let flow = self.manifest()["flow_id"]
             .as_str()
             .expect("the manifest names its flow")
@@ -10505,19 +10503,13 @@ impl Archive {
             .count() as u64
     }
 
-    fn newest_latency(
-        &self,
-        stage: &str,
-    ) -> Option<obzenflow_core::event::observability::FlowLatency> {
+    fn newest_latency(&self, stage: &str) -> Option<FlowLatency> {
         self.own_captures(stage)
             .filter_map(|(_, packet)| packet.runtime.as_ref()?.latency.clone())
             .max_by_key(|latency| latency.success.flow_latency_count)
     }
 
-    fn fact_correlations(
-        &self,
-        stage: &str,
-    ) -> std::collections::HashMap<EventId, Option<obzenflow_core::event::CorrelationContext>> {
+    fn fact_correlations(&self, stage: &str) -> HashMap<EventId, Option<CorrelationContext>> {
         self.rows(stage, RunJournalKind::Data)
             .filter(|row| matches!(row.payload, ChainPayload::Fact(_)))
             .map(|row| {
@@ -10527,10 +10519,7 @@ impl Archive {
             .collect()
     }
 
-    fn fact_captures(
-        &self,
-        stage: &str,
-    ) -> std::collections::HashMap<EventId, Option<serde_json::Value>> {
+    fn fact_captures(&self, stage: &str) -> HashMap<EventId, Option<serde_json::Value>> {
         self.rows(stage, RunJournalKind::Data)
             .filter(|row| matches!(row.payload, ChainPayload::Fact(_)))
             .map(|row| {
@@ -10623,12 +10612,11 @@ async fn replayed_progress_report_omits_capture() {
             .filter(|(row, packet)| {
                 matches!(
                     &row.payload,
-                    ChainPayload::FlowControl(
-                        obzenflow_core::event::payloads::flow_control_payload::FlowControlPayload::ConsumptionProgress { .. }
-                    )
-                ) && packet.runtime.as_ref().is_some_and(|runtime| {
-                    runtime.timing.is_some() || runtime.latency.is_some()
-                })
+                    ChainPayload::FlowControl(FlowControlPayload::ConsumptionProgress { .. })
+                ) && packet
+                    .runtime
+                    .as_ref()
+                    .is_some_and(|runtime| runtime.timing.is_some() || runtime.latency.is_some())
             })
             .count();
         assert_eq!(measured, 0, "{stage}");

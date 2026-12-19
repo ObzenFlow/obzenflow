@@ -15,7 +15,7 @@ use super::fsm::{
     StatefulAction, StatefulContext, StatefulEvent, StatefulResources, StatefulState,
 };
 use crate::messaging::UpstreamSubscription;
-use crate::metrics::instrumentation::snapshot_stage_accounting;
+use crate::metrics::instrumentation::{snapshot_stage_accounting, CaptureProjection};
 use crate::stages::common::handler_error::HandlerError;
 use crate::stages::common::handlers::UnifiedStatefulHandler;
 use crate::stages::common::stage_lifecycle::LifecyclePhase;
@@ -821,10 +821,10 @@ impl<H: UnifiedStatefulHandler + Clone + Debug + Send + Sync + 'static> Stateful
         publication::append(
             &ctx.data_journal,
             heartbeat,
-            AppendOptions::default().with_capture(ctx.instrumentation.journal_capture(
-                None,
-                vec![crate::metrics::instrumentation::CaptureProjection::report()],
-            )),
+            AppendOptions::default().with_capture(
+                ctx.instrumentation
+                    .journal_capture(None, vec![CaptureProjection::report()]),
+            ),
         )
         .await?;
 

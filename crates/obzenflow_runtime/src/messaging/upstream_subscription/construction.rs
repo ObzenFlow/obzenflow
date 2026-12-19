@@ -12,6 +12,7 @@ use super::{
 };
 use crate::contracts::ContractChain;
 use crate::messaging::upstream_subscription_policy::default_policy_stack;
+use crate::metrics::instrumentation::StageInstrumentation;
 use async_trait::async_trait;
 use obzenflow_core::event::provenance::FlowContext;
 use obzenflow_core::event::types::SeqNo;
@@ -413,7 +414,7 @@ where
 
     pub(crate) fn with_contract_measurements(
         mut self,
-        instrumentation: Arc<crate::metrics::instrumentation::StageInstrumentation>,
+        instrumentation: Arc<StageInstrumentation>,
     ) -> Self {
         self.contract_tracker
             .as_mut()

@@ -18,6 +18,7 @@ use obzenflow_core::{EventType, JournalRecord, StageId, WriterId};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 
+use crate::metrics::instrumentation::StageInstrumentation;
 use crate::pipeline::config::CycleGuardConfig;
 
 /// `CompositeEntrySpec` holds the name of the composite input whose activation
@@ -629,7 +630,7 @@ pub struct ContractTracker {
     /// Tracks output events written by this stage
     pub(super) output_events_written: SeqNo,
 
-    pub(super) instrumentation: Option<Arc<crate::metrics::instrumentation::StageInstrumentation>>,
+    pub(super) instrumentation: Option<Arc<StageInstrumentation>>,
 }
 
 impl ContractTracker {

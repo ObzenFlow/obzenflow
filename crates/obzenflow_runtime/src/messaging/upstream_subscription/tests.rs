@@ -8,10 +8,13 @@ use super::{
     ReaderSelectionPolicy, RecordedOrder, SelectedFeedMetadata, SelectedFeedRole,
     StageInputPosition, UpstreamSubscription,
 };
+use crate::execution::{RuntimeExecution, RuntimeMode};
+use crate::metrics::instrumentation::StageInstrumentation;
 use crate::testing::causal_fixture::fact_descriptor;
 use async_trait::async_trait;
 use obzenflow_core::event::journal_event::JournalEvent;
 use obzenflow_core::event::journal_record::JournalRecord;
+use obzenflow_core::event::observability::ObservabilityContext;
 use obzenflow_core::event::payloads::effect_payload::{EffectFactOwner, EffectProvenance};
 use obzenflow_core::event::payloads::execution_payload::ExecutionPayload;
 use obzenflow_core::event::payloads::flow_control_payload::FlowControlPayload;
@@ -27,11 +30,13 @@ use obzenflow_core::journal::journal_owner::JournalOwner;
 use obzenflow_core::journal::reader::JournalReader;
 use obzenflow_core::journal::AppendOptions;
 use obzenflow_core::journal::Journal;
+use obzenflow_core::metrics::WorkStatus;
 use obzenflow_core::{EventId, EventType, ReaderGeneration, StageId, TransportContract, WriterId};
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 #[path = "pending_read_tests.rs"]
 mod pending_read;
@@ -129,22 +134,18 @@ async fn contract_owner_context_survives_fan_in_append_failure_and_retry() {
     assert_eq!(observed.get(&1), Some(&(upstream_b.to_string(), SeqNo(2))));
 }
 
-fn measured_stage(stage: StageId) -> Arc<crate::metrics::instrumentation::StageInstrumentation> {
-    let instrumentation = Arc::new(crate::metrics::instrumentation::StageInstrumentation::new());
-    let execution =
-        crate::execution::RuntimeExecution::new(crate::execution::RuntimeMode::Live, None);
+fn measured_stage(stage: StageId) -> Arc<StageInstrumentation> {
+    let instrumentation = Arc::new(StageInstrumentation::new());
+    let execution = RuntimeExecution::new(RuntimeMode::Live, None);
     instrumentation.bind_observations(obzenflow_core::FlowId::new(), stage.into(), &execution);
-    instrumentation.record_processing_time(
-        std::time::Duration::from_millis(3),
-        obzenflow_core::metrics::WorkStatus::Success,
-    );
+    instrumentation.record_processing_time(Duration::from_millis(3), WorkStatus::Success);
     instrumentation
 }
 
 async fn progress_reports(
     readers: usize,
-    measured: impl FnOnce(StageId) -> Option<Arc<crate::metrics::instrumentation::StageInstrumentation>>,
-) -> Vec<Option<obzenflow_core::event::observability::ObservabilityContext>> {
+    measured: impl FnOnce(StageId) -> Option<Arc<StageInstrumentation>>,
+) -> Vec<Option<ObservabilityContext>> {
     let upstreams: Vec<_> = (0..readers)
         .map(|_| {
             let id = StageId::new();
@@ -1010,7 +1011,7 @@ async fn reader_idle_appends_nothing() {
     )));
 
     for _ in 0..4 {
-        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+        tokio::time::advance(Duration::from_secs(2)).await;
         let status = subscription.check_contracts(&mut reader_progress).await;
         assert!(matches!(status, ContractStatus::Healthy), "{status:?}");
     }

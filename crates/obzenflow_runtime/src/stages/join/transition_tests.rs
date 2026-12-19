@@ -4,16 +4,20 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::marker::PhantomData;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::Arc;
+use std::time::Duration;
 
 use obzenflow_core::event::context::StageType;
-use obzenflow_core::event::payloads::execution_payload::JoinPhaseFact;
+use obzenflow_core::event::observability::{CaptureReason, TimingMeasurements};
+use obzenflow_core::event::payloads::execution_payload::{ExecutionPayload, JoinPhaseFact};
 use obzenflow_core::event::payloads::flow_control_payload::{
     EofCause, EofKind, FlowControlPayload,
 };
 use obzenflow_core::event::vector_clock::VectorClock;
 use obzenflow_core::event::{ChainEventFactory, ChainPayload};
 use obzenflow_core::journal::Journal;
+use obzenflow_core::metrics::WorkStatus;
 use obzenflow_core::{
     ChainEvent, FlowId, JournalWriterId, ReaderGeneration, StageId, StageKey, TypedPayload,
     WriterId,
@@ -27,10 +31,12 @@ use super::fsm::{
     JoinLive, JoinPlan, JoinReading, JoinResources, JoinState, JoinSubscriptionSide, LiveReads,
     WatermarkRead,
 };
+use super::phase::witness_keys;
 use super::supervisor::JoinSupervisor;
-use crate::backpressure::BackpressureWriter;
-use crate::execution::RuntimeExecution;
+use crate::backpressure::{BackpressurePlan, BackpressureRegistry, BackpressureWriter};
+use crate::execution::{RuntimeExecution, RuntimeMode};
 use crate::feed_plan::OutcomeContract;
+use crate::message_bus::FsmMessageBus;
 use crate::messaging::upstream_subscription::ReaderFrontier;
 use crate::messaging::DeliveredRecord;
 use crate::metrics::instrumentation::StageInstrumentation;
@@ -126,7 +132,7 @@ impl Join {
             reference_stage_id: StageId::new(),
             data_journal: data_journal.clone(),
             error_journal: data_journal,
-            bus: Arc::new(crate::message_bus::FsmMessageBus::new()),
+            bus: Arc::new(FsmMessageBus::new()),
             writer_id: None,
             lineage_policy: Default::default(),
             reference_subscription: None,
@@ -141,7 +147,7 @@ impl Join {
             processing_context: Default::default(),
             reference_subscription_factory: empty.clone(),
             stream_subscription_factory: empty,
-            witness_keys: super::phase::witness_keys(witnesses.as_ref(), None),
+            witness_keys: witness_keys(witnesses.as_ref(), None),
             phase_witnesses: witnesses,
             archived_phases,
             reference_batch_cap: None,
@@ -228,7 +234,7 @@ fn catalog_join() -> Join {
 
 fn measure_live(join: &mut Join) {
     let resources = join.ctx.resources_mut().unwrap();
-    let execution = RuntimeExecution::new(crate::execution::RuntimeMode::Live, None);
+    let execution = RuntimeExecution::new(RuntimeMode::Live, None);
     resources.instrumentation = Arc::new(StageInstrumentation::new());
     resources.instrumentation.bind_observations(
         resources.flow_id,
@@ -236,10 +242,9 @@ fn measure_live(join: &mut Join) {
         &execution,
     );
     resources.runtime_execution = execution;
-    resources.instrumentation.record_processing_time(
-        std::time::Duration::from_millis(3),
-        obzenflow_core::metrics::WorkStatus::Success,
-    );
+    resources
+        .instrumentation
+        .record_processing_time(Duration::from_millis(3), WorkStatus::Success);
 }
 
 async fn catalog_end_progress(mut join: Join) -> Vec<ChainEvent> {
@@ -257,9 +262,7 @@ async fn catalog_end_progress(mut join: Join) -> Vec<ChainEvent> {
         .filter(|event| {
             matches!(
                 event.payload,
-                ChainPayload::Execution(
-                    obzenflow_core::event::payloads::execution_payload::ExecutionPayload::JoinReferenceProgress { .. }
-                )
+                ChainPayload::Execution(ExecutionPayload::JoinReferenceProgress { .. })
             )
         })
         .collect()
@@ -273,11 +276,9 @@ async fn join_catalog_eof_writes_progress() {
     };
     assert!(matches!(
         record.payload,
-        ChainPayload::Execution(
-            obzenflow_core::event::payloads::execution_payload::ExecutionPayload::JoinReferenceProgress {
-                reference_inputs_since_last_report: 3
-            }
-        )
+        ChainPayload::Execution(ExecutionPayload::JoinReferenceProgress {
+            reference_inputs_since_last_report: 3
+        })
     ));
 }
 
@@ -337,7 +338,7 @@ type FanoutHandler = TypedJoinHandlerAdapter<Fanout>;
 struct EnrichingJoin {
     supervisor: JoinSupervisor<FanoutHandler>,
     ctx: JoinContext<FanoutHandler>,
-    registry: crate::backpressure::BackpressureRegistry,
+    registry: BackpressureRegistry,
     stream: StageId,
     join: StageId,
     sink: StageId,
@@ -346,7 +347,6 @@ struct EnrichingJoin {
 }
 
 async fn enriching_join(copies: usize) -> EnrichingJoin {
-    use crate::backpressure::{BackpressurePlan, BackpressureRegistry};
     use crate::id_conversions::StageIdExt;
     use crate::stages::source::finite::fsm::tests::TestJournal;
     use obzenflow_core::journal::journal_owner::JournalOwner;
@@ -356,10 +356,10 @@ async fn enriching_join(copies: usize) -> EnrichingJoin {
     let join = StageId::from_topology_id(builder.add_stage(Some("posted".into())));
     let sink = StageId::from_topology_id(builder.add_stage(Some("sink".into())));
     let topology = builder.build_unchecked().expect("topology");
-    let window = std::num::NonZeroU64::new(1).unwrap();
+    let window = NonZeroU64::new(1).unwrap();
     let plan = BackpressurePlan::disabled()
-        .with_stage_enforced(stream, window, std::time::Duration::from_secs(30))
-        .with_stage_enforced(join, window, std::time::Duration::from_secs(30));
+        .with_stage_enforced(stream, window, Duration::from_secs(30))
+        .with_stage_enforced(join, window, Duration::from_secs(30));
     let registry = BackpressureRegistry::new(&topology, &plan);
     let reference_journal: Arc<dyn Journal<ChainEvent>> =
         Arc::new(TestJournal::new(JournalOwner::stage(reference)));
@@ -373,7 +373,7 @@ async fn enriching_join(copies: usize) -> EnrichingJoin {
         (join, "posted".to_string()),
         (sink, "sink".to_string()),
     ]);
-    let execution = RuntimeExecution::new(crate::execution::RuntimeMode::Live, None);
+    let execution = RuntimeExecution::new(RuntimeMode::Live, None);
     let flow_id = FlowId::new();
     let instrumentation = Arc::new(StageInstrumentation::new());
     instrumentation.bind_observations(flow_id, join.into(), &execution);
@@ -391,7 +391,7 @@ async fn enriching_join(copies: usize) -> EnrichingJoin {
         reference_stage_id: reference,
         data_journal: data_journal.clone(),
         error_journal: Arc::new(TestJournal::new(JournalOwner::stage(join))),
-        bus: Arc::new(crate::message_bus::FsmMessageBus::new()),
+        bus: Arc::new(FsmMessageBus::new()),
         writer_id: None,
         lineage_policy: Default::default(),
         reference_subscription: None,
@@ -408,7 +408,7 @@ async fn enriching_join(copies: usize) -> EnrichingJoin {
             .bind(&[(reference, reference_journal)]),
         stream_subscription_factory: SubscriptionFactory::new(names)
             .bind(&[(stream, stream_journal.clone())]),
-        witness_keys: super::phase::witness_keys(None, None),
+        witness_keys: witness_keys(None, None),
         phase_witnesses: None,
         archived_phases: Vec::new(),
         reference_batch_cap: None,
@@ -470,7 +470,7 @@ impl EnrichingJoin {
                 ChainEventFactory::data_event(
                     WriterId::from(self.stream),
                     Order::EVENT_TYPE,
-                    std::num::NonZeroU32::MIN,
+                    NonZeroU32::MIN,
                     serde_json::json!({ "key": key }),
                 ),
                 Default::default(),
@@ -488,12 +488,12 @@ impl EnrichingJoin {
             .expect("dispatch the join");
     }
 
-    fn timing(&mut self) -> obzenflow_core::event::observability::TimingMeasurements {
+    fn timing(&mut self) -> TimingMeasurements {
         self.ctx
             .resources_mut()
             .unwrap()
             .instrumentation
-            .capture_observability(obzenflow_core::event::observability::CaptureReason::Record)
+            .capture_observability(CaptureReason::Record)
             .unwrap()
             .runtime
             .unwrap()
@@ -504,7 +504,7 @@ impl EnrichingJoin {
 
 #[tokio::test]
 async fn join_output_credit_wait_counts_duration() {
-    let wait = std::time::Duration::from_millis(60);
+    let wait = Duration::from_millis(60);
     let mut join = enriching_join(2).await;
     join.order(1).await;
     join.dispatch().await;

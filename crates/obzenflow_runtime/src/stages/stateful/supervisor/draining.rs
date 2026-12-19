@@ -1519,7 +1519,7 @@ mod tests {
             new_liveness_snapshots, spawn_heartbeat, HeartbeatConfig, HeartbeatState,
         };
         use obzenflow_core::event::observability::{
-            FlowLatency, ObservabilityContext, TimingMeasurements,
+            CaptureReason, FlowLatency, ObservabilityContext, TimingMeasurements,
         };
         use obzenflow_core::event::payloads::correlation_payload::CorrelationPayload;
         use obzenflow_core::event::CorrelationId;
@@ -1774,9 +1774,7 @@ mod tests {
 
             fn timing(&mut self) -> TimingMeasurements {
                 self.live()
-                    .capture_observability(
-                        obzenflow_core::event::observability::CaptureReason::Record,
-                    )
+                    .capture_observability(CaptureReason::Record)
                     .unwrap()
                     .runtime
                     .unwrap()
@@ -1786,9 +1784,7 @@ mod tests {
 
             fn latency(&mut self) -> Option<FlowLatency> {
                 self.live()
-                    .capture_observability(
-                        obzenflow_core::event::observability::CaptureReason::Record,
-                    )
+                    .capture_observability(CaptureReason::Record)
                     .unwrap()
                     .runtime
                     .unwrap()
@@ -1986,9 +1982,7 @@ mod tests {
                 .find(|record| {
                     matches!(
                         record.payload,
-                        ChainPayload::FlowControl(
-                            obzenflow_core::event::payloads::flow_control_payload::FlowControlPayload::ConsumptionProgress { .. }
-                        )
+                        ChainPayload::FlowControl(FlowControlPayload::ConsumptionProgress { .. })
                     )
                 })
                 .expect("the contract check reports progress");

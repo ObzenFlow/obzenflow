@@ -3,6 +3,7 @@
 // https://obzenflow.dev
 
 use std::collections::HashMap;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::Arc;
 
 use futures::FutureExt;
@@ -123,7 +124,7 @@ async fn failure_is_visible_while_a_merge_row_and_its_failure_publication_are_bl
             ChainEventFactory::data_event(
                 fixture.batch_id.into(),
                 "trades.row",
-                std::num::NonZeroU32::MIN,
+                NonZeroU32::MIN,
                 serde_json::json!({"trade": 1}),
             ),
             Default::default(),
@@ -328,14 +329,10 @@ mod measurements {
         let plan = BackpressurePlan::disabled()
             .with_stage_enforced(
                 batch_id,
-                std::num::NonZeroU64::new(8).unwrap(),
+                NonZeroU64::new(8).unwrap(),
                 Duration::from_secs(30),
             )
-            .with_stage_enforced(
-                stage_id,
-                std::num::NonZeroU64::new(window).unwrap(),
-                stall_timeout,
-            );
+            .with_stage_enforced(stage_id, NonZeroU64::new(window).unwrap(), stall_timeout);
         let registry = BackpressureRegistry::new(&topology, &plan);
         let data = Arc::new(TestJournal::new(JournalOwner::stage(stage_id)));
         let batch = Arc::new(TestJournal::new(JournalOwner::stage(batch_id)));
@@ -407,7 +404,7 @@ mod measurements {
                     ChainEventFactory::data_event(
                         self.batch_id.into(),
                         "trades.row",
-                        std::num::NonZeroU32::MIN,
+                        NonZeroU32::MIN,
                         serde_json::json!({ "trade": trade }),
                     ),
                     Default::default(),

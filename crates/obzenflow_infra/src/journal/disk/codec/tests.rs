@@ -3,6 +3,7 @@
 // https://obzenflow.dev
 
 use super::*;
+use obzenflow_core::event::observability::RuntimeObservability;
 use obzenflow_core::event::provenance::RuntimeProvenance;
 use obzenflow_core::event::{ChainEvent, ChainEventFactory, ChainPayload};
 use obzenflow_core::{EventId, JournalWriterId, StageId, WriterId};
@@ -837,9 +838,7 @@ fn measured_record(runtime: Value) -> JournalRecord<ChainPayload> {
     decode(Path::new("fixture.log"), 0, &bytes).unwrap()
 }
 
-fn restored_runtime(
-    record: JournalRecord<ChainPayload>,
-) -> obzenflow_core::event::observability::RuntimeObservability {
+fn restored_runtime(record: JournalRecord<ChainPayload>) -> RuntimeObservability {
     record
         .into_parts()
         .0

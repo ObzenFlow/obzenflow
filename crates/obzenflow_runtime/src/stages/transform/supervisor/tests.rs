@@ -2563,18 +2563,27 @@ fn quiescence_needs_two_identical_passes_with_nothing_in_flight() {
 }
 
 mod measurements {
+    use super::super::direct_fact_continuation;
+    use super::super::sink_batch::SinkBatch;
     use super::*;
+    use crate::effects::{Call, EffectError, SinkHandler};
+    use crate::messaging::upstream_subscription::StageInputPosition;
+    use crate::stages::common::handlers::{
+        EffectfulTransformHandlerAdapter, UnifiedTransformHandler,
+    };
+    use crate::systems::Port;
+    use crate::testing::causal_fixture::committed_input;
     use obzenflow_core::event::observability::{CaptureReason, TimingMeasurements};
     use obzenflow_core::event::payloads::flow_control_payload::FlowControlPayload;
+    use obzenflow_core::time::MetricsDuration;
+    use std::fmt::Debug;
+    use std::num::NonZeroU32;
+    use std::ops::RangeInclusive;
+    use std::time::Duration;
 
     fn bound<H>(resources: &mut TransformResources<H>)
     where
-        H: crate::stages::common::handlers::UnifiedTransformHandler
-            + Clone
-            + std::fmt::Debug
-            + Send
-            + Sync
-            + 'static,
+        H: UnifiedTransformHandler + Clone + Debug + Send + Sync + 'static,
     {
         resources.instrumentation.bind_observations(
             resources.flow_id,
@@ -2585,12 +2594,7 @@ mod measurements {
 
     fn timing<H>(ctx: &mut TransformContext<H>) -> TimingMeasurements
     where
-        H: crate::stages::common::handlers::UnifiedTransformHandler
-            + Clone
-            + std::fmt::Debug
-            + Send
-            + Sync
-            + 'static,
+        H: UnifiedTransformHandler + Clone + Debug + Send + Sync + 'static,
     {
         ctx.resources_mut()
             .unwrap()
@@ -2604,15 +2608,10 @@ mod measurements {
     }
 
     fn input(s: StageId) -> ChainEvent {
-        ChainEventFactory::data_event(
-            WriterId::from(s),
-            "bp_test.in",
-            std::num::NonZeroU32::MIN,
-            json!({}),
-        )
+        ChainEventFactory::data_event(WriterId::from(s), "bp_test.in", NonZeroU32::MIN, json!({}))
     }
 
-    const CREDIT_WAIT: std::time::Duration = std::time::Duration::from_millis(60);
+    const CREDIT_WAIT: Duration = Duration::from_millis(60);
 
     async fn expanded_after_credit_wait() -> (TimingMeasurements, Vec<ChainEvent>) {
         let (mut supervisor, mut ctx, registry, s, t, k, upstream_journal, data_journal) =
@@ -2675,7 +2674,7 @@ mod measurements {
             })
             .collect();
         assert!(times[0].is_none());
-        assert!(times[1].unwrap() >= obzenflow_core::time::MetricsDuration::from_millis(60));
+        assert!(times[1].unwrap() >= MetricsDuration::from_millis(60));
     }
 
     #[tokio::test]
@@ -2786,28 +2785,25 @@ mod measurements {
     #[crate::effects::port]
     impl RefusingRegister {
         #[effect(type = "test.refusing_append", exactly_once, records = reply)]
-        fn append(&self, row: &GroupRow) -> Result<u64, crate::effects::EffectError> {
+        fn append(&self, row: &GroupRow) -> Result<u64, EffectError> {
             if row.value.is_multiple_of(2) {
-                Err(crate::effects::EffectError::Permanent(
-                    "refused".to_string(),
-                ))
+                Err(EffectError::Permanent("refused".to_string()))
             } else {
                 Ok(row.value)
             }
         }
     }
 
-    async fn refusing_group_timing(values: std::ops::RangeInclusive<u64>) -> TimingMeasurements {
+    async fn refusing_group_timing(values: RangeInclusive<u64>) -> TimingMeasurements {
         use crate::commands::{perform, AnswersEffect};
-        let port = crate::systems::Port::to(RefusingRegister);
-        let declaration = AnswersEffect::<crate::effects::Call<GroupRow>>::declaration(&port)
-            .expect("declaration");
+        let port = Port::to(RefusingRegister);
+        let declaration = AnswersEffect::<Call<GroupRow>>::declaration(&port).expect("declaration");
         let ports = EffectPortRegistry::collect_from_declarations([&declaration])
             .expect("registry")
             .into_run_registry();
         let role = perform(group_row as fn(&HoldInput) -> GroupRow).through(port);
-        let adapter = crate::stages::common::handlers::EffectfulTransformHandlerAdapter::new(
-            crate::effects::SinkHandler::<_, HoldInput>::new(role),
+        let adapter = EffectfulTransformHandlerAdapter::new(
+            SinkHandler::<_, HoldInput>::new(role),
             Arc::new(AdmitAllSinkBoundary),
         );
         let (mut supervisor, mut ctx, registry, s, _, _, upstream_journal, _) =
@@ -2816,10 +2812,7 @@ mod measurements {
                 8,
                 8,
                 |resources| {
-                    resources.sink_batch = Some(super::super::sink_batch::SinkBatch::new(
-                        8,
-                        std::time::Duration::ZERO,
-                    ));
+                    resources.sink_batch = Some(SinkBatch::new(8, Duration::ZERO));
                     resources.effect_ports = ports;
                     resources.effect_declarations = vec![declaration.runtime_projection()];
                     bound(resources);
@@ -2879,11 +2872,10 @@ mod measurements {
         let event = ChainEventFactory::data_event(
             WriterId::from(StageId::new()),
             "test.generated.lease",
-            std::num::NonZeroU32::MIN,
+            NonZeroU32::MIN,
             json!({}),
         );
-        let envelope =
-            crate::testing::causal_fixture::committed_input(JournalWriterId::new(), event);
+        let envelope = committed_input(JournalWriterId::new(), event);
         let admission = DirectFactAdmission::new(
             envelope.event_type().into(),
             NonZeroU64::new(3).expect("non-zero generated bound"),
@@ -2892,9 +2884,7 @@ mod measurements {
             DirectFactContinuationStart {
                 envelope: envelope.into(),
                 upstream_stage: None,
-                input_position: Some(crate::messaging::upstream_subscription::StageInputPosition(
-                    1,
-                )),
+                input_position: Some(StageInputPosition(1)),
                 scope: obzenflow_core::MiddlewareExecutionScope::LiveHandler,
                 admission,
                 poll_state: DirectFactPollState::FreshUnpolled,
@@ -2902,7 +2892,7 @@ mod measurements {
             Box::pin(async { Ok(Vec::new()) }),
         ));
         let flow_context = Arc::clone(&ctx.resources_mut().unwrap().flow_context);
-        super::super::direct_fact_continuation::service(
+        direct_fact_continuation::service(
             &mut supervisor,
             ctx.resources_mut().unwrap(),
             &flow_context,
@@ -2922,7 +2912,7 @@ mod measurements {
             .direct_fact_continuation
             .is_some()
         {
-            super::super::direct_fact_continuation::service(
+            direct_fact_continuation::service(
                 &mut supervisor,
                 ctx.resources_mut().unwrap(),
                 &flow_context,

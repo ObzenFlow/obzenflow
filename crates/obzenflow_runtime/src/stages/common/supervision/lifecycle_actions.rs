@@ -8,6 +8,7 @@ use crate::metrics::instrumentation::{
 use crate::stages::common::stage_handle::{
     FORCE_SHUTDOWN_MESSAGE, STOP_REASON_TIMEOUT, STOP_REASON_USER_STOP,
 };
+use crate::supervised_base::publication;
 use obzenflow_core::event::payloads::execution_payload::{ExecutionPayload, StageLifecycleFact};
 use obzenflow_core::event::provenance::FlowContext;
 use obzenflow_core::event::ChainEventFactory;
@@ -27,7 +28,7 @@ async fn publish(
         ExecutionPayload::StageLifecycle(fact),
     )
     .with_flow_context(context);
-    crate::supervised_base::publication::append(journal, event, options)
+    publication::append(journal, event, options)
         .await
         .map_err(|error| obzenflow_fsm::FsmError::HandlerError(error.to_string()))?;
     Ok(())
@@ -260,6 +261,7 @@ mod tests {
     async fn failure_fact_fatal_input_counts_error() {
         use crate::execution::{RuntimeExecution, RuntimeMode};
         use obzenflow_core::metrics::WorkStatus;
+        use std::time::Duration;
         let stage_id = StageId::new();
         let system = Arc::new(RecordingJournal::new(stage_id));
         let journal: Arc<dyn Journal<ChainEvent>> = system.clone();
@@ -270,8 +272,7 @@ mod tests {
             stage_id.into(),
             &execution,
         );
-        instrumentation
-            .record_processing_time(std::time::Duration::from_millis(3), WorkStatus::Error);
+        instrumentation.record_processing_time(Duration::from_millis(3), WorkStatus::Error);
         send_failure(
             &journal,
             FlowContext::new("test_stage", stage_id),

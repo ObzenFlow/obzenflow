@@ -38,7 +38,7 @@ use obzenflow_core::WriterId;
 use obzenflow_fsm::StateVariant;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::TransformSupervisor;
 use crate::stages::transform::fsm::{TransformEvent, TransformResources, TransformState};
@@ -511,7 +511,7 @@ async fn dispatch_running_inner<
                     let writer_id = WriterId::from(ctx.stage_id);
                     let lineage = ctx.lineage_policy;
                     let error_flow_context = flow_context;
-                    let start = std::time::Instant::now();
+                    let start = Instant::now();
                     let result = process_input_with_instrumentation(
                         &ctx.instrumentation,
                         flow_context.stage_type,

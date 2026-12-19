@@ -6,7 +6,7 @@ use super::*;
 use obzenflow_core::event::payloads::effect_payload::EFFECT_RECOVERY_PROGRESS_GROUP_PREFIX;
 use obzenflow_core::event::payloads::execution_payload::ExecutionPayload;
 use obzenflow_core::event::provenance::JournalGroupMember;
-use obzenflow_core::event::CausalFrontier;
+use obzenflow_core::event::{CausalFrontier, CorrelationContext};
 use obzenflow_core::journal::ArchiveStatus;
 use obzenflow_core::{EventDescriptor, StageKey};
 use std::collections::{BTreeMap, HashSet};
@@ -218,7 +218,7 @@ pub struct EffectHistory {
     pub(crate) members: HashMap<EffectCursor, ChainEvent>,
     pub(super) fact_observations:
         HashMap<EventId, obzenflow_core::event::observability::ObservabilityContext>,
-    pub(super) fact_correlations: HashMap<EventId, obzenflow_core::event::CorrelationContext>,
+    pub(super) fact_correlations: HashMap<EventId, CorrelationContext>,
     causal: Arc<HashMap<EffectCursor, CausalFrontier>>,
     recorded_flow_id: RecordedFlowId,
     records: Arc<Vec<EffectRecord>>,

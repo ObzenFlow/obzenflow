@@ -37,9 +37,11 @@ use obzenflow_core::{FlowId, JournalRecord, MiddlewareExecutionScope, SccId, Sta
 use obzenflow_topology::{TopologyBuilder, TypeHintInfo};
 use serde_json::json;
 use std::collections::VecDeque;
+use std::io;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::Notify;
 use ulid::Ulid;
 
 #[derive(Debug)]
@@ -555,8 +557,8 @@ enum CommitResult {
 
 #[derive(Debug)]
 struct CommitGate {
-    entered: tokio::sync::Notify,
-    release: tokio::sync::Notify,
+    entered: Notify,
+    release: Notify,
     result: CommitResult,
 }
 
@@ -618,7 +620,7 @@ impl obzenflow_core::journal::JournalStorage<ChainEvent> for CreditCheckingJourn
                 CommitResult::Rejected => return Err(JournalError::Full),
                 CommitResult::Indeterminate => {
                     return Err(JournalError::CommitIndeterminate {
-                        source: std::io::Error::other("uncertain physical commit").into(),
+                        source: io::Error::other("uncertain physical commit").into(),
                     })
                 }
             }
@@ -652,7 +654,7 @@ impl obzenflow_core::journal::JournalStorage<ChainEvent> for CreditCheckingJourn
                 CommitResult::Rejected => return Err(JournalError::Full),
                 CommitResult::Indeterminate => {
                     return Err(JournalError::CommitIndeterminate {
-                        source: std::io::Error::other("uncertain physical commit").into(),
+                        source: io::Error::other("uncertain physical commit").into(),
                     })
                 }
             }
@@ -1416,8 +1418,8 @@ async fn cancelled_pending_output_retains_commit_accounting_and_reservation() {
     ] {
         let (stage_id, writer) = make_writer_with_window(NonZeroU64::new(1).unwrap());
         let gate = Arc::new(CommitGate {
-            entered: tokio::sync::Notify::new(),
-            release: tokio::sync::Notify::new(),
+            entered: Notify::new(),
+            release: Notify::new(),
             result,
         });
         let mut journal =
@@ -2510,6 +2512,7 @@ mod delivery_samples {
     use crate::stages::common::supervision::output_committer::{
         AtomicCommitEntry, CommitOptions, OutputCommitter, StageAppendIntent,
     };
+    use crate::testing::causal_fixture::committed_input;
     use obzenflow_core::event::context::StageType;
     use obzenflow_core::event::observability::{
         CaptureReason, LatencyPopulation, ObservationSource,
@@ -2573,7 +2576,7 @@ mod delivery_samples {
             };
             event.set_single_correlation(CorrelationId::new(), Some(origin));
         }
-        DeliveredRecord::from(crate::testing::causal_fixture::committed_input(
+        DeliveredRecord::from(committed_input(
             JournalWriterId::from(JournalId::new()),
             event,
         ))
@@ -2834,8 +2837,8 @@ mod delivery_samples {
             assert_eq!(latest_count(&sink), 1);
 
             let gate = Arc::new(CommitGate {
-                entered: tokio::sync::Notify::new(),
-                release: tokio::sync::Notify::new(),
+                entered: Notify::new(),
+                release: Notify::new(),
                 result,
             });
             let held = journal(Some(gate.clone()));

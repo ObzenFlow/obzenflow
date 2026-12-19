@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use obzenflow_core::event::payloads::supervisor_descriptor::SupervisorKind;
 use obzenflow_core::event::{StageFatalCode, StageFatalReason};
 use obzenflow_core::{ChainEvent, OneFactOutcome};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(super) fn configuration_fatal(detail: impl Into<String>) -> StageFatal {
     StageFatal::new(
@@ -152,7 +152,7 @@ struct DrivenReads<Output> {
     recorded: Option<crate::replay::ReplayDriver>,
     emitted: Option<ChainEvent>,
     held: Option<ChainEvent>,
-    found_at: Option<std::time::Instant>,
+    found_at: Option<Instant>,
 }
 
 impl<Output: OneFactOutcome + Send + Sync + 'static> DrivenReads<Output> {
@@ -349,7 +349,7 @@ impl<Output: OneFactOutcome + Send + Sync + 'static> DrivenReads<Output> {
             if let Err(error) = self.read.ready().await {
                 return Some(ErasedSourceInvocation::handler_error(error));
             }
-            self.found_at = Some(std::time::Instant::now());
+            self.found_at = Some(Instant::now());
         }
         if let Some(at) = self.retry_at {
             tokio::time::sleep_until(at).await;

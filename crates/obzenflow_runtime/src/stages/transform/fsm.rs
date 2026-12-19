@@ -26,6 +26,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::Instant;
 
 use crate::backpressure::{
     BackpressureReader, BackpressureRegistry, BackpressureWriter, DirectFactAdmission,
@@ -113,7 +114,7 @@ pub(crate) struct DirectFactContinuation {
     pub scope: obzenflow_core::MiddlewareExecutionScope,
     pub admission: DirectFactAdmission,
     pub poll_state: DirectFactPollState,
-    pub started: std::time::Instant,
+    pub started: Instant,
     future: Mutex<Option<SealedGeneratedFuture>>,
     poll_runner: Mutex<Option<tokio::task::JoinHandle<()>>>,
     poll_request: Arc<tokio::sync::Notify>,
@@ -161,7 +162,7 @@ impl DirectFactContinuation {
             scope,
             admission,
             poll_state,
-            started: std::time::Instant::now(),
+            started: Instant::now(),
             future: Mutex::new(Some(future)),
             poll_runner: Mutex::new(None),
             poll_request: Arc::new(tokio::sync::Notify::new()),

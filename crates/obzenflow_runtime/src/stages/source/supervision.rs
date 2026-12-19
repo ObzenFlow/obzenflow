@@ -103,7 +103,7 @@ use crate::stages::source::boundary::{
 };
 use crate::supervised_base::idle_backoff::IdleBackoff;
 use crate::supervised_base::EventLoopDirective;
-use obzenflow_core::event::context::MiddlewareExecutionScope;
+use obzenflow_core::event::context::{MiddlewareExecutionScope, StageType};
 use obzenflow_core::event::payloads::execution_payload::{
     ExecutionPayload, SourcePollErrorKind, SourceReattachedFact,
 };
@@ -119,7 +119,7 @@ use obzenflow_core::{ChainEvent, EventId, FlowId, StageId, WriterId};
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -149,7 +149,7 @@ pub(crate) async fn announce_replay_started(
 pub(crate) async fn recorded_input(
     archive: &Arc<dyn ReplayArchive>,
     stage_key: &str,
-    stage_type: obzenflow_core::event::context::StageType,
+    stage_type: StageType,
 ) -> Result<crate::replay::ReplayDriver, ReplayError> {
     let head = replay_member(archive, stage_key, stage_type).await?;
     let mut ancestors = Vec::new();
@@ -168,7 +168,7 @@ pub(crate) async fn recorded_input(
 async fn replay_member(
     archive: &Arc<dyn ReplayArchive>,
     stage_key: &str,
-    stage_type: obzenflow_core::event::context::StageType,
+    stage_type: StageType,
 ) -> Result<crate::replay::ReplayMember, ReplayError> {
     Ok(crate::replay::ReplayMember {
         journal_path: archive.source_data_journal_path(stage_key)?,
@@ -493,7 +493,7 @@ pub(crate) fn stage_source_poll_outputs(
     events: Vec<ChainEvent>,
     stage_flow_context: &FlowContext,
     instrumentation: &Arc<StageInstrumentation>,
-    held_since: Option<std::time::Instant>,
+    held_since: Option<Instant>,
     scope: obzenflow_core::MiddlewareExecutionScope,
     pending_outputs: &mut VecDeque<
         crate::stages::common::supervision::backpressure_drain::PendingOutput,
@@ -667,17 +667,21 @@ mod tests {
     use crate::backpressure::{BackpressurePlan, BackpressureRegistry};
     use crate::execution::{RuntimeExecution, RuntimeMode};
     use crate::id_conversions::StageIdExt;
+    use crate::stages::source::finite::fsm::tests::TestJournal;
     use crate::supervised_base::ChannelBuilder;
     use async_trait::async_trait;
+    use obzenflow_core::event::observability::{CaptureReason, TimingMeasurements};
     use obzenflow_core::event::payloads::execution_payload::ExecutionPayload;
     use obzenflow_core::event::types::EventId;
     use obzenflow_core::event::{ChainEventFactory, ChainPayload, JournalWriterId, WriterId};
     use obzenflow_core::id::JournalId;
+    use obzenflow_core::journal::journal_owner::JournalOwner;
     use obzenflow_core::journal::{JournalError, JournalReader};
+    use obzenflow_core::time::MetricsDuration;
     use obzenflow_core::{ChainEvent, FlowId, Journal, JournalRecord};
     use obzenflow_topology::TopologyBuilder;
     use std::marker::PhantomData;
-    use std::num::NonZeroU64;
+    use std::num::{NonZeroU32, NonZeroU64};
 
     struct EmptyReader<T> {
         position: u64,
@@ -1036,12 +1040,12 @@ mod tests {
             flow_id: "flow_id".to_string(),
             stage_name: "source".to_string(),
             stage_id,
-            stage_type: obzenflow_core::event::context::StageType::FiniteSource,
+            stage_type: StageType::FiniteSource,
         };
         let control_event = ChainEventFactory::data_event(
             WriterId::from(stage_id),
             "test.boundary_control",
-            std::num::NonZeroU32::MIN,
+            NonZeroU32::MIN,
             serde_json::json!({"value": 1}),
         );
         let mut pending_outputs = VecDeque::new();
@@ -1087,7 +1091,7 @@ mod tests {
         let plan = BackpressurePlan::disabled().with_stage_enforced(
             s,
             NonZeroU64::new(1).expect("window"),
-            std::time::Duration::from_secs(30),
+            Duration::from_secs(30),
         );
         let registry = BackpressureRegistry::new(&topology, &plan);
         let writer = registry.writer(s);
@@ -1103,7 +1107,7 @@ mod tests {
             flow_id: "flow_id".to_string(),
             stage_name: "s".to_string(),
             stage_id: s,
-            stage_type: obzenflow_core::event::context::StageType::FiniteSource,
+            stage_type: StageType::FiniteSource,
         };
 
         let mut pending_outputs = VecDeque::new();
@@ -1113,7 +1117,7 @@ mod tests {
                 event: ChainEventFactory::data_event(
                     WriterId::from(s),
                     "test.event",
-                    std::num::NonZeroU32::MIN,
+                    NonZeroU32::MIN,
                     serde_json::json!({"x": 1}),
                 ),
                 scope: obzenflow_core::MiddlewareExecutionScope::LiveHandler,
@@ -1183,7 +1187,7 @@ mod tests {
         let plan = BackpressurePlan::disabled().with_stage_enforced(
             s,
             NonZeroU64::new(1).expect("window"),
-            std::time::Duration::from_secs(30),
+            Duration::from_secs(30),
         );
         let registry = BackpressureRegistry::new(&topology, &plan);
         let writer = registry.writer(s);
@@ -1200,7 +1204,7 @@ mod tests {
             flow_id: "flow_id".to_string(),
             stage_name: "s".to_string(),
             stage_id: s,
-            stage_type: obzenflow_core::event::context::StageType::FiniteSource,
+            stage_type: StageType::FiniteSource,
         };
 
         let mut backpressure_pulse = BackpressureActivityPulse::new();
@@ -1220,7 +1224,7 @@ mod tests {
                 event: ChainEventFactory::data_event(
                     WriterId::from(s),
                     "test.event",
-                    std::num::NonZeroU32::MIN,
+                    NonZeroU32::MIN,
                     serde_json::json!({"x": 1}),
                 ),
                 scope: obzenflow_core::MiddlewareExecutionScope::LiveHandler,
@@ -1295,7 +1299,7 @@ mod tests {
         let plan = BackpressurePlan::disabled().with_stage_enforced(
             s,
             NonZeroU64::new(1).expect("window"),
-            std::time::Duration::from_secs(30),
+            Duration::from_secs(30),
         );
         let registry = BackpressureRegistry::new(&topology, &plan);
         let writer = registry.writer(s);
@@ -1309,7 +1313,7 @@ mod tests {
             flow_id: "flow_id".to_string(),
             stage_name: "s".to_string(),
             stage_id: s,
-            stage_type: obzenflow_core::event::context::StageType::FiniteSource,
+            stage_type: StageType::FiniteSource,
         };
         let heartbeat = HeartbeatState::new(Vec::new());
         let (_sender, mut receiver, _watcher) = ChannelBuilder::<TestEvent, ()>::new()
@@ -1320,7 +1324,7 @@ mod tests {
             event: ChainEventFactory::data_event(
                 WriterId::from(s),
                 "test.event",
-                std::num::NonZeroU32::MIN,
+                NonZeroU32::MIN,
                 serde_json::json!({"x": 1}),
             ),
             scope: obzenflow_core::MiddlewareExecutionScope::LiveHandler,
@@ -1376,7 +1380,7 @@ mod tests {
         let plan = BackpressurePlan::disabled().with_stage_enforced(
             stage,
             NonZeroU64::new(window).expect("window"),
-            std::time::Duration::from_secs(30),
+            Duration::from_secs(30),
         );
         let registry = BackpressureRegistry::new(&topology, &plan);
         let instrumentation = Arc::new(StageInstrumentation::new());
@@ -1386,11 +1390,7 @@ mod tests {
             stage,
             downstream,
             registry,
-            data_journal: Arc::new(crate::stages::source::finite::fsm::tests::TestJournal::<
-                ChainEvent,
-            >::new(
-                obzenflow_core::journal::journal_owner::JournalOwner::stage(stage),
-            )),
+            data_journal: Arc::new(TestJournal::<ChainEvent>::new(JournalOwner::stage(stage))),
             error_journal: Arc::new(NoopJournal::new()),
             instrumentation,
             flow_context: FlowContext {
@@ -1398,20 +1398,20 @@ mod tests {
                 flow_id: "flow_id".to_string(),
                 stage_name: "s".to_string(),
                 stage_id: stage,
-                stage_type: obzenflow_core::event::context::StageType::FiniteSource,
+                stage_type: StageType::FiniteSource,
             },
             pending: VecDeque::new(),
         }
     }
 
     impl PollStage {
-        fn poll(&mut self, records: u64, held_since: std::time::Instant) {
+        fn poll(&mut self, records: u64, held_since: Instant) {
             let events = (0..records)
                 .map(|n| {
                     ChainEventFactory::data_event(
                         WriterId::from(self.stage),
                         "test.event",
-                        std::num::NonZeroU32::MIN,
+                        NonZeroU32::MIN,
                         serde_json::json!({ "n": n }),
                     )
                 })
@@ -1421,7 +1421,7 @@ mod tests {
                 &self.flow_context,
                 &self.instrumentation,
                 Some(held_since),
-                obzenflow_core::MiddlewareExecutionScope::LiveHandler,
+                MiddlewareExecutionScope::LiveHandler,
                 &mut self.pending,
             );
         }
@@ -1453,9 +1453,9 @@ mod tests {
             .expect("drain");
         }
 
-        fn timing(&self) -> obzenflow_core::event::observability::TimingMeasurements {
+        fn timing(&self) -> TimingMeasurements {
             self.instrumentation
-                .capture_observability(obzenflow_core::event::observability::CaptureReason::Record)
+                .capture_observability(CaptureReason::Record)
                 .unwrap()
                 .runtime
                 .unwrap()
@@ -1463,7 +1463,7 @@ mod tests {
                 .unwrap()
         }
 
-        async fn records(&self) -> Vec<Option<obzenflow_core::time::MetricsDuration>> {
+        async fn records(&self) -> Vec<Option<MetricsDuration>> {
             self.data_journal
                 .read_all_unordered()
                 .await
@@ -1484,7 +1484,7 @@ mod tests {
     #[tokio::test]
     async fn source_batch_poll_records_one_duration() {
         let mut source = poll_stage(8);
-        source.poll(3, std::time::Instant::now());
+        source.poll(3, Instant::now());
         source.drain().await;
         assert!(source.pending.is_empty());
         let timing = source.timing();
@@ -1497,7 +1497,7 @@ mod tests {
 
     #[tokio::test]
     async fn source_poll_credit_wait_counts_duration() {
-        let wait = std::time::Duration::from_millis(60);
+        let wait = Duration::from_millis(60);
         let mut source = poll_stage(2);
         source
             .registry
@@ -1505,7 +1505,7 @@ mod tests {
             .reserve(2)
             .expect("fill the window")
             .commit(2);
-        source.poll(2, std::time::Instant::now());
+        source.poll(2, Instant::now());
         source.drain().await;
         assert_eq!(source.pending.len(), 2);
         tokio::time::sleep(wait).await;
@@ -1521,6 +1521,6 @@ mod tests {
         assert!(timing.success.processing_time_sum_nanos >= wait.as_nanos() as u64);
         let times = source.records().await;
         assert!(times[0].is_none());
-        assert!(times[1].unwrap() >= obzenflow_core::time::MetricsDuration::from_millis(60));
+        assert!(times[1].unwrap() >= MetricsDuration::from_millis(60));
     }
 }

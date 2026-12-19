@@ -758,7 +758,7 @@ impl<H: UnifiedAsyncInfiniteSourceHandler + Send + Sync + 'static> HandlerSuperv
                         );
                         invoked.store(true, Ordering::Relaxed);
                         let poll_started_at = time::Instant::now();
-                        let held_from = std::time::Instant::now();
+                        let held_from = Instant::now();
                         let invocation = self
                             .handler
                             .as_mut()

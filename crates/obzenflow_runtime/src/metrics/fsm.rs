@@ -32,7 +32,7 @@ use obzenflow_fsm::{
     fsm, EventVariant, FsmAction, FsmContext, StateMachine, StateVariant, Transition,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -974,7 +974,7 @@ impl MetricsStore {
     pub(crate) fn seed_populations(
         &mut self,
         stages: impl IntoIterator<Item = StageId>,
-        journey_ends: &std::collections::BTreeSet<StageId>,
+        journey_ends: &BTreeSet<StageId>,
     ) {
         let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
         let window = MeasurementWindow {
@@ -1828,7 +1828,7 @@ fn metrics_cancelled<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use obzenflow_core::event::observability::CaptureScope;
+    use obzenflow_core::event::observability::{CaptureScope, ObservabilityContext};
     use obzenflow_core::FlowId;
 
     use async_trait::async_trait;
@@ -1838,7 +1838,7 @@ mod tests {
     use obzenflow_core::journal::journal_error::JournalError;
     use obzenflow_core::journal::journal_owner::JournalOwner;
     use obzenflow_core::journal::reader::JournalReader;
-    use obzenflow_core::metrics::StageMetadata;
+    use obzenflow_core::metrics::{DurationBuckets, StageMetadata};
     use obzenflow_core::JournalRecord;
     use std::marker::PhantomData;
 
@@ -1947,10 +1947,10 @@ mod tests {
 
     fn population_capture(
         stage_id: StageId,
-        scope: obzenflow_core::event::observability::CaptureScope,
+        scope: CaptureScope,
         seq: u64,
         runtime: RuntimeObservability,
-    ) -> obzenflow_core::event::observability::ObservabilityContext {
+    ) -> ObservabilityContext {
         use obzenflow_core::event::observability::*;
         let mut packet = ObservabilityContext::new(CaptureStamp {
             capture_scope: scope,
@@ -2013,14 +2013,10 @@ mod tests {
 
     use obzenflow_core::event::observability::ObservationSink as _;
 
-    fn active_store() -> (
-        MetricsStore,
-        StageId,
-        obzenflow_core::event::observability::CaptureScope,
-    ) {
+    fn active_store() -> (MetricsStore, StageId, CaptureScope) {
         let stage_id = StageId::new();
         let store = MetricsStore::default();
-        let scope = obzenflow_core::event::observability::CaptureScope {
+        let scope = CaptureScope {
             flow_id: FlowId::new(),
             resume_generation: obzenflow_core::ReaderGeneration(1),
         };
@@ -2031,7 +2027,7 @@ mod tests {
     #[test]
     fn timing_fold_newest_capture_returns_buckets() {
         let (mut store, stage_id, scope) = active_store();
-        store.seed_populations([stage_id], &std::collections::BTreeSet::new());
+        store.seed_populations([stage_id], &BTreeSet::new());
         store.observations.offer(population_capture(
             stage_id,
             scope,
@@ -2044,7 +2040,7 @@ mod tests {
         store.refresh_measurements(&HashMap::new());
         let timing = store.stage_metrics[&stage_id].timing.clone().unwrap();
         assert_eq!(timing.success.processing_time_count, 2);
-        let mut expected = [0u64; obzenflow_core::metrics::DurationBuckets::LEN];
+        let mut expected = [0u64; DurationBuckets::LEN];
         expected[3] = 1;
         expected[6] = 1;
         assert_eq!(timing.success.processing_time_buckets.counts(), &expected);
@@ -2053,10 +2049,10 @@ mod tests {
     #[test]
     fn duration_fold_earlier_scope_ignored() {
         let (mut store, stage_id, scope) = active_store();
-        let mut journey_ends = std::collections::BTreeSet::new();
+        let mut journey_ends = BTreeSet::new();
         journey_ends.insert(stage_id);
         store.seed_populations([stage_id], &journey_ends);
-        let earlier = obzenflow_core::event::observability::CaptureScope {
+        let earlier = CaptureScope {
             resume_generation: obzenflow_core::ReaderGeneration(0),
             ..scope
         };

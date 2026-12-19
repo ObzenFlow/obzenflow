@@ -13,13 +13,14 @@ use obzenflow_core::event::observability::*;
 use obzenflow_core::event::provenance::FlowContext;
 use obzenflow_core::event::CausalFrontier;
 use obzenflow_core::journal::AppendOptions;
+use obzenflow_core::metrics::WorkStatus;
 use obzenflow_core::{ChainEvent, Journal, JournalOwner, ReaderGeneration, StageId};
 use obzenflow_infra::journal::DiskJournal;
 use obzenflow_runtime::execution::{RuntimeExecution, RuntimeMode};
 use obzenflow_runtime::metrics::instrumentation::StageInstrumentation;
 use obzenflow_runtime::metrics::observations::LatestObservationMap;
 use obzenflow_runtime::runtime_config::JournalSync;
-use std::{cell::LazyCell, sync::Arc};
+use std::{cell::LazyCell, sync::Arc, time::Duration};
 use tokio::runtime::Runtime;
 
 const RECORDS: usize = 64;
@@ -435,8 +436,8 @@ fn observations(c: &mut Criterion, rt: &Runtime, censuses: &mut Vec<Census>) {
                     let stage = StageId::new();
                     instrumentation.bind_observations(flow, stage.into(), &execution);
                     instrumentation.record_processing_time(
-                        std::time::Duration::from_micros(125),
-                        obzenflow_core::metrics::WorkStatus::Success,
+                        Duration::from_micros(125),
+                        WorkStatus::Success,
                     );
                     let (packets, mut sample) = timed(|| (0..RECORDS)
                         .map(|_| instrumentation.capture_for_record().expect("bound live capture"))
