@@ -171,6 +171,7 @@ pub(crate) struct PipelineContext {
     pub(crate) catch_up: Option<SinkCatchUp>,
     pub(crate) metrics_journals: Option<crate::metrics::builder::MetricsJournals>,
     pub(crate) metrics_exporter: Option<Arc<dyn obzenflow_core::metrics::MetricsSnapshotExporter>>,
+    pub(crate) journey_ends: std::collections::BTreeSet<StageId>,
     pub(crate) stage_data_journals: Vec<(StageId, Arc<dyn Journal<ChainEvent>>)>,
     pub(crate) stage_error_journals: Vec<(StageId, Arc<dyn Journal<ChainEvent>>)>,
     pub(crate) observations: Arc<ObservationRegistry>,

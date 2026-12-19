@@ -25,6 +25,7 @@ impl ObservabilityContext {
             + usize::from(self.sli.is_some());
         if let Some(runtime) = &mut self.runtime {
             runtime.timing = runtime.timing.take().filter(|timing| timing.is_valid());
+            runtime.latency = runtime.latency.take().filter(|latency| latency.is_valid());
             families += [
                 runtime.in_flight.is_some(),
                 runtime.join_reference_since_last_stream.is_some(),
@@ -32,6 +33,7 @@ impl ObservabilityContext {
                 runtime.event_loops_total.is_some(),
                 runtime.event_loops_with_work_total.is_some(),
                 runtime.timing.is_some(),
+                runtime.latency.is_some(),
             ]
             .into_iter()
             .filter(|present| *present)

@@ -738,7 +738,8 @@ impl<H: UnifiedStatefulHandler + Clone + Send + Sync + 'static> StatefulAction<H
                             &ctx.stage_name,
                             ctx.stage_id,
                             StageType::Stateful,
-                        ));
+                        ))
+                        .with_contract_measurements(ctx.instrumentation.clone());
 
                     ctx.subscription = Some(subscription);
 
@@ -1008,7 +1009,7 @@ impl<H: UnifiedStatefulHandler + Clone + Send + Sync + 'static> StatefulAction<H
                         obzenflow_core::event::context::StageType::Stateful,
                     ),
                     message,
-                    ctx.instrumentation.as_ref(),
+                    &ctx.instrumentation,
                     None,
                 )
                 .await?;

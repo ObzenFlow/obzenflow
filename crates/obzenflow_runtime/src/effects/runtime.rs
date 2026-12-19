@@ -272,6 +272,11 @@ fn restore_archived_effect_identity(
         )));
     }
     rebuilt.processing.event_time = archived.processing.event_time;
+    rebuilt.correlation.clone_from(&archived.correlation);
+    rebuilt
+        .envelope
+        .observability
+        .clone_from(&archived.envelope.observability);
     Ok(())
 }
 
@@ -334,6 +339,21 @@ enum ActionPlan {
 enum RowLineage<'a> {
     Live,
     Reproduced(Option<&'a EffectCursorHistory>),
+}
+
+pub(crate) struct PreparedFact {
+    pub(crate) event: ChainEvent,
+    pub(crate) routed_facts: usize,
+    pub(crate) scope: MiddlewareExecutionScope,
+}
+
+impl RowLineage<'_> {
+    fn scope(self) -> MiddlewareExecutionScope {
+        match self {
+            Self::Live => MiddlewareExecutionScope::LiveEffectBoundary,
+            Self::Reproduced(_) => MiddlewareExecutionScope::StrictReplayHandler,
+        }
+    }
 }
 
 impl ReconstructionRefusal {
@@ -1345,7 +1365,11 @@ impl EffectsCore {
         fact: obzenflow_core::event::schema::TypedFact,
         pre_effect: bool,
     ) -> Result<(), EffectError> {
-        let (event, routed_fact) = self.prepare_typed_fact(fact, pre_effect).await?;
+        let PreparedFact {
+            event,
+            routed_facts,
+            scope,
+        } = self.prepare_typed_fact(fact, pre_effect).await?;
         let committed_event = event.clone();
         let committer = OutputCommitter {
             data_journal: &self.ctx.stage.data_journal,
@@ -1355,7 +1379,7 @@ impl EffectsCore {
             heartbeat_state: self.ctx.stage.heartbeat_state.as_ref(),
             output_contract: Some(&self.ctx.stage.output_contract),
             backpressure_writer: Some(&self.ctx.backpressure_writer),
-            observer_scope: MiddlewareExecutionScope::LiveEffectBoundary,
+            observer_scope: scope,
             recovery_unit: None,
         };
         crate::supervised_base::publication::with_snapshot(
@@ -1373,17 +1397,24 @@ impl EffectsCore {
         .map_err(|e| EffectError::Journal(e.to_string()))?;
         self.routed_output_fact_count = self
             .routed_output_fact_count
-            .checked_add(routed_fact)
+            .checked_add(routed_facts)
             .ok_or_else(|| EffectError::Execution("routed output fanout overflow".to_string()))?;
         self.committed_facts.push(committed_event);
         Ok(())
+    }
+
+    fn restore_recorded_fact(&self, event: &mut ChainEvent) {
+        if let Some(history) = &self.ctx.stage.effect_history {
+            event.envelope.observability = history.fact_observations.get(&event.id).cloned();
+            event.correlation = history.fact_correlations.get(&event.id).cloned();
+        }
     }
 
     pub(crate) async fn prepare_typed_fact(
         &mut self,
         fact: obzenflow_core::event::schema::TypedFact,
         pre_effect: bool,
-    ) -> Result<(ChainEvent, usize), EffectError> {
+    ) -> Result<PreparedFact, EffectError> {
         self.gate_authoring()?;
         if !self.ctx.emit_enabled {
             return Err(EffectError::EmitUnsupported {
@@ -1445,19 +1476,25 @@ impl EffectsCore {
             ActionPlan::Unchecked => None,
         };
         if matches!(lineage, Some(RowLineage::Reproduced(_))) {
-            if let Some(history) = &self.ctx.stage.effect_history {
-                event.envelope.observability = history.fact_observations.get(&event.id).cloned();
-            }
+            self.restore_recorded_fact(&mut event);
             self.reauthor_recorded_crossing(super::ActionRow::Fact(event.id))
                 .await?;
         }
         if pre_effect && matches!(lineage, Some(RowLineage::Live)) {
             self.request_generated_live_admission().await?;
         }
+        let scope = lineage.map_or(
+            MiddlewareExecutionScope::LiveEffectBoundary,
+            RowLineage::scope,
+        );
         if let Some(lineage) = lineage {
             self.mark_lineage(&mut event, lineage);
         }
-        Ok((event, routed_fact))
+        Ok(PreparedFact {
+            event,
+            routed_facts: routed_fact,
+            scope,
+        })
     }
 
     pub(crate) async fn perform<E>(&mut self, effect: E) -> Result<E::Outcome, EffectError>
@@ -2490,6 +2527,7 @@ impl EffectsCore {
     async fn commit_framework_event(
         &self,
         event: ChainEvent,
+        lineage: RowLineage<'_>,
     ) -> Result<crate::messaging::DeliveredRecord<ChainPayload>, EffectError> {
         let cursor = event
             .effect_provenance
@@ -2503,7 +2541,7 @@ impl EffectsCore {
             heartbeat_state: self.ctx.stage.heartbeat_state.as_ref(),
             output_contract: None,
             backpressure_writer: Some(&self.ctx.backpressure_writer),
-            observer_scope: MiddlewareExecutionScope::LiveEffectBoundary,
+            observer_scope: lineage.scope(),
             recovery_unit: None,
         };
         match crate::supervised_base::publication::with_snapshot(
@@ -2867,10 +2905,7 @@ impl EffectsCore {
         lineage: RowLineage<'_>,
         unit: &ControlSurface,
     ) -> Result<(), EffectError> {
-        let observer_scope = match lineage {
-            RowLineage::Live => MiddlewareExecutionScope::LiveEffectBoundary,
-            RowLineage::Reproduced(_) => MiddlewareExecutionScope::StrictReplayHandler,
-        };
+        let observer_scope = lineage.scope();
         let cursor = record.cursor.clone();
         let mut event = build_effect_record_event(
             self.ctx.stage.writer_id,
@@ -3757,6 +3792,7 @@ impl EffectsCore {
                 event,
                 &self.ctx.parent,
                 &self.ctx.backpressure_writer,
+                lineage.scope(),
             ),
         )
         .await?;
@@ -3893,6 +3929,9 @@ impl EffectsCore {
         )?;
         for event in &mut events {
             self.stamp_idempotency_key(event);
+            if matches!(lineage, RowLineage::Reproduced(_)) {
+                self.restore_recorded_fact(event);
+            }
             self.mark_lineage(event, lineage);
         }
         let committed_events = crate::supervised_base::publication::with_snapshot(
@@ -3905,7 +3944,7 @@ impl EffectsCore {
                     heartbeat_state: self.ctx.stage.heartbeat_state.as_ref(),
                     output_contract: Some(&self.ctx.stage.output_contract),
                     backpressure_writer: Some(&self.ctx.backpressure_writer),
-                    observer_scope: MiddlewareExecutionScope::LiveEffectBoundary,
+                    observer_scope: lineage.scope(),
                     recovery_unit: None,
                 },
                 &self.ctx.parent,
@@ -4016,7 +4055,7 @@ impl EffectsCore {
             heartbeat_state: self.ctx.stage.heartbeat_state.as_ref(),
             output_contract: Some(&self.ctx.stage.output_contract),
             backpressure_writer: Some(&self.ctx.backpressure_writer),
-            observer_scope: MiddlewareExecutionScope::LiveEffectBoundary,
+            observer_scope: lineage.scope(),
             recovery_unit: Some(unit),
         };
         match crate::supervised_base::publication::with_snapshot(
@@ -4208,7 +4247,8 @@ impl EffectsCore {
             })
             .await?;
             self.mark_lineage(&mut event, RowLineage::Reproduced(Some(history)));
-            self.commit_framework_event(event).await?;
+            self.commit_framework_event(event, RowLineage::Reproduced(Some(history)))
+                .await?;
             if let Some(control_events) = history.escape_control_batches.get(&started.attempt) {
                 self.commit_escape_control_group(
                     cursor,

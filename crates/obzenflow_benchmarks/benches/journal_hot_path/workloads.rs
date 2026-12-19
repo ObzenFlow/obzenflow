@@ -434,7 +434,10 @@ fn observations(c: &mut Criterion, rt: &Runtime, censuses: &mut Vec<Census>) {
                     let flow = obzenflow_core::FlowId::new();
                     let stage = StageId::new();
                     instrumentation.bind_observations(flow, stage.into(), &execution);
-                    instrumentation.record_processing_time(std::time::Duration::from_micros(125));
+                    instrumentation.record_processing_time(
+                        std::time::Duration::from_micros(125),
+                        obzenflow_core::metrics::WorkStatus::Success,
+                    );
                     let (packets, mut sample) = timed(|| (0..RECORDS)
                         .map(|_| instrumentation.capture_for_record().expect("bound live capture"))
                         .collect::<Vec<_>>());
@@ -447,8 +450,8 @@ fn observations(c: &mut Criterion, rt: &Runtime, censuses: &mut Vec<Census>) {
                         assert!(packet.clone().validated().is_some());
                         let runtime = packet.runtime.as_ref().expect("runtime measurements");
                         let timing = runtime.timing.as_ref().expect("recorded processing time");
-                        assert_eq!(timing.processing_time_count, 1);
-                        assert_eq!(timing.processing_time_sum_nanos, 125000);
+                        assert_eq!(timing.success.processing_time_count, 1);
+                        assert_eq!(timing.success.processing_time_sum_nanos, 125000);
                         assert_eq!(runtime.in_flight, Some(0));
                     }
                     let last = packets.last().unwrap();

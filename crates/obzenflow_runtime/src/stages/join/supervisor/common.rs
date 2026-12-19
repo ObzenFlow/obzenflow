@@ -5,6 +5,7 @@
 use crate::messaging::upstream_subscription::StageInputPosition;
 use crate::messaging::DeliveredRecord;
 use crate::messaging::UpstreamSubscription;
+use crate::metrics::instrumentation::CaptureProjection;
 use crate::stages::common::handler_error::{HandlerError, StageFatal};
 use crate::stages::common::handlers::UnifiedJoinHandler;
 use crate::stages::common::supervision::backpressure_drain::{
@@ -381,9 +382,10 @@ pub(in crate::stages::join) async fn emit_join_heartbeat_if_due<
 >(
     ctx: &mut JoinResources<H>,
     stage_id: StageId,
+    force: bool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let interval = ctx.heartbeat_interval;
-    if interval == 0 || ctx.events_since_last_heartbeat < interval {
+    if interval == 0 || (!force && ctx.events_since_last_heartbeat < interval) {
         return Ok(());
     }
 
@@ -418,8 +420,10 @@ pub(in crate::stages::join) async fn emit_join_heartbeat_if_due<
     publication::append(
         &ctx.data_journal,
         heartbeat,
-        AppendOptions::default()
-            .with_capture(ctx.instrumentation.journal_capture(None, vec![(0, false)])),
+        AppendOptions::default().with_capture(
+            ctx.instrumentation
+                .journal_capture(None, vec![CaptureProjection::report()]),
+        ),
     )
     .await?;
     ctx.events_since_last_heartbeat = 0;

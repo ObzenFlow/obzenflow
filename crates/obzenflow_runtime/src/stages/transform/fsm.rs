@@ -113,6 +113,7 @@ pub(crate) struct DirectFactContinuation {
     pub scope: obzenflow_core::MiddlewareExecutionScope,
     pub admission: DirectFactAdmission,
     pub poll_state: DirectFactPollState,
+    pub started: std::time::Instant,
     future: Mutex<Option<SealedGeneratedFuture>>,
     poll_runner: Mutex<Option<tokio::task::JoinHandle<()>>>,
     poll_request: Arc<tokio::sync::Notify>,
@@ -160,6 +161,7 @@ impl DirectFactContinuation {
             scope,
             admission,
             poll_state,
+            started: std::time::Instant::now(),
             future: Mutex::new(Some(future)),
             poll_runner: Mutex::new(None),
             poll_request: Arc::new(tokio::sync::Notify::new()),
@@ -969,7 +971,8 @@ impl<H: UnifiedTransformHandler + Send + Sync + 'static> TransformAction<H> {
                         &ctx.stage_name,
                         ctx.stage_id,
                         ctx.flow_context.stage_type,
-                    ));
+                    ))
+                    .with_contract_measurements(ctx.instrumentation.clone());
 
                 ctx.subscription = Some(subscription);
 
@@ -1223,7 +1226,7 @@ impl<H: UnifiedTransformHandler + Send + Sync + 'static> TransformAction<H> {
                         ctx.flow_context.stage_type,
                     ),
                     message,
-                    ctx.instrumentation.as_ref(),
+                    &ctx.instrumentation,
                     None,
                 )
                 .await?;

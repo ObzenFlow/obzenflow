@@ -628,6 +628,8 @@ pub struct ContractTracker {
 
     /// Tracks output events written by this stage
     pub(super) output_events_written: SeqNo,
+
+    pub(super) instrumentation: Option<Arc<crate::metrics::instrumentation::StageInstrumentation>>,
 }
 
 impl ContractTracker {

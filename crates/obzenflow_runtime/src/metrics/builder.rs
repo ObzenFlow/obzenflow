@@ -23,7 +23,7 @@ use obzenflow_core::{
     metrics::{CompositeBoundary, MetricsSnapshotExporter, StageMetadata},
     StageId, StageKey,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 /// Physical histories owned by the metrics supervisor. Lifecycle evidence and
@@ -58,6 +58,7 @@ pub struct MetricsAggregatorBuilder {
     pipeline_writer: Option<obzenflow_core::event::WriterId>,
     control_units: super::control_fold::SeededUnits,
     composite_members: HashMap<StageId, StageKey>,
+    journey_ends: BTreeSet<StageId>,
 }
 
 impl MetricsAggregatorBuilder {
@@ -81,7 +82,13 @@ impl MetricsAggregatorBuilder {
             ),
             control_units: Default::default(),
             composite_members: HashMap::new(),
+            journey_ends: BTreeSet::new(),
         }
+    }
+
+    pub(crate) fn with_journey_ends(mut self, stages: BTreeSet<StageId>) -> Self {
+        self.journey_ends = stages;
+        self
     }
 
     pub(crate) fn with_pipeline_writer(mut self, writer: obzenflow_core::event::WriterId) -> Self {
@@ -158,6 +165,10 @@ impl MetricsAggregatorBuilder {
         .map_err(BuilderError::Other)?;
 
         metrics_context.pipeline_writer = self.pipeline_writer;
+        let stages: Vec<StageId> = metrics_context.stage_metadata.keys().copied().collect();
+        metrics_context
+            .metrics_store
+            .seed_populations(stages, &self.journey_ends);
         metrics_context
             .metrics_store
             .seed_control_units(self.control_units);

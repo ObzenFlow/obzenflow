@@ -4,22 +4,22 @@
 
 use super::domain::{CustomerOrderPlaced, OrderChannel, PaymentMethodState, TrafficPhase};
 
-pub fn scripted_web_orders() -> Vec<CustomerOrderPlaced> {
-    split_channel(OrderChannel::Web)
+pub fn scripted_web_orders(warmup_orders: usize) -> Vec<CustomerOrderPlaced> {
+    split_channel(OrderChannel::Web, warmup_orders)
 }
 
-pub fn scripted_store_orders() -> Vec<CustomerOrderPlaced> {
-    split_channel(OrderChannel::Store)
+pub fn scripted_store_orders(warmup_orders: usize) -> Vec<CustomerOrderPlaced> {
+    split_channel(OrderChannel::Store, warmup_orders)
 }
 
-fn split_channel(channel: OrderChannel) -> Vec<CustomerOrderPlaced> {
-    scripted_orders()
+fn split_channel(channel: OrderChannel, warmup_orders: usize) -> Vec<CustomerOrderPlaced> {
+    scripted_orders(warmup_orders)
         .into_iter()
         .filter(|order| order.channel == channel)
         .collect()
 }
 
-fn scripted_orders() -> Vec<CustomerOrderPlaced> {
+fn scripted_orders(warmup_orders: usize) -> Vec<CustomerOrderPlaced> {
     use PaymentMethodState::{AddressMismatch, InsufficientFunds, InvalidNumber, Valid};
 
     let warmup = [
@@ -32,6 +32,7 @@ fn scripted_orders() -> Vec<CustomerOrderPlaced> {
         ("cust-6390", 12_50, Valid),
         ("cust-2624", 39_95, Valid),
     ];
+    let warmup: Vec<_> = warmup.iter().cycle().take(warmup_orders).cloned().collect();
 
     let outage = [
         ("cust-5017", 71_25, Valid),

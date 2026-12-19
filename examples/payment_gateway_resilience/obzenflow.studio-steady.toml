@@ -1,0 +1,60 @@
+# Studio config for a steady run. Select it with
+#   --config examples/payment_gateway_resilience/obzenflow.studio-steady.toml
+# This file is obzenflow.studio.toml with `traffic = "steady"` in [app]. Each order feed sends one
+# order a second, and the warmup has 26 orders. For the first 13 s, each order goes through when it
+# arrives. Then the outage starts. The circuit breaker opens at approximately 21 s.
+# The runtime registers with the phonebook and the browser attaches directly
+# to this process's port; the phonebook never proxies the data path.
+
+[server]
+enabled = true
+host = "127.0.0.1"
+port = 9090
+startup_mode = "manual"
+# Stay up after the run ends, so Studio keeps showing the final stage states,
+# metrics and contract results. Stop with Ctrl-C.
+on_terminal = "park"
+
+# The Studio bundle is served from the phonebook origin, so every browser
+# request to this runtime is cross-origin; both spellings are listed because
+# 127.0.0.1 and localhost are different origins.
+[server.cors]
+mode = "allow-list"
+# 7010 = the studiod-served bundle origin; 8080 = the `trunk serve` UI-dev
+# origin. Both loopback; 127.0.0.1 and localhost are distinct origins.
+allow_origins = [
+    "http://127.0.0.1:7010",
+    "http://localhost:7010",
+    "http://127.0.0.1:8080",
+    "http://localhost:8080",
+]
+
+[studio]
+enabled = true
+phonebook_url = "http://127.0.0.1:7010"
+job_id = "payment_gateway"
+advertise_url = "http://127.0.0.1:9090"
+
+[runtime.backpressure.flow]
+mode = "enforce"
+window = 1000
+stall_timeout_ms = 30000
+
+[runtime.backpressure.stages.authorize_payment]
+stall_timeout_ms = 120000
+
+# This window makes backpressure visible in Studio. At most four data records of validate_order
+# wait for authorize_payment to complete them. When four wait, validate_order holds its next data
+# record until authorize_payment completes one. validate_order has one journal, so invalid_orders
+# and cancelled_orders wait too. In a steady run, the window fills only when the outage holds
+# authorize_payment.
+[runtime.backpressure.stages.validate_order.edges.authorize_payment]
+window = 4
+
+# These are the settings of the application. flow.rs reads them as `PaymentSettings` when it builds
+# the flow. `processor` selects the system behind the payment gateway port. The simulated processor
+# keeps its call log at `processor_calls`. `traffic` selects the traffic of the order feeds.
+[app]
+processor = "simulated"
+processor_calls = "target/gateway-calls.jsonl"
+traffic = "steady"

@@ -423,6 +423,7 @@ mod tests {
                         ])),
                         poll_duration,
                         retry_after: None,
+                        held_since: std::time::Instant::now(),
                     }
                 }),
                 obzenflow_runtime::effects::InputHolds::default(),
@@ -468,6 +469,7 @@ mod tests {
                         ])),
                         poll_duration: Duration::from_millis(1),
                         retry_after: None,
+                        held_since: std::time::Instant::now(),
                     }
                 }),
                 obzenflow_runtime::effects::InputHolds::default(),
@@ -565,6 +567,7 @@ mod tests {
                         ])),
                         poll_duration: Duration::from_millis(1),
                         retry_after: None,
+                        held_since: std::time::Instant::now(),
                     }
                 }),
                 obzenflow_runtime::effects::InputHolds::default(),

@@ -152,6 +152,7 @@ struct DrivenReads<Output> {
     recorded: Option<crate::replay::ReplayDriver>,
     emitted: Option<ChainEvent>,
     held: Option<ChainEvent>,
+    found_at: Option<std::time::Instant>,
 }
 
 impl<Output: OneFactOutcome + Send + Sync + 'static> DrivenReads<Output> {
@@ -168,6 +169,7 @@ impl<Output: OneFactOutcome + Send + Sync + 'static> DrivenReads<Output> {
             recorded: None,
             emitted: None,
             held: None,
+            found_at: None,
         }
     }
 
@@ -236,6 +238,12 @@ impl<Output: OneFactOutcome + Send + Sync + 'static> DrivenReads<Output> {
     }
 
     async fn invocation(&mut self) -> ErasedSourceInvocation {
+        self.found_at = None;
+        let invocation = self.read_invocation().await;
+        invocation.with_found_at(self.found_at.take())
+    }
+
+    async fn read_invocation(&mut self) -> ErasedSourceInvocation {
         self.emitted = None;
         if let Some(event) = self.held.take() {
             self.emitted = Some(event.clone());
@@ -341,6 +349,7 @@ impl<Output: OneFactOutcome + Send + Sync + 'static> DrivenReads<Output> {
             if let Err(error) = self.read.ready().await {
                 return Some(ErasedSourceInvocation::handler_error(error));
             }
+            self.found_at = Some(std::time::Instant::now());
         }
         if let Some(at) = self.retry_at {
             tokio::time::sleep_until(at).await;
@@ -385,7 +394,7 @@ impl<Output: OneFactOutcome + Send + Sync + 'static> DrivenReads<Output> {
             }
         };
         let mut event = match effects.prepare_typed_fact(fact, false).await {
-            Ok((event, _)) => event,
+            Ok(prepared) => prepared.event,
             Err(error) => return effect_end(effects, &error),
         };
         if self.reproduced

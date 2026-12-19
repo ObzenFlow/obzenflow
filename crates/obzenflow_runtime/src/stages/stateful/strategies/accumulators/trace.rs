@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-use obzenflow_core::event::payloads::correlation_payload::CorrelationPayload;
 use obzenflow_core::event::provenance::causality_context::{CausalInput, CausalityContext};
 use obzenflow_core::event::provenance::composite_activation_context::union_composite_activations;
 use obzenflow_core::event::provenance::{CompositeActivationContext, ReplayContext};
@@ -23,7 +22,6 @@ pub(crate) struct TraceState {
     correlation_ids: BTreeSet<CorrelationId>,
     correlation_ids_truncated: bool,
     correlation_id: Option<CorrelationId>,
-    correlation_payload: Option<CorrelationPayload>,
     /// The latest contributor's replay provenance.
     replay_context: Option<ReplayContext>,
     /// Exact, untruncated composite inputs that contributed to this state.
@@ -91,14 +89,12 @@ impl TraceState {
             self.correlation_seen = true;
             self.correlation_mixed = true;
             self.correlation_id = None;
-            self.correlation_payload = None;
             return;
         }
 
         if !self.correlation_seen {
             self.correlation_seen = true;
             self.correlation_id = event.correlation_id();
-            self.correlation_payload = event.correlation_payload().cloned();
             return;
         }
 
@@ -109,12 +105,6 @@ impl TraceState {
         if self.correlation_id != event.correlation_id() {
             self.correlation_mixed = true;
             self.correlation_id = None;
-            self.correlation_payload = None;
-            return;
-        }
-
-        if self.correlation_payload.as_ref() != event.correlation_payload() {
-            self.correlation_payload = None;
         }
     }
 
@@ -138,10 +128,6 @@ impl TraceState {
 
     pub(crate) fn correlation_id(&self) -> Option<CorrelationId> {
         self.correlation_id
-    }
-
-    pub(crate) fn correlation_payload(&self) -> Option<CorrelationPayload> {
-        self.correlation_payload.clone()
     }
 
     pub(crate) fn replay_context(&self) -> Option<ReplayContext> {
@@ -172,7 +158,7 @@ impl TraceState {
             event.clear_correlation();
             event.set_correlation_sample(ids, self.correlation_ids_truncated());
         } else if let Some(correlation_id) = self.correlation_id() {
-            event.set_single_correlation(correlation_id, self.correlation_payload());
+            event.set_single_correlation(correlation_id, None);
         } else {
             event.clear_correlation();
         }
@@ -192,6 +178,7 @@ impl TraceState {
 mod tests {
     use super::*;
     use obzenflow_core::event::chain_event::ChainEventFactory;
+    use obzenflow_core::event::payloads::correlation_payload::CorrelationPayload;
     use obzenflow_core::event::types::WriterId;
     use obzenflow_core::id::CompositeId;
     use obzenflow_core::StageId;
@@ -214,7 +201,7 @@ mod tests {
     }
 
     #[test]
-    fn fan_in_keeps_equal_origins_and_the_latest_replay_context() {
+    fn fan_in_trace_omits_input_origin() {
         let policy = obzenflow_core::config::LineagePolicy::default();
         let mut first = event_with_correlation(deterministic_correlation_id(1));
         first.correlation.as_mut().unwrap().payload = Some(CorrelationPayload {
@@ -264,11 +251,7 @@ mod tests {
             assert_eq!(output.correlation_id(), first.correlation_id());
             assert_eq!(
                 output.correlation_payload(),
-                if (1..=4).contains(&difference) {
-                    None
-                } else {
-                    first.correlation_payload()
-                },
+                None,
                 "origin case {difference}"
             );
             assert_eq!(

@@ -172,6 +172,9 @@ pub(super) enum Layout {
     Progress,
     Measurements,
     Timing,
+    TimingPopulation,
+    Latency,
+    LatencyPopulation,
     Window,
     Metrics,
     Sli,
@@ -480,20 +483,43 @@ impl Layout {
                         field("event_loops_total", K::Unsigned),
                         field("event_loops_with_work_total", K::Unsigned),
                         field("timing", K::Struct(S::Timing)),
+                        field("latency", K::Struct(S::Latency)),
                     ]
                 }
             }
             S::Timing => {
                 const {
                     &[
+                        field("success", K::Struct(S::TimingPopulation)),
+                        field("error", K::Struct(S::TimingPopulation)),
+                        field("window", K::Struct(S::Window)),
+                    ]
+                }
+            }
+            S::TimingPopulation => {
+                const {
+                    &[
                         field("processing_time_count", K::Unsigned),
                         field("processing_time_sum_nanos", K::Unsigned),
-                        field("recent_p50_ms", K::Unsigned),
-                        field("recent_p90_ms", K::Unsigned),
-                        field("recent_p95_ms", K::Unsigned),
-                        field("recent_p99_ms", K::Unsigned),
-                        field("recent_p999_ms", K::Unsigned),
+                        field("processing_time_buckets", K::List(&K::Unsigned)),
+                    ]
+                }
+            }
+            S::Latency => {
+                const {
+                    &[
+                        field("success", K::Struct(S::LatencyPopulation)),
+                        field("error", K::Struct(S::LatencyPopulation)),
                         field("window", K::Struct(S::Window)),
+                    ]
+                }
+            }
+            S::LatencyPopulation => {
+                const {
+                    &[
+                        field("flow_latency_count", K::Unsigned),
+                        field("flow_latency_sum_nanos", K::Unsigned),
+                        field("flow_latency_buckets", K::List(&K::Unsigned)),
                     ]
                 }
             }

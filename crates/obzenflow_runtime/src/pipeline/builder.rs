@@ -466,6 +466,16 @@ impl PipelineBuilder {
                     )
                 }),
             metrics_exporter: self.metrics_exporter.clone(),
+            journey_ends: self
+                .run_stages
+                .iter()
+                .filter(|stage| {
+                    use obzenflow_core::event::context::StageType;
+                    stage.stage_type == StageType::Sink
+                        || (stage.stage_type == StageType::Stateful && !stage.is_effectful)
+                })
+                .map(|stage| stage.id)
+                .collect(),
             metrics_journals: self.metrics_journals.clone(),
             resources: Default::default(),
             stage_lifecycle_metrics: HashMap::new(),

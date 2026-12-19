@@ -663,7 +663,7 @@ impl<H: Send + Sync + 'static> InfiniteSourceAction<H> {
                         obzenflow_core::event::context::StageType::InfiniteSource,
                     ),
                     message,
-                    ctx.instrumentation.as_ref(),
+                    &ctx.instrumentation,
                     ctx.failure_causal_event_id,
                 )
                 .await?;

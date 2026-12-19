@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use obzenflow_core::event::payloads::supervisor_descriptor::SupervisorKind;
 use obzenflow_core::ingress::HostedIngressBindingSlot;
 use obzenflow_core::{ChainEvent, EventId};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Successful completion of one erased source poll.
 #[doc(hidden)]
@@ -34,6 +34,7 @@ pub enum ErasedSourceOutcome {
 pub struct ErasedSourceInvocation {
     outcome: ErasedSourceOutcome,
     retry_after: Option<Duration>,
+    found_at: Option<Instant>,
 }
 
 impl ErasedSourceInvocation {
@@ -41,6 +42,7 @@ impl ErasedSourceInvocation {
         Self {
             outcome: ErasedSourceOutcome::Completed(completion),
             retry_after: None,
+            found_at: None,
         }
     }
 
@@ -48,6 +50,7 @@ impl ErasedSourceInvocation {
         Self {
             outcome: ErasedSourceOutcome::HandlerError(error),
             retry_after: None,
+            found_at: None,
         }
     }
 
@@ -55,6 +58,7 @@ impl ErasedSourceInvocation {
         Self {
             outcome: ErasedSourceOutcome::HandlerError(error),
             retry_after,
+            found_at: None,
         }
     }
 
@@ -62,11 +66,22 @@ impl ErasedSourceInvocation {
         Self {
             outcome: ErasedSourceOutcome::Fatal(fatal),
             retry_after: None,
+            found_at: None,
         }
+    }
+
+    pub(crate) fn with_found_at(mut self, found_at: Option<Instant>) -> Self {
+        self.found_at = found_at;
+        self
     }
 
     pub fn retry_after(&self) -> Option<Duration> {
         self.retry_after
+    }
+
+    /// `ErasedSourceInvocation::found_at` is the time at which a push read found its event.
+    pub fn found_at(&self) -> Option<Instant> {
+        self.found_at
     }
 
     pub fn into_outcome(self) -> ErasedSourceOutcome {

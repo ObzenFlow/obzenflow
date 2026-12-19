@@ -478,6 +478,10 @@ where
         };
 
         let mut status = ContractStatus::Healthy;
+        let mut measurements = self
+            .contract_tracker
+            .as_ref()
+            .and_then(|tracker| tracker.instrumentation.clone());
 
         for (index, progress) in reader_progress.iter_mut().enumerate() {
             if progress.final_emitted {
@@ -495,8 +499,17 @@ where
                 .await;
 
             if self.should_emit_progress(progress, index) {
-                self.emit_progress_for_reader(progress, index, &mut edge_status)
-                    .await;
+                if self
+                    .emit_progress_for_reader(
+                        progress,
+                        index,
+                        &mut edge_status,
+                        measurements.as_ref(),
+                    )
+                    .await
+                {
+                    measurements = None;
+                }
 
                 // Check for EOF contract validation
                 if self.state.is_reader_eof(index) && !progress.final_emitted {
@@ -724,9 +737,12 @@ where
         progress: &mut ReaderProgress,
         index: usize,
         status: &mut ContractStatus,
-    ) {
+        measurements: Option<
+            &std::sync::Arc<crate::metrics::instrumentation::StageInstrumentation>,
+        >,
+    ) -> bool {
         let Some(tracker) = &self.contract_tracker else {
-            return;
+            return false;
         };
         let progress_seq = progress.reader_seq;
         let progress_last_event_id = progress.last_event_id;
@@ -750,12 +766,16 @@ where
                 },
             ));
 
-        match crate::supervised_base::publication::append(
-            &tracker.journal,
-            progress_event,
-            Default::default(),
-        )
-        .await
+        let options = match measurements {
+            Some(instrumentation) => obzenflow_core::journal::AppendOptions::default()
+                .with_capture(instrumentation.journal_capture(
+                    None,
+                    vec![crate::metrics::instrumentation::CaptureProjection::report()],
+                )),
+            None => Default::default(),
+        };
+        match crate::supervised_base::publication::append(&tracker.journal, progress_event, options)
+            .await
         {
             Ok(_) => {
                 progress.last_progress_seq = progress_seq;
@@ -763,6 +783,7 @@ where
                 if matches!(status, ContractStatus::Healthy) {
                     *status = ContractStatus::ProgressEmitted;
                 }
+                true
             }
             Err(e) => {
                 tracing::error!(
@@ -772,6 +793,7 @@ where
                     error = %e,
                     "Failed to append progress event; skipping state update"
                 );
+                false
             }
         }
     }

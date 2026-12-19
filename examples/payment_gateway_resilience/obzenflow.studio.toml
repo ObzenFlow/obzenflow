@@ -8,6 +8,9 @@ enabled = true
 host = "127.0.0.1"
 port = 9090
 startup_mode = "manual"
+# Stay up after the run ends, so Studio keeps showing the final stage states,
+# metrics and contract results. Stop with Ctrl-C.
+on_terminal = "park"
 
 # The Studio bundle is served from the phonebook origin, so every browser
 # request to this runtime is cross-origin; both spellings are listed because

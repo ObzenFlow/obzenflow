@@ -411,6 +411,17 @@ where
         self
     }
 
+    pub(crate) fn with_contract_measurements(
+        mut self,
+        instrumentation: Arc<crate::metrics::instrumentation::StageInstrumentation>,
+    ) -> Self {
+        self.contract_tracker
+            .as_mut()
+            .expect("contract measurements require contract wiring")
+            .instrumentation = Some(instrumentation);
+        self
+    }
+
     /// Enable contract emission for at-least-once delivery guarantees
     pub fn with_contracts(mut self, wiring: ContractsWiring) -> Self {
         let ContractsWiring {
@@ -428,6 +439,7 @@ where
             reader_stage,
             flow_context: None,
             output_events_written: SeqNo(0),
+            instrumentation: None,
         });
 
         // Initialize per-reader contract chains using the new Contract framework.

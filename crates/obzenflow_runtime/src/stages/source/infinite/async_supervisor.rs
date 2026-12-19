@@ -748,6 +748,7 @@ impl<H: UnifiedAsyncInfiniteSourceHandler + Send + Sync + 'static> HandlerSuperv
                     .as_ref()
                     .map(|heartbeat| heartbeat.state.clone());
                 let holds = self.reads.input_holds.clone();
+                ctx.instrumentation.invocation_started();
                 let boundary_future = around_source_boundary(
                     source_boundary,
                     holds,
@@ -757,13 +758,18 @@ impl<H: UnifiedAsyncInfiniteSourceHandler + Send + Sync + 'static> HandlerSuperv
                         );
                         invoked.store(true, Ordering::Relaxed);
                         let poll_started_at = time::Instant::now();
+                        let held_from = std::time::Instant::now();
                         let invocation = self
                             .handler
                             .as_mut()
                             .expect("Running owns a source handler")
                             .next_invocation()
                             .await;
-                        SourcePollReport::from_erased(invocation, poll_started_at.elapsed())
+                        SourcePollReport::from_erased(
+                            invocation,
+                            poll_started_at.elapsed(),
+                            held_from,
+                        )
                     }),
                 );
 
@@ -881,7 +887,7 @@ impl<H: UnifiedAsyncInfiniteSourceHandler + Send + Sync + 'static> HandlerSuperv
                                 events,
                                 &stage_flow_context,
                                 &ctx.instrumentation,
-                                poll.poll_duration,
+                                Some(poll.held_since),
                                 observer_scope,
                                 &mut ctx.pending_outputs,
                             );
@@ -904,7 +910,7 @@ impl<H: UnifiedAsyncInfiniteSourceHandler + Send + Sync + 'static> HandlerSuperv
                                     events,
                                     &stage_flow_context,
                                     &ctx.instrumentation,
-                                    poll.poll_duration,
+                                    None,
                                     observer_scope,
                                     &mut ctx.pending_outputs,
                                 );
@@ -963,7 +969,7 @@ impl<H: UnifiedAsyncInfiniteSourceHandler + Send + Sync + 'static> HandlerSuperv
                                     control_events,
                                     &stage_flow_context,
                                     &ctx.instrumentation,
-                                    Duration::from_nanos(0),
+                                    None,
                                     observer_scope,
                                     &mut ctx.pending_outputs,
                                 );
@@ -994,7 +1000,7 @@ impl<H: UnifiedAsyncInfiniteSourceHandler + Send + Sync + 'static> HandlerSuperv
                                 events,
                                 &stage_flow_context,
                                 &ctx.instrumentation,
-                                poll.poll_duration,
+                                None,
                                 observer_scope,
                                 &mut ctx.pending_outputs,
                             );

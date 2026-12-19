@@ -25,8 +25,9 @@ pub use source::{
 };
 pub use stateful::{
     EffectfulStatefulHandler, EffectfulStatefulHandlerAdapter, StatefulEmission,
-    StatefulOutputContext, StatefulTerminationKind, TerminalValidation, TypedStatefulHandler,
-    TypedStatefulHandlerAdapter, TypedStatefulInvocation, UnifiedStatefulHandler,
+    StatefulOutputContext, StatefulOutputs, StatefulTerminationKind, TerminalValidation,
+    TypedStatefulHandler, TypedStatefulHandlerAdapter, TypedStatefulInvocation,
+    UnifiedStatefulHandler,
 };
 pub use transform::{
     EffectfulTransformHandler, EffectfulTransformHandlerAdapter, TransformHandler,

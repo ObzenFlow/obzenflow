@@ -4,6 +4,8 @@
 
 //! Optional runtime measurements. A missing value never represents measured zero.
 
+use crate::metrics::DurationBuckets;
+use crate::time::MetricsDuration;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -21,20 +23,108 @@ pub struct RuntimeObservability {
     pub event_loops_with_work_total: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timing: Option<TimingMeasurements>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latency: Option<FlowLatency>,
 }
 
-/// One captured population. Count and sum must be collected with the histogram,
-/// never supplied by a newer event-accounting snapshot or a scrape interval.
+/// `TimingPopulation` holds the count, the sum and the counted buckets of one population
+/// of processing durations. The buckets never hold more durations than the count.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimingPopulation {
+    pub processing_time_count: u64,
+    pub processing_time_sum_nanos: u64,
+    pub processing_time_buckets: DurationBuckets,
+}
+
+impl TimingPopulation {
+    /// `TimingPopulation::record` counts one duration in the population.
+    pub fn record(&mut self, duration: MetricsDuration) {
+        self.processing_time_count = self.processing_time_count.saturating_add(1);
+        self.processing_time_sum_nanos = self
+            .processing_time_sum_nanos
+            .saturating_add(duration.as_nanos());
+        self.processing_time_buckets.record(duration);
+    }
+
+    /// `TimingPopulation::is_valid` is false when the buckets hold more durations than the
+    /// count, or when an empty population has a sum.
+    pub fn is_valid(&self) -> bool {
+        balanced(
+            self.processing_time_count,
+            self.processing_time_sum_nanos,
+            &self.processing_time_buckets,
+        )
+    }
+}
+
+/// `LatencyPopulation` holds the count, the sum and the counted buckets of one population
+/// of end-to-end latency samples. The buckets never hold more samples than the count.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LatencyPopulation {
+    pub flow_latency_count: u64,
+    pub flow_latency_sum_nanos: u64,
+    pub flow_latency_buckets: DurationBuckets,
+}
+
+impl LatencyPopulation {
+    /// `LatencyPopulation::record` counts one latency sample in the population.
+    pub fn record(&mut self, sample: MetricsDuration) {
+        self.flow_latency_count = self.flow_latency_count.saturating_add(1);
+        self.flow_latency_sum_nanos = self
+            .flow_latency_sum_nanos
+            .saturating_add(sample.as_nanos());
+        self.flow_latency_buckets.record(sample);
+    }
+
+    /// `LatencyPopulation::merge` adds the samples of `other` to the population.
+    pub fn merge(&mut self, other: &Self) {
+        self.flow_latency_count = self
+            .flow_latency_count
+            .saturating_add(other.flow_latency_count);
+        self.flow_latency_sum_nanos = self
+            .flow_latency_sum_nanos
+            .saturating_add(other.flow_latency_sum_nanos);
+        self.flow_latency_buckets.merge(&other.flow_latency_buckets);
+    }
+
+    /// `LatencyPopulation::is_valid` is false when the buckets hold more samples than the
+    /// count, or when an empty population has a sum.
+    pub fn is_valid(&self) -> bool {
+        balanced(
+            self.flow_latency_count,
+            self.flow_latency_sum_nanos,
+            &self.flow_latency_buckets,
+        )
+    }
+}
+
+fn balanced(count: u64, sum_nanos: u64, buckets: &DurationBuckets) -> bool {
+    buckets.total() <= count && (count > 0 || sum_nanos == 0)
+}
+
+/// `TimingMeasurements` holds the processing durations of a stage, captured together.
+/// `success` counts served work. `error` counts failed work, and a capture carries it
+/// only when the stage has failed work.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TimingMeasurements {
-    pub processing_time_count: u64,
-    pub processing_time_sum_nanos: u64,
-    pub recent_p50_ms: Option<u64>,
-    pub recent_p90_ms: Option<u64>,
-    pub recent_p95_ms: Option<u64>,
-    pub recent_p99_ms: Option<u64>,
-    pub recent_p999_ms: Option<u64>,
+    pub success: TimingPopulation,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<TimingPopulation>,
+    pub window: MeasurementWindow,
+}
+
+/// `FlowLatency` holds the end-to-end latency samples of a sink or an
+/// accumulation, captured together. `success` counts served work. `error` counts failed
+/// work, and a capture carries it only when the stage has failed work.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FlowLatency {
+    pub success: LatencyPopulation,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<LatencyPopulation>,
     pub window: MeasurementWindow,
 }
 
@@ -45,29 +135,32 @@ pub struct MeasurementWindow {
     pub ended_at_ms: u64,
 }
 
+impl MeasurementWindow {
+    fn is_valid(&self) -> bool {
+        self.started_at_ms <= self.ended_at_ms
+    }
+}
+
 impl TimingMeasurements {
-    /// Malformed optional evidence is discarded independently of its carrier.
+    /// `TimingMeasurements::is_valid` is false when the window ends before it starts, when
+    /// a population is malformed, or when an `error` population is empty.
     pub fn is_valid(&self) -> bool {
-        if self.window.started_at_ms > self.window.ended_at_ms {
-            return false;
-        }
-        let percentiles = [
-            self.recent_p50_ms,
-            self.recent_p90_ms,
-            self.recent_p95_ms,
-            self.recent_p99_ms,
-            self.recent_p999_ms,
-        ];
-        if self.processing_time_count == 0 {
-            return self.processing_time_sum_nanos == 0 && percentiles.iter().all(Option::is_none);
-        }
-        let mut previous = None;
-        for percentile in percentiles.into_iter().flatten() {
-            if previous.is_some_and(|value| percentile < value) {
-                return false;
-            }
-            previous = Some(percentile);
-        }
-        true
+        self.window.is_valid()
+            && self.success.is_valid()
+            && self
+                .error
+                .is_none_or(|error| error.processing_time_count > 0 && error.is_valid())
+    }
+}
+
+impl FlowLatency {
+    /// `FlowLatency::is_valid` is false when the window ends before it starts, when
+    /// a population is malformed, or when an `error` population is empty.
+    pub fn is_valid(&self) -> bool {
+        self.window.is_valid()
+            && self.success.is_valid()
+            && self
+                .error
+                .is_none_or(|error| error.flow_latency_count > 0 && error.is_valid())
     }
 }

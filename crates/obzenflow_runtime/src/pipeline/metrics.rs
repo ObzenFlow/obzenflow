@@ -60,6 +60,7 @@ pub(super) async fn prepare_metrics(
             .with_composite_boundaries(composite_boundaries_from_topology(&context.topology))
             .with_observation_export_interval(context.observation_export_interval)
             .with_control_units(control_units(&context.topology))
+            .with_journey_ends(context.journey_ends.clone())
             .with_composite_members(composite_members(&context.topology));
     builder.prepare().await.map(Some)
 }

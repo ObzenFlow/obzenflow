@@ -18,11 +18,7 @@ pub mod histogram {
 
 /// Standard percentile values used across the system
 pub mod percentiles {
-    pub const QUANTILE_P50: f64 = 0.5;
-    pub const QUANTILE_P90: f64 = 0.9;
-    pub const QUANTILE_P95: f64 = 0.95;
     pub const QUANTILE_P99: f64 = 0.99;
-    pub const QUANTILE_P999: f64 = 0.999;
 }
 
 // Re-export for convenience

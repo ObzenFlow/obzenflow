@@ -6,7 +6,7 @@
 
 use crate::effects::EffectInvocationContext;
 use crate::messaging::PollResult;
-use crate::metrics::instrumentation::process_input_with_instrumentation;
+use crate::metrics::instrumentation::{process_input_with_instrumentation, work_status, HeldInput};
 use crate::stages::common::handlers::transform::traits::UnifiedTransformHandler;
 use crate::stages::common::heartbeat::HeartbeatProcessingGuard;
 use crate::stages::common::supervision::backpressure_drain::{
@@ -27,6 +27,7 @@ use crate::supervised_base::EventLoopDirective;
 use obzenflow_core::event::provenance::FlowContext;
 use obzenflow_core::event::status::processing_status::{ErrorKind, ProcessingStatus};
 use obzenflow_core::journal::AppendOptions;
+use obzenflow_core::metrics::WorkStatus;
 use obzenflow_core::WriterId;
 use obzenflow_fsm::StateVariant;
 use std::sync::atomic::Ordering;
@@ -259,6 +260,7 @@ async fn dispatch_draining_inner<
             let writer_id = WriterId::from(ctx.stage_id);
             let lineage = ctx.lineage_policy;
             let error_flow_context = flow_context;
+            let start = std::time::Instant::now();
             let transformed_result = process_input_with_instrumentation(
                 &ctx.instrumentation,
                 flow_context.stage_type,
@@ -311,6 +313,7 @@ async fn dispatch_draining_inner<
                             ));
                         }
                         if let Some(fatal) = handler_error.as_fatal() {
+                            HeldInput::new(start, WorkStatus::Error).release(&ctx.instrumentation);
                             let writer_id = ctx.writer_id.ok_or_else(|| {
                                 "fatal transform drain input has no stage writer id".to_string()
                             })?;
@@ -340,9 +343,11 @@ async fn dispatch_draining_inner<
                             )));
                         }
                     }
+                    HeldInput::new(start, WorkStatus::Error).release(&ctx.instrumentation);
                     return Err(error);
                 }
             };
+            let held = HeldInput::new(start, work_status(&transformed_events));
             run_after_handler_observers(
                 &ctx.observers,
                 ctx.flow_id,
@@ -404,9 +409,14 @@ async fn dispatch_draining_inner<
                             causal: crate::supervised_base::publication::capture(),
                             event,
                             scope,
+                            held: None,
                         },
                     );
                 }
+            }
+            match outputs.back_mut() {
+                Some(last) => last.held = Some(held),
+                None => held.release(&ctx.instrumentation),
             }
 
             while let Some(event) = outputs.pop_front() {

@@ -28,7 +28,7 @@ use crate::backpressure::{
     BackpressureWriter, DirectFactLease, LimitingEdgeDetail, StallEpisode, StallVerdict,
 };
 use crate::feed_plan::OutcomeContract;
-use crate::metrics::instrumentation::StageInstrumentation;
+use crate::metrics::instrumentation::{HeldInput, StageInstrumentation};
 use crate::stages::common::heartbeat::{HeartbeatState, PolicyWait, PolicyWaitGuard};
 use crate::stages::common::supervision::output_committer::{CommitOptions, OutputCommitter};
 
@@ -87,6 +87,7 @@ pub(crate) struct PendingOutput {
     pub(crate) causal: obzenflow_core::event::CausalFrontier,
     pub(crate) event: ChainEvent,
     pub(crate) scope: obzenflow_core::MiddlewareExecutionScope,
+    pub(crate) held: Option<HeldInput>,
 }
 
 pub(crate) struct DrainRequest<'a> {
@@ -245,6 +246,16 @@ pub(crate) async fn acquire_direct_fact_lease(
     }
 }
 
+fn input_hold(
+    pending: &mut PendingOutput,
+    queued: &mut VecDeque<PendingOutput>,
+) -> Option<HeldInput> {
+    pending
+        .held
+        .take()
+        .or_else(|| queued.iter_mut().find_map(|output| output.held.take()))
+}
+
 /// Attempt to drain a single pending output event through the backpressure
 /// gate, writing it to the data journal if credit is available.
 ///
@@ -271,6 +282,7 @@ pub(crate) async fn drain_one_pending_resolve(
     } = request;
     let frontier = pending.causal.clone();
     crate::supervised_base::publication::with_snapshot(frontier, async move {
+        let mut pending = pending;
         let is_data = pending.event.consumes_data_credit();
         // The envelope author identifies a locally authored terminal. Inspecting
         // the payload writer here would let conflicting producer evidence bypass
@@ -294,13 +306,18 @@ pub(crate) async fn drain_one_pending_resolve(
         };
 
         if is_data {
-            committer.validate_prebuilt(
+            if let Err(error) = committer.validate_prebuilt(
                 &pending.event,
                 CommitOptions {
                     count_output: true,
                     validate_output_contract: true,
                 },
-            )?;
+            ) {
+                if let Some(held) = input_hold(&mut pending, pending_outputs) {
+                    held.fail(instrumentation);
+                }
+                return Err(error);
+            }
 
             // Reconstruction never blocks (FLOWIP-115e): a reconstruction-scoped
             // output reserves in track mode, so the accounting stays true for the
@@ -329,11 +346,15 @@ pub(crate) async fn drain_one_pending_resolve(
                 .await;
 
             let Some(reservation) = backpressure_writer.reserve(1) else {
-                pending_outputs.push_front(pending);
-
                 let verdict = backpressure_writer
                     .look(backpressure_stall, 1, tokio::time::Instant::now())
                     .expect("a blocked writer has enforced downstream edges");
+                if matches!(verdict, StallVerdict::Stalled { .. }) {
+                    if let Some(held) = input_hold(&mut pending, pending_outputs) {
+                        held.fail(instrumentation);
+                    }
+                }
+                pending_outputs.push_front(pending);
                 let bound = match verdict {
                     StallVerdict::Stalled {
                         edge: detail,
@@ -369,6 +390,9 @@ pub(crate) async fn drain_one_pending_resolve(
                 return Ok(DrainAttempt::BackedOff { bound, waker });
             };
 
+            if let Some(held) = pending.held.take() {
+                held.release(instrumentation);
+            }
             committer
                 .commit_reserved_prebuilt(
                     pending.event,
@@ -385,6 +409,9 @@ pub(crate) async fn drain_one_pending_resolve(
 
             Ok(DrainAttempt::Committed { was_data: true })
         } else {
+            if let Some(held) = pending.held.take() {
+                held.release(instrumentation);
+            }
             // Non-data events bypass credit gating.
             if requires_terminal_frontier_seal {
                 committer

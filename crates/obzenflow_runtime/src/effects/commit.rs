@@ -639,6 +639,7 @@ pub(super) async fn append_effect_record(
     event: ChainEvent,
     parent: &DeliveredRecord<ChainPayload>,
     backpressure_writer: &BackpressureWriter,
+    observer_scope: obzenflow_core::MiddlewareExecutionScope,
 ) -> Result<obzenflow_core::JournalRecord<ChainPayload>, EffectError> {
     // Framework effect/capture records are physical Data rows even though the
     // transport filter hides them from handlers. Track them around the durable
@@ -651,7 +652,7 @@ pub(super) async fn append_effect_record(
         heartbeat_state: None,
         output_contract: None,
         backpressure_writer: Some(backpressure_writer),
-        observer_scope: obzenflow_core::MiddlewareExecutionScope::LiveEffectBoundary,
+        observer_scope,
         recovery_unit: None,
     };
     committer

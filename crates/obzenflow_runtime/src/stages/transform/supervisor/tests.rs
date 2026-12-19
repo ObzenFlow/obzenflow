@@ -1727,6 +1727,7 @@ async fn downstream_stall_parks_on_credit_wait_no_hot_loop() {
                 json!({}),
             ),
             scope: obzenflow_core::MiddlewareExecutionScope::LiveHandler,
+            held: None,
         },
     );
 
@@ -1769,6 +1770,7 @@ async fn downstream_stall_parks_on_credit_wait_no_hot_loop() {
                 json!({}),
             ),
             scope: obzenflow_core::MiddlewareExecutionScope::LiveHandler,
+            held: None,
         },
     );
     let mut task =
@@ -1896,6 +1898,7 @@ async fn queued_external_event_is_observed_within_one_cap_while_wedged() {
                 json!({}),
             ),
             scope: obzenflow_core::MiddlewareExecutionScope::LiveHandler,
+            held: None,
         },
     );
 
@@ -1982,6 +1985,7 @@ async fn wedged_downstream_authors_stalled_fact_and_fails_stage() {
                 json!({}),
             ),
             scope: obzenflow_core::MiddlewareExecutionScope::LiveHandler,
+            held: None,
         },
     );
 
@@ -2556,4 +2560,378 @@ fn quiescence_needs_two_identical_passes_with_nothing_in_flight() {
         !cycle_is_quiescent(&busy, &busy),
         "agreeing passes with a row in flight"
     );
+}
+
+mod measurements {
+    use super::*;
+    use obzenflow_core::event::observability::{CaptureReason, TimingMeasurements};
+    use obzenflow_core::event::payloads::flow_control_payload::FlowControlPayload;
+
+    fn bound<H>(resources: &mut TransformResources<H>)
+    where
+        H: crate::stages::common::handlers::UnifiedTransformHandler
+            + Clone
+            + std::fmt::Debug
+            + Send
+            + Sync
+            + 'static,
+    {
+        resources.instrumentation.bind_observations(
+            resources.flow_id,
+            resources.stage_id.into(),
+            &resources.runtime_execution,
+        );
+    }
+
+    fn timing<H>(ctx: &mut TransformContext<H>) -> TimingMeasurements
+    where
+        H: crate::stages::common::handlers::UnifiedTransformHandler
+            + Clone
+            + std::fmt::Debug
+            + Send
+            + Sync
+            + 'static,
+    {
+        ctx.resources_mut()
+            .unwrap()
+            .instrumentation
+            .capture_observability(CaptureReason::Record)
+            .unwrap()
+            .runtime
+            .unwrap()
+            .timing
+            .unwrap()
+    }
+
+    fn input(s: StageId) -> ChainEvent {
+        ChainEventFactory::data_event(
+            WriterId::from(s),
+            "bp_test.in",
+            std::num::NonZeroU32::MIN,
+            json!({}),
+        )
+    }
+
+    const CREDIT_WAIT: std::time::Duration = std::time::Duration::from_millis(60);
+
+    async fn expanded_after_credit_wait() -> (TimingMeasurements, Vec<ChainEvent>) {
+        let (mut supervisor, mut ctx, registry, s, t, k, upstream_journal, data_journal) =
+            build_transform_harness_with(
+                |t| ExpandHandler {
+                    writer_id: WriterId::from(t),
+                },
+                1,
+                1,
+                bound,
+            )
+            .await;
+        registry
+            .writer(s)
+            .reserve(1)
+            .expect("seed reserve")
+            .commit(1);
+        upstream_journal
+            .append(input(s), Default::default())
+            .await
+            .unwrap();
+        let state = TransformState::<ExpandHandler>::Running;
+        supervisor.dispatch_state(&state, &mut ctx).await.unwrap();
+        assert_eq!(ctx.resources_mut().unwrap().pending_outputs.len(), 1);
+        assert_eq!(timing(&mut ctx).success.processing_time_count, 0);
+        tokio::time::sleep(CREDIT_WAIT).await;
+        registry.reader(t, k).ack_consumed(1);
+        supervisor.dispatch_state(&state, &mut ctx).await.unwrap();
+        let outputs = data_journal
+            .read_causally_ordered()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|record| record.consumes_data_credit())
+            .map(|record| record.authored())
+            .collect();
+        (timing(&mut ctx), outputs)
+    }
+
+    #[tokio::test]
+    async fn transform_output_credit_wait_counts_duration() {
+        let (timing, outputs) = expanded_after_credit_wait().await;
+        assert_eq!(outputs.len(), 2);
+        assert_eq!(timing.success.processing_time_count, 1);
+        assert!(timing.success.processing_time_sum_nanos >= CREDIT_WAIT.as_nanos() as u64);
+    }
+
+    #[tokio::test]
+    async fn transform_earlier_outputs_omit_processing_time() {
+        let (_, outputs) = expanded_after_credit_wait().await;
+        let times: Vec<_> = outputs
+            .iter()
+            .map(|output| {
+                output
+                    .envelope
+                    .observability
+                    .as_ref()
+                    .unwrap()
+                    .processing_time
+            })
+            .collect();
+        assert!(times[0].is_none());
+        assert!(times[1].unwrap() >= obzenflow_core::time::MetricsDuration::from_millis(60));
+    }
+
+    #[tokio::test]
+    async fn transform_handler_error_counts_error_duration() {
+        let (mut supervisor, mut ctx, registry, s, t, _, upstream_journal, _) =
+            build_transform_harness_with(
+                |_| {
+                    TypedTransformHandlerAdapter::new(TryMapTyped::new(
+                        |value: FallibleTypedValue| -> Result<FallibleTypedValue, &'static str> {
+                            if value.index == 0 {
+                                Err("index zero is invalid")
+                            } else {
+                                Ok(value)
+                            }
+                        },
+                    ))
+                },
+                1,
+                1,
+                bound,
+            )
+            .await;
+        TransformHandler::install_writer_id(
+            ctx.resources_mut().unwrap().handler.as_mut().unwrap(),
+            WriterId::from(t),
+        );
+        registry
+            .writer(s)
+            .reserve(1)
+            .expect("seed reserve")
+            .commit(1);
+        upstream_journal
+            .append(
+                ChainEventFactory::data_event(
+                    WriterId::from(s),
+                    FallibleTypedValue::event_type_name(),
+                    FallibleTypedValue::payload_schema_version(),
+                    json!({ "index": 0 }),
+                ),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        supervisor
+            .dispatch_state(&TransformState::Running, &mut ctx)
+            .await
+            .unwrap();
+        let timing = timing(&mut ctx);
+        assert_eq!(timing.success.processing_time_count, 0);
+        assert_eq!(timing.error.unwrap().processing_time_count, 1);
+    }
+
+    #[tokio::test]
+    async fn filter_dropped_input_publishes_duration() {
+        let (mut supervisor, mut ctx, registry, s, _, _, upstream_journal, data_journal) =
+            build_transform_harness_with(|_| FilterHandler, 1, 1, bound).await;
+        registry
+            .writer(s)
+            .reserve(1)
+            .expect("seed reserve")
+            .commit(1);
+        upstream_journal
+            .append(input(s), Default::default())
+            .await
+            .unwrap();
+        supervisor
+            .dispatch_state(&TransformState::<FilterHandler>::Running, &mut ctx)
+            .await
+            .unwrap();
+        let report = data_journal
+            .read_causally_ordered()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|record| {
+                matches!(
+                    record.payload,
+                    ChainPayload::FlowControl(FlowControlPayload::ConsumptionProgress { .. })
+                )
+            })
+            .expect("the contract check reports progress");
+        let packet = report.envelope.observability.clone().unwrap();
+        assert!(packet.processing_time.is_none());
+        assert_eq!(
+            packet
+                .runtime
+                .unwrap()
+                .timing
+                .unwrap()
+                .success
+                .processing_time_count,
+            1
+        );
+    }
+
+    #[derive(Clone, Debug, Serialize)]
+    struct GroupRow {
+        value: u64,
+    }
+
+    fn group_row(input: &HoldInput) -> GroupRow {
+        GroupRow { value: input.value }
+    }
+
+    #[derive(Clone)]
+    struct RefusingRegister;
+
+    #[crate::effects::port]
+    impl RefusingRegister {
+        #[effect(type = "test.refusing_append", exactly_once, records = reply)]
+        fn append(&self, row: &GroupRow) -> Result<u64, crate::effects::EffectError> {
+            if row.value.is_multiple_of(2) {
+                Err(crate::effects::EffectError::Permanent(
+                    "refused".to_string(),
+                ))
+            } else {
+                Ok(row.value)
+            }
+        }
+    }
+
+    async fn refusing_group_timing(values: std::ops::RangeInclusive<u64>) -> TimingMeasurements {
+        use crate::commands::{perform, AnswersEffect};
+        let port = crate::systems::Port::to(RefusingRegister);
+        let declaration = AnswersEffect::<crate::effects::Call<GroupRow>>::declaration(&port)
+            .expect("declaration");
+        let ports = EffectPortRegistry::collect_from_declarations([&declaration])
+            .expect("registry")
+            .into_run_registry();
+        let role = perform(group_row as fn(&HoldInput) -> GroupRow).through(port);
+        let adapter = crate::stages::common::handlers::EffectfulTransformHandlerAdapter::new(
+            crate::effects::SinkHandler::<_, HoldInput>::new(role),
+            Arc::new(AdmitAllSinkBoundary),
+        );
+        let (mut supervisor, mut ctx, registry, s, _, _, upstream_journal, _) =
+            build_transform_harness_with(
+                |_| adapter,
+                8,
+                8,
+                |resources| {
+                    resources.sink_batch = Some(super::super::sink_batch::SinkBatch::new(
+                        8,
+                        std::time::Duration::ZERO,
+                    ));
+                    resources.effect_ports = ports;
+                    resources.effect_declarations = vec![declaration.runtime_projection()];
+                    bound(resources);
+                },
+            )
+            .await;
+        let inputs = values.clone().count() as u64;
+        append_hold_inputs(&registry, s, &upstream_journal, values).await;
+        for _ in 0..8 {
+            let timing = timing(&mut ctx);
+            if timing.success.processing_time_count
+                + timing.error.map_or(0, |error| error.processing_time_count)
+                > 0
+            {
+                break;
+            }
+            supervisor
+                .dispatch_state(&TransformState::Running, &mut ctx)
+                .await
+                .expect("dispatch a sink input");
+        }
+        assert_eq!(
+            ctx.resources_mut()
+                .unwrap()
+                .instrumentation
+                .events_processed_total
+                .load(Ordering::Relaxed),
+            inputs,
+            "one group call delivers every input"
+        );
+        timing(&mut ctx)
+    }
+
+    #[tokio::test]
+    async fn sink_group_partial_refusal_counts_success() {
+        let timing = refusing_group_timing(1..=2).await;
+        assert_eq!(timing.success.processing_time_count, 1);
+        assert!(timing.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn sink_group_all_refused_counts_error() {
+        let timing = refusing_group_timing(2..=2).await;
+        assert_eq!(timing.success.processing_time_count, 0);
+        assert_eq!(timing.error.unwrap().processing_time_count, 1);
+    }
+
+    #[tokio::test]
+    async fn transform_first_credit_wait_counts_duration() {
+        let (mut supervisor, mut ctx, registry, _, t, k, _, _) =
+            build_transform_harness_with(|_| FilterHandler, 1, 3, bound).await;
+        registry
+            .writer(t)
+            .reserve(3)
+            .expect("fill window")
+            .commit(3);
+        let event = ChainEventFactory::data_event(
+            WriterId::from(StageId::new()),
+            "test.generated.lease",
+            std::num::NonZeroU32::MIN,
+            json!({}),
+        );
+        let envelope =
+            crate::testing::causal_fixture::committed_input(JournalWriterId::new(), event);
+        let admission = DirectFactAdmission::new(
+            envelope.event_type().into(),
+            NonZeroU64::new(3).expect("non-zero generated bound"),
+        );
+        ctx.resources_mut().unwrap().direct_fact_continuation = Some(DirectFactContinuation::new(
+            DirectFactContinuationStart {
+                envelope: envelope.into(),
+                upstream_stage: None,
+                input_position: Some(crate::messaging::upstream_subscription::StageInputPosition(
+                    1,
+                )),
+                scope: obzenflow_core::MiddlewareExecutionScope::LiveHandler,
+                admission,
+                poll_state: DirectFactPollState::FreshUnpolled,
+            },
+            Box::pin(async { Ok(Vec::new()) }),
+        ));
+        let flow_context = Arc::clone(&ctx.resources_mut().unwrap().flow_context);
+        super::super::direct_fact_continuation::service(
+            &mut supervisor,
+            ctx.resources_mut().unwrap(),
+            &flow_context,
+        )
+        .await
+        .unwrap();
+        assert!(ctx
+            .resources_mut()
+            .unwrap()
+            .direct_fact_continuation
+            .is_some());
+        tokio::time::sleep(CREDIT_WAIT).await;
+        registry.reader(t, k).ack_consumed(3);
+        while ctx
+            .resources_mut()
+            .unwrap()
+            .direct_fact_continuation
+            .is_some()
+        {
+            super::super::direct_fact_continuation::service(
+                &mut supervisor,
+                ctx.resources_mut().unwrap(),
+                &flow_context,
+            )
+            .await
+            .unwrap();
+        }
+        let timing = timing(&mut ctx);
+        assert_eq!(timing.success.processing_time_count, 1);
+        assert!(timing.success.processing_time_sum_nanos >= CREDIT_WAIT.as_nanos() as u64);
+    }
 }

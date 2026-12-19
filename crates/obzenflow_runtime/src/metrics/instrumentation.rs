@@ -5,13 +5,14 @@
 //! FSM instrumentation for HandlerSupervised stages
 
 mod runtime_capture;
-pub(crate) use runtime_capture::{CaptureProjection, RuntimeCapture};
+pub(crate) use runtime_capture::{CaptureProjection, MeasurementCarrier, RuntimeCapture};
 
 use crate::execution::RuntimeExecution;
 use crate::messaging::record_descriptor;
 use hdrhistogram::Histogram;
 use obzenflow_core::event::identity::journal_writer_id::JournalWriterId;
 use obzenflow_core::event::journal_record::JournalRecord;
+use obzenflow_core::event::observability::{FlowLatency, LatencyPopulation, TimingPopulation};
 use obzenflow_core::event::payloads::execution_payload::{ExecutionPayload, RecoveryFact};
 use obzenflow_core::event::provenance::{
     ControlAccounting, EventTypeCountContext, UpstreamEventTypeCountContext,
@@ -19,10 +20,10 @@ use obzenflow_core::event::provenance::{
 use obzenflow_core::event::types::SeqNo;
 use obzenflow_core::event::vector_clock::VectorClock;
 use obzenflow_core::event::ChainPayload;
-use obzenflow_core::metrics::ControlSurface;
+use obzenflow_core::metrics::{ControlSurface, WorkStatus};
 use obzenflow_core::time::MetricsDuration;
 use obzenflow_core::{
-    EventId, FlowId, JournalPayload, MiddlewareExecutionScope, StageId, WriterId,
+    ChainEvent, EventId, FlowId, JournalPayload, MiddlewareExecutionScope, StageId, WriterId,
 };
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
@@ -30,10 +31,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use super::constants::{
-    HISTOGRAM_MAX_MS, HISTOGRAM_MIN_MS, HISTOGRAM_SIGFIGS, QUANTILE_P50, QUANTILE_P90,
-    QUANTILE_P95, QUANTILE_P99, QUANTILE_P999,
-};
+use super::constants::{HISTOGRAM_MAX_MS, HISTOGRAM_MIN_MS, HISTOGRAM_SIGFIGS, QUANTILE_P99};
 
 /// Configuration for stage instrumentation
 #[derive(Debug, Clone)]
@@ -60,12 +58,44 @@ struct AuthoredDataFrontier {
     last_event_id: Option<EventId>,
 }
 
+pub(crate) struct ProcessingTimes {
+    anomaly: Histogram<u64>,
+    populations: ByStatus<TimingPopulation>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ByStatus<P> {
+    pub(crate) success: P,
+    pub(crate) error: P,
+}
+
+impl<P> ByStatus<P> {
+    pub(crate) fn of_mut(&mut self, status: WorkStatus) -> &mut P {
+        match status {
+            WorkStatus::Success => &mut self.success,
+            WorkStatus::Error => &mut self.error,
+        }
+    }
+}
+
+impl ByStatus<LatencyPopulation> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.success.flow_latency_count == 0 && self.error.flow_latency_count == 0
+    }
+
+    pub(crate) fn merge(&mut self, other: &Self) {
+        self.success.merge(&other.success);
+        self.error.merge(&other.error);
+    }
+}
+
 /// Stage instrumentation that tracks metrics alongside FSM state
 pub struct StageInstrumentation {
     observation_owner: OnceLock<super::observations::ObservationOwner>,
     measurement_started_at_ms: u64,
-    processing_time_count: AtomicU64,
     last_processing_time_available: AtomicBool,
+    pub(crate) processing_times: RwLock<ProcessingTimes>,
+    pub(crate) latency_samples: RwLock<ByStatus<LatencyPopulation>>,
     // Gauge metrics - current values
     pub in_flight_count: AtomicU32,
     /// Join-only gauge (Live join): number of reference events processed since the last stream event.
@@ -85,12 +115,6 @@ pub struct StageInstrumentation {
     pub event_loops_with_work_total: AtomicU64, // Loops that had work
     pub anomalies_total: AtomicU64,             // Outliers detected
     pub amendments_total: AtomicU64,            // Config changes
-
-    // Histogram for processing time (percentiles)
-    pub processing_time_histogram: RwLock<Histogram<u64>>,
-
-    // Actual sum of processing times (nanoseconds) - never reconstructed from percentiles
-    pub processing_time_sum_nanos: AtomicU64,
 
     /// Most-recent per-invocation processing duration (nanoseconds). Set by
     /// `record_processing_time`; read by the output committer to stamp each stage
@@ -147,8 +171,17 @@ impl StageInstrumentation {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis() as u64,
-            processing_time_count: AtomicU64::new(0),
             last_processing_time_available: AtomicBool::new(false),
+            processing_times: RwLock::new(ProcessingTimes {
+                anomaly: Histogram::new_with_bounds(
+                    HISTOGRAM_MIN_MS,
+                    HISTOGRAM_MAX_MS,
+                    HISTOGRAM_SIGFIGS,
+                )
+                .expect("Failed to create histogram"),
+                populations: ByStatus::default(),
+            }),
+            latency_samples: RwLock::new(ByStatus::default()),
             // Gauges
             in_flight_count: AtomicU32::new(0),
             join_reference_since_last_stream: AtomicU64::new(0),
@@ -163,15 +196,6 @@ impl StageInstrumentation {
             event_loops_with_work_total: AtomicU64::new(0),
             anomalies_total: AtomicU64::new(0),
             amendments_total: AtomicU64::new(0),
-
-            // Histogram
-            processing_time_histogram: RwLock::new(
-                Histogram::new_with_bounds(HISTOGRAM_MIN_MS, HISTOGRAM_MAX_MS, HISTOGRAM_SIGFIGS)
-                    .expect("Failed to create histogram"),
-            ),
-
-            // Actual sum - always tracked, never reconstructed
-            processing_time_sum_nanos: AtomicU64::new(0),
 
             // Most-recent per-invocation duration (FLOWIP-115f processing_time stamp)
             last_processing_time_nanos: AtomicU64::new(0),
@@ -281,43 +305,46 @@ impl StageInstrumentation {
         }
     }
 
-    /// Optional capture: contention omits the affected family. Timing count,
-    /// sum, percentiles and window are read under the same histogram lock.
+    /// `StageInstrumentation::capture_observability` captures the measurements of the stage.
+    /// Contention omits the affected family. Each population is read under its own lock.
     pub fn capture_observability(&self, reason: CaptureReason) -> Option<ObservabilityContext> {
         let owner = self.observation_owner.get()?;
-        self.capture_measurements(owner.capture(reason)?)
+        self.capture_measurements(
+            owner.capture(reason)?,
+            MeasurementCarrier::Output,
+            &ByStatus::default(),
+        )
     }
 
     fn capture_measurements(
         &self,
         mut packet: ObservabilityContext,
+        carrier: MeasurementCarrier,
+        pending: &ByStatus<LatencyPopulation>,
     ) -> Option<ObservabilityContext> {
+        let window = MeasurementWindow {
+            started_at_ms: self.measurement_started_at_ms,
+            ended_at_ms: packet.capture.observed_at_ms,
+        };
         let timing = self
-            .processing_time_histogram
+            .processing_times
             .try_read()
             .ok()
-            .map(|histogram| {
-                let count = self.processing_time_count.load(Ordering::Relaxed);
-                let percentile = |quantile| {
-                    (self.config.enable_histograms && count > 0 && !histogram.is_empty())
-                        .then(|| histogram.value_at_quantile(quantile))
-                };
-                TimingMeasurements {
-                    processing_time_count: count,
-                    processing_time_sum_nanos: self
-                        .processing_time_sum_nanos
-                        .load(Ordering::Relaxed),
-                    recent_p50_ms: percentile(QUANTILE_P50),
-                    recent_p90_ms: percentile(QUANTILE_P90),
-                    recent_p95_ms: percentile(QUANTILE_P95),
-                    recent_p99_ms: percentile(QUANTILE_P99),
-                    recent_p999_ms: percentile(QUANTILE_P999),
-                    window: MeasurementWindow {
-                        started_at_ms: self.measurement_started_at_ms,
-                        ended_at_ms: packet.capture.observed_at_ms,
-                    },
-                }
+            .map(|times| TimingMeasurements {
+                success: times.populations.success,
+                error: (times.populations.error.processing_time_count > 0)
+                    .then_some(times.populations.error),
+                window,
             });
+        let latency = self.latency_samples.try_read().ok().and_then(|live| {
+            let mut samples = *live;
+            samples.merge(pending);
+            (!samples.is_empty()).then_some(FlowLatency {
+                success: samples.success,
+                error: (samples.error.flow_latency_count > 0).then_some(samples.error),
+                window,
+            })
+        });
         let runtime = RuntimeObservability {
             in_flight: Some(self.in_flight_count.load(Ordering::Relaxed)),
             join_reference_since_last_stream: Some(
@@ -338,9 +365,13 @@ impl StageInstrumentation {
                 .enable_utilization
                 .then(|| self.event_loops_with_work_total.load(Ordering::Relaxed)),
             timing,
+            latency,
         };
         packet.runtime = Some(runtime);
-        packet.processing_time = self.last_processing_time();
+        packet.processing_time = match carrier {
+            MeasurementCarrier::Output => self.last_processing_time(),
+            MeasurementCarrier::Report => None,
+        };
         packet.validated()
     }
 
@@ -405,11 +436,30 @@ impl StageInstrumentation {
     pub(crate) fn capture_for_record_in_scope(
         &self,
         scope: MiddlewareExecutionScope,
+        carrier: MeasurementCarrier,
     ) -> Option<ObservabilityContext> {
         let owner = self.observation_owner.get()?;
-        let mut packet =
-            self.capture_measurements(owner.capture_in_scope(CaptureReason::Record, scope)?)?;
+        let mut packet = self.capture_measurements(
+            owner.capture_in_scope(CaptureReason::Record, scope)?,
+            carrier,
+            &ByStatus::default(),
+        )?;
         owner.offer(packet.clone());
+        owner.attach_unit_measurements(&mut packet);
+        Some(packet)
+    }
+
+    pub(crate) fn capture_pending_in_scope(
+        &self,
+        scope: MiddlewareExecutionScope,
+        pending: &ByStatus<LatencyPopulation>,
+    ) -> Option<ObservabilityContext> {
+        let owner = self.observation_owner.get()?;
+        let mut packet = self.capture_measurements(
+            owner.capture_in_scope(CaptureReason::Record, scope)?,
+            MeasurementCarrier::Output,
+            pending,
+        )?;
         owner.attach_unit_measurements(&mut packet);
         Some(packet)
     }
@@ -528,38 +578,66 @@ impl StageInstrumentation {
         )
     }
 
-    /// Record processing duration in histogram and sum.
-    ///
-    /// The sum is always tracked (for accurate Prometheus histogram export).
-    /// The histogram is only updated if enable_histograms is true.
-    pub fn record_processing_time(&self, duration: Duration) {
+    /// `StageInstrumentation::invocation_started` marks the last processing duration
+    /// unavailable, so a capture inside an invocation carries no duration of an earlier input.
+    pub fn invocation_started(&self) {
         self.last_processing_time_available
             .store(false, Ordering::Relaxed);
-        if self
-            .observation_owner
+    }
+
+    pub(crate) fn measurements_refused(&self) -> bool {
+        self.observation_owner
             .get()
             .is_some_and(|owner| !owner.measurements_allowed())
-        {
+    }
+
+    /// `StageInstrumentation::record_processing_time` counts one duration of the work of the
+    /// stage on an input, in nanoseconds, in the population of `status`.
+    pub fn record_processing_time(&self, duration: Duration, status: WorkStatus) {
+        self.invocation_started();
+        if self.measurements_refused() {
             return;
         }
-        let Ok(mut histogram) = self.processing_time_histogram.try_write() else {
-            return;
-        };
+        let mut times = self
+            .processing_times
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let nanos = duration.as_nanos().min(u128::from(u64::MAX)) as u64;
         if self.config.enable_histograms {
             let millis =
                 (duration.as_millis().min(u128::from(u64::MAX)) as u64).min(HISTOGRAM_MAX_MS);
-            if histogram.record(millis).is_err() {
-                return;
-            }
+            times.anomaly.saturating_record(millis);
         }
-        self.processing_time_count.fetch_add(1, Ordering::Relaxed);
-        self.processing_time_sum_nanos
-            .fetch_add(nanos, Ordering::Relaxed);
+        times
+            .populations
+            .of_mut(status)
+            .record(MetricsDuration::from_nanos(nanos));
+        drop(times);
         self.last_processing_time_nanos
             .store(nanos, Ordering::Relaxed);
         self.last_processing_time_available
             .store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_latency(&self, sample: MetricsDuration, status: WorkStatus) {
+        if self.measurements_refused() {
+            return;
+        }
+        self.latency_samples
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .of_mut(status)
+            .record(sample);
+    }
+
+    pub(crate) fn settle_latency(&self, pending: &ByStatus<LatencyPopulation>) {
+        if pending.is_empty() || self.measurements_refused() {
+            return;
+        }
+        self.latency_samples
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .merge(pending);
     }
 
     /// The most-recent per-invocation processing duration. The output committer
@@ -602,8 +680,8 @@ impl StageInstrumentation {
         }
 
         let duration_ms = duration.as_millis() as u64;
-        let histogram = self.processing_time_histogram.read().unwrap();
-        let p99 = histogram.value_at_quantile(QUANTILE_P99);
+        let times = self.processing_times.read().unwrap();
+        let p99 = times.anomaly.value_at_quantile(QUANTILE_P99);
 
         // Consider it an anomaly if it's more than 3x the p99
         duration_ms > p99 * 3
@@ -654,7 +732,64 @@ use std::error::Error;
 use std::future::Future;
 use std::sync::Arc;
 
-pub async fn process_with_instrumentation<T, F, Fut>(
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HeldInput {
+    since: Instant,
+    status: WorkStatus,
+}
+
+impl HeldInput {
+    pub(crate) fn new(since: Instant, status: WorkStatus) -> Self {
+        Self { since, status }
+    }
+
+    pub(crate) fn release(self, instrumentation: &StageInstrumentation) {
+        record_duration(instrumentation, self.since.elapsed(), self.status);
+    }
+
+    pub(crate) fn fail(self, instrumentation: &StageInstrumentation) {
+        record_duration(instrumentation, self.since.elapsed(), WorkStatus::Error);
+    }
+}
+
+pub(crate) fn work_status(outputs: &[ChainEvent]) -> WorkStatus {
+    if outputs.iter().any(|event| {
+        matches!(
+            event.processing.status,
+            obzenflow_core::event::status::processing_status::ProcessingStatus::Error { .. }
+        )
+    }) {
+        WorkStatus::Error
+    } else {
+        WorkStatus::Success
+    }
+}
+
+pub(crate) fn latency_since(entry_time_ns: u64) -> Option<MetricsDuration> {
+    let now_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos()
+        .min(u128::from(u64::MAX)) as u64;
+    now_ns
+        .checked_sub(entry_time_ns)
+        .map(MetricsDuration::from_nanos)
+}
+
+pub(crate) fn record_duration(
+    instrumentation: &StageInstrumentation,
+    duration: Duration,
+    status: WorkStatus,
+) {
+    instrumentation.record_processing_time(duration, status);
+    if instrumentation.check_anomaly(duration) {
+        instrumentation
+            .anomalies_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub(crate) async fn process_with_instrumentation<T, F, Fut>(
     instrumentation: &Arc<StageInstrumentation>,
     f: F,
 ) -> Result<T, Box<dyn Error + Send + Sync>>
@@ -662,85 +797,23 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<T, Box<dyn Error + Send + Sync>>>,
 {
-    // Track in-flight
+    instrumentation.invocation_started();
     instrumentation
         .in_flight_count
         .fetch_add(1, Ordering::Relaxed);
-
-    // Process with timing
-    let start = Instant::now();
     let result = f().await;
-    let duration = start.elapsed();
-
-    // Update metrics
     instrumentation
         .in_flight_count
         .fetch_sub(1, Ordering::Relaxed);
-
-    // Record processing time
-    instrumentation.record_processing_time(duration);
-
-    // Check for anomalies
-    if instrumentation.check_anomaly(duration) {
-        instrumentation
-            .anomalies_total
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    // Track success/error
     if result.is_ok() {
         instrumentation
             .events_processed_total
             .fetch_add(1, Ordering::Relaxed);
     }
-
     result
 }
 
-/// Higher-order function for instrumented operations that should NOT increment
-/// `events_processed_total`.
-///
-/// Use this for work that is stage-internal (e.g. emitting aggregated results)
-/// and should not count as processing an additional input event.
-pub async fn process_with_instrumentation_no_count<T, E, F, Fut>(
-    instrumentation: &Arc<StageInstrumentation>,
-    f: F,
-) -> Result<T, E>
-where
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = Result<T, E>>,
-{
-    // Track in-flight
-    instrumentation
-        .in_flight_count
-        .fetch_add(1, Ordering::Relaxed);
-
-    // Process with timing
-    let start = Instant::now();
-    let result = f().await;
-    let duration = start.elapsed();
-
-    // Update metrics
-    instrumentation
-        .in_flight_count
-        .fetch_sub(1, Ordering::Relaxed);
-
-    // Record processing time
-    instrumentation.record_processing_time(duration);
-
-    // Check for anomalies
-    if instrumentation.check_anomaly(duration) {
-        instrumentation
-            .anomalies_total
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    result
-}
-
-/// Processes one input, counting a sink's input before `f` runs and any other
-/// stage's input after `f` succeeds.
-pub async fn process_input_with_instrumentation<T, F, Fut>(
+pub(crate) async fn process_input_with_instrumentation<T, F, Fut>(
     instrumentation: &Arc<StageInstrumentation>,
     stage_type: obzenflow_core::event::context::StageType,
     f: F,
@@ -752,10 +825,18 @@ where
     if stage_type != obzenflow_core::event::context::StageType::Sink {
         return process_with_instrumentation(instrumentation, f).await;
     }
+    instrumentation.invocation_started();
     instrumentation
         .events_processed_total
         .fetch_add(1, Ordering::Relaxed);
-    process_with_instrumentation_no_count(instrumentation, f).await
+    instrumentation
+        .in_flight_count
+        .fetch_add(1, Ordering::Relaxed);
+    let result = f().await;
+    instrumentation
+        .in_flight_count
+        .fetch_sub(1, Ordering::Relaxed);
+    result
 }
 
 /// Terminal accounting comes from the stage owner at the terminal boundary.
@@ -765,11 +846,107 @@ pub fn snapshot_stage_accounting(instrumentation: &StageInstrumentation) -> Exec
 
 #[cfg(test)]
 mod tests {
-    use super::StageInstrumentation;
+    use super::{latency_since, StageInstrumentation};
+    use crate::execution::{RuntimeExecution, RuntimeMode};
     use obzenflow_core::event::identity::JournalWriterId;
+    use obzenflow_core::event::observability::CaptureReason;
     use obzenflow_core::event::status::processing_status::ErrorKind;
     use obzenflow_core::event::{ChainEventFactory, ChainPayload};
-    use obzenflow_core::{EventType, JournalId, JournalRecord, StageId, WriterId};
+    use obzenflow_core::metrics::{DurationBuckets, WorkStatus};
+    use obzenflow_core::time::MetricsDuration;
+    use obzenflow_core::{
+        EventType, FlowId, JournalId, JournalRecord, ReaderGeneration, StageId, WriterId,
+    };
+    use std::sync::Arc;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    fn bound(execution: &RuntimeExecution) -> Arc<StageInstrumentation> {
+        let instrumentation = Arc::new(StageInstrumentation::new());
+        instrumentation.bind_observations(FlowId::new(), StageId::new().into(), execution);
+        instrumentation
+    }
+
+    fn now_ns() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64
+    }
+
+    #[test]
+    fn timing_capture_fixed_durations_returns_counts() {
+        let instrumentation = bound(&RuntimeExecution::new(RuntimeMode::Live, None));
+        for duration in [
+            Duration::from_micros(44),
+            Duration::from_micros(900),
+            Duration::from_micros(5_900),
+            Duration::from_millis(14_900),
+            Duration::from_secs(61),
+            Duration::from_secs(601),
+        ] {
+            instrumentation.record_processing_time(duration, WorkStatus::Success);
+        }
+        let timing = instrumentation
+            .capture_observability(CaptureReason::Record)
+            .unwrap()
+            .runtime
+            .unwrap()
+            .timing
+            .unwrap();
+        let mut expected = [0u64; DurationBuckets::LEN];
+        expected[0] = 1;
+        expected[2] = 1;
+        expected[4] = 1;
+        expected[14] = 1;
+        expected[16] = 1;
+        assert_eq!(timing.success.processing_time_buckets.counts(), &expected);
+        assert_eq!(timing.success.processing_time_count, 6);
+        assert_eq!(
+            timing.success.processing_time_sum_nanos,
+            (44 + 900 + 5_900) * 1_000 + (14_900 + 61_000 + 601_000) * 1_000_000
+        );
+        assert!(timing.error.is_none());
+    }
+
+    #[test]
+    fn latency_earlier_process_entry_counts_sample() {
+        let instrumentation = bound(&RuntimeExecution::new(RuntimeMode::Live, None));
+        let sample = latency_since(now_ns() - 61_000_000_000).unwrap();
+        assert!(sample >= MetricsDuration::from_secs(61));
+        instrumentation.record_latency(sample, WorkStatus::Success);
+        let latency = instrumentation
+            .capture_observability(CaptureReason::Record)
+            .unwrap()
+            .runtime
+            .unwrap()
+            .latency
+            .unwrap();
+        assert_eq!(latency.success.flow_latency_count, 1);
+        assert_eq!(latency.success.flow_latency_buckets.counts()[16], 1);
+    }
+
+    #[test]
+    fn latency_backward_clock_counts_nothing() {
+        assert!(latency_since(now_ns() + 60_000_000_000).is_none());
+    }
+
+    #[test]
+    fn latency_reconstructing_stage_counts_nothing() {
+        let instrumentation = bound(&RuntimeExecution::resume_for_test(ReaderGeneration(1)));
+        instrumentation.record_latency(MetricsDuration::from_millis(3), WorkStatus::Success);
+        assert!(instrumentation.latency_samples.read().unwrap().is_empty());
+        instrumentation.record_processing_time(Duration::from_millis(3), WorkStatus::Success);
+        assert_eq!(
+            instrumentation
+                .processing_times
+                .read()
+                .unwrap()
+                .populations
+                .success
+                .processing_time_count,
+            0
+        );
+    }
 
     #[test]
     fn repeated_state_observation_preserves_state_age() {

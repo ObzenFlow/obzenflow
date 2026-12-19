@@ -651,6 +651,7 @@ fn durable_execution_contract_child() {
         Graph::AtMostOnce => app.run_blocking(at_most_once::build_flow(scenario, plan.hold)),
         Graph::CsvRegister => app.run_blocking(csv_register::build_flow(scenario, plan.hold)),
         Graph::CsvRegisterFanIn => app.run_blocking(csv_register::fan_in_flow(scenario, plan.hold)),
+        Graph::CsvRegisterTotal => app.run_blocking(csv_register::total_flow(scenario, plan.hold)),
         Graph::PaymentRegister => {
             app.run_blocking(csv_register::payment_flow(scenario, plan.hold, plan.fix))
         }
@@ -751,6 +752,7 @@ enum Graph {
     AtMostOnce,
     CsvRegister,
     CsvRegisterFanIn,
+    CsvRegisterTotal,
     PaymentRegister,
     PaymentReceipts,
     SourcePortReplay,
@@ -3915,6 +3917,25 @@ mod concat {
     async fn a_kill_in_the_last_phase_resumes_it_once() {
         row("concat_last_phase", Cut::LastPhase).await;
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn replayed_merge_input_counts_no_duration() {
+        let scenario = fresh("concat_replay_durations");
+        let run = Child::spawn(&scenario, Vec::new(), None).completed().await;
+        remove_input(&input(&scenario, "early"));
+        remove_input(&input(&scenario, "late"));
+        let replayed = Child::spawn(&scenario, replay(&run), None)
+            .completed()
+            .await;
+        let live = Archive::read(&run).await;
+        assert_eq!(
+            live.own_durations("merged"),
+            (EARLY.len() + LATE.len()) as u64,
+            "the live merge records one duration for each forwarded note"
+        );
+        let replay = Archive::read(&replayed).await;
+        assert_eq!(replay.own_durations("merged"), 0);
+    }
 }
 
 mod as_of {
@@ -4169,6 +4190,7 @@ mod payment_demo {
     const FIRST_RECOVERY_PAUSE: Duration = Duration::from_millis(5_250);
     const GATEWAY_CALLS_PER_SECOND: f64 = 20.0;
     const METERED_GATEWAY_CALLS_PER_SECOND: f64 = 1.0;
+    const ORDERS_PER_SECOND: f64 = 20.0;
     const UNAVAILABLE: &str = "unavailable";
     const WARMUP_ORDERS: usize = 8;
     const RECOVERY_ROUTES: [(&str, &str); 5] = [
@@ -4215,14 +4237,14 @@ mod payment_demo {
         let (web_orders, store_orders, first_recovery_pause, calls_per_second) =
             match scenario.graph {
                 Graph::MeteredPaymentDemo => (
-                    without_outage(fixtures::scripted_web_orders()),
-                    without_outage(fixtures::scripted_store_orders()),
+                    without_outage(fixtures::scripted_web_orders(WARMUP_ORDERS)),
+                    without_outage(fixtures::scripted_store_orders(WARMUP_ORDERS)),
                     None,
                     METERED_GATEWAY_CALLS_PER_SECOND,
                 ),
                 _ => (
-                    fixtures::scripted_web_orders(),
-                    fixtures::scripted_store_orders(),
+                    fixtures::scripted_web_orders(WARMUP_ORDERS),
+                    fixtures::scripted_store_orders(WARMUP_ORDERS),
                     Some(FIRST_RECOVERY_PAUSE),
                     GATEWAY_CALLS_PER_SECOND,
                 ),
@@ -4230,6 +4252,7 @@ mod payment_demo {
         gateway_demo::flow::assemble_flow(
             web_orders,
             store_orders,
+            ORDERS_PER_SECOND,
             first_recovery_pause,
             calls_per_second,
             scenario.journals(),
@@ -4773,9 +4796,9 @@ mod payment_demo {
             panic!("{name}: the killed and resumed runs name one lineage: {check:?}");
         };
         assert_eq!(logs[0].verdict, CallLogVerdict::Passed, "{name}: {logs:?}");
-        let phases: BTreeMap<String, TrafficPhase> = fixtures::scripted_web_orders()
+        let phases: BTreeMap<String, TrafficPhase> = fixtures::scripted_web_orders(WARMUP_ORDERS)
             .into_iter()
-            .chain(fixtures::scripted_store_orders())
+            .chain(fixtures::scripted_store_orders(WARMUP_ORDERS))
             .map(|order| (order.order_id, order.phase))
             .collect();
         let calls: Vec<GatewayCall> = read_lines(&gateway_calls(&scenario));
@@ -7454,6 +7477,15 @@ mod csv_register {
             .expect("the entry channel is configured")
     }
 
+    fn write_hold(scenario: &Scenario, hold: Option<Hold>) -> HoldAfterWrite {
+        HoldAfterWrite {
+            hold: match hold {
+                Some(Hold::RegisterWrite(write)) => Some((write, scenario.release())),
+                _ => None,
+            },
+        }
+    }
+
     fn register_parts(
         scenario: &Scenario,
         hold: Option<Hold>,
@@ -7462,13 +7494,73 @@ mod csv_register {
             .path(register_file(scenario))
             .build()
             .expect("the register is configured");
-        let hold_after_write = HoldAfterWrite {
-            hold: match hold {
-                Some(Hold::RegisterWrite(write)) => Some((write, scenario.release())),
-                _ => None,
-            },
-        };
-        (register_csv, hold_after_write)
+        (register_csv, write_hold(scenario, hold))
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+    struct EntryTotal {
+        entries: u64,
+    }
+    impl TypedPayload for EntryTotal {
+        const EVENT_TYPE: &'static str = "durable_contract.csv_register.total";
+    }
+
+    #[derive(Clone, Debug)]
+    struct TotalRow;
+    impl CsvProjection for TotalRow {
+        type Input = EntryTotal;
+        type Row = EntryTotal;
+        fn project(&self, total: EntryTotal) -> Result<EntryTotal, HandlerError> {
+            Ok(total)
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct CountEntries;
+    impl Accumulator for CountEntries {
+        type State = EntryTotal;
+        type Input = LedgerEntry;
+        type Output = EntryTotal;
+
+        fn initial_state(&self) -> EntryTotal {
+            EntryTotal::default()
+        }
+
+        fn accumulate(&self, total: &mut EntryTotal, _entry: LedgerEntry) {
+            total.entries += 1;
+        }
+
+        fn outputs(&self, total: &EntryTotal) -> Vec<EntryTotal> {
+            vec![total.clone()]
+        }
+    }
+
+    pub(super) fn total_flow(scenario: &Scenario, hold: Option<Hold>) -> FlowDefinition {
+        let entries_input = entries_source(input(scenario), None);
+        let total_csv = CsvSink::builder(TotalRow)
+            .path(register_file(scenario))
+            .build()
+            .expect("the register is configured");
+        let hold_after_write = write_hold(scenario, hold);
+        let journals = scenario.journals();
+        FlowDefinition::materialize(move |_runtime_config| {
+            let counter = StatefulWithEmission::new(CountEntries, OnEOF);
+            Ok(flow! {
+                name: "durable_execution_contract_csv_register_total",
+                journals: disk_journals(journals),
+
+                stages: {
+                    entries = source!(LedgerEntry => entries_input);
+                    totals = stateful!(LedgerEntry -> EntryTotal => counter);
+                    register = sink!(EntryTotal with hold_after_write => total_csv);
+                },
+
+                topology: {
+                    entries |> totals;
+                    totals |> register;
+                }
+            })
+        })
     }
 
     pub(super) fn fan_in_flow(scenario: &Scenario, hold: Option<Hold>) -> FlowDefinition {
@@ -7850,6 +7942,46 @@ mod csv_register {
         assert_eq!(damage_files(&scenario), damage);
         let (code, report) = verify_exit(&resumed, &candidate);
         assert_eq!(code, Some(0), "{report}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resumed_held_emission_counts_no_latency() {
+        let name = "latency_resumed_held_emission";
+        let scenario = Scenario::for_graph(name, Graph::CsvRegisterTotal);
+        write_entries(&input(&scenario), &ENTRIES);
+        let file = || std::fs::read_to_string(register_file(&scenario)).unwrap_or_default();
+        let child = Child::spawn(&scenario, Vec::new(), Some(Hold::RegisterWrite(1)));
+        let run = child.run().await;
+        until(&run, name, |archive| {
+            file().lines().count() == 2 && appended(archive) == 0
+        })
+        .await;
+        child.signal(Signal::Kill);
+        assert!(!child.exit().await.success());
+        let total = |archive: &Archive| {
+            archive
+                .rows("totals", RunJournalKind::Data)
+                .find(|row| row.event_type() == EntryTotal::event_type_name())
+                .expect("the accumulation emits its total")
+                .authored()
+        };
+        let held = total(&Archive::read(&run).await);
+        assert!(
+            held.correlation_payload().is_some(),
+            "the live emission starts a journey"
+        );
+        let resumed = Child::spawn(&scenario, resume(&run), None)
+            .completed()
+            .await;
+        let resumed = Archive::read(&resumed).await;
+        let recomputed = total(&resumed);
+        assert_ne!(
+            recomputed.id, held.id,
+            "the resume computes the emission again"
+        );
+        assert!(recomputed.correlation_payload().is_none());
+        assert_eq!(resumed.own_deliveries("register"), 1);
+        assert_eq!(resumed.own_samples("register"), 0);
     }
 
     fn sorted_rows(content: &str) -> Vec<&str> {
@@ -10307,4 +10439,347 @@ mod source_ports {
             "{name}: the resume reads the configured file from its beginning"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// FLOWIP-130h: the measurement captures that each run stamps with its own scope.
+
+impl Archive {
+    fn own_captures<'a>(
+        &'a self,
+        stage: &'a str,
+    ) -> impl Iterator<
+        Item = (
+            &'a JournalRecord<ChainPayload>,
+            &'a obzenflow_core::event::observability::ObservabilityContext,
+        ),
+    > + 'a {
+        let flow = self.manifest()["flow_id"]
+            .as_str()
+            .expect("the manifest names its flow")
+            .to_string();
+        self.rows(stage, RunJournalKind::Data)
+            .filter_map(move |row| {
+                let packet = row.envelope.observability.as_ref()?;
+                (packet.capture.capture_scope.flow_id.to_string() == flow).then_some((row, packet))
+            })
+    }
+
+    fn own_latency_counts(&self, stage: &str) -> Vec<u64> {
+        self.own_captures(stage)
+            .filter_map(|(_, packet)| packet.runtime.as_ref()?.latency.as_ref())
+            .map(|latency| {
+                latency.success.flow_latency_count
+                    + latency.error.map_or(0, |error| error.flow_latency_count)
+            })
+            .collect()
+    }
+
+    fn own_samples(&self, stage: &str) -> u64 {
+        self.own_latency_counts(stage)
+            .into_iter()
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn own_durations(&self, stage: &str) -> u64 {
+        self.own_captures(stage)
+            .filter_map(|(_, packet)| packet.runtime.as_ref()?.timing.as_ref())
+            .map(|timing| {
+                timing.success.processing_time_count
+                    + timing.error.map_or(0, |error| error.processing_time_count)
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn own_deliveries(&self, stage: &str) -> u64 {
+        self.own_captures(stage)
+            .filter(|(row, _)| {
+                matches!(
+                    &row.payload,
+                    ChainPayload::Execution(ExecutionPayload::EffectRecord(record))
+                        if !record.is_query()
+                )
+            })
+            .count() as u64
+    }
+
+    fn newest_latency(
+        &self,
+        stage: &str,
+    ) -> Option<obzenflow_core::event::observability::FlowLatency> {
+        self.own_captures(stage)
+            .filter_map(|(_, packet)| packet.runtime.as_ref()?.latency.clone())
+            .max_by_key(|latency| latency.success.flow_latency_count)
+    }
+
+    fn fact_correlations(
+        &self,
+        stage: &str,
+    ) -> std::collections::HashMap<EventId, Option<obzenflow_core::event::CorrelationContext>> {
+        self.rows(stage, RunJournalKind::Data)
+            .filter(|row| matches!(row.payload, ChainPayload::Fact(_)))
+            .map(|row| {
+                let event = row.authored();
+                (event.id, event.correlation.clone())
+            })
+            .collect()
+    }
+
+    fn fact_captures(
+        &self,
+        stage: &str,
+    ) -> std::collections::HashMap<EventId, Option<serde_json::Value>> {
+        self.rows(stage, RunJournalKind::Data)
+            .filter(|row| matches!(row.payload, ChainPayload::Fact(_)))
+            .map(|row| {
+                let capture = row
+                    .envelope
+                    .observability
+                    .as_ref()
+                    .map(|packet| serde_json::to_value(packet).expect("a capture serializes"));
+                (*row.id(), capture)
+            })
+            .collect()
+    }
+}
+
+const DOWNTIME: Duration = Duration::from_secs(2);
+
+async fn replayed_payment(name: &str) -> (Archive, Archive) {
+    let scenario = Scenario::fresh(name);
+    let run = Child::spawn(&scenario, Vec::new(), None).completed().await;
+    scenario.without_inputs();
+    let replayed = Child::spawn(&scenario, replay(&run), None)
+        .completed()
+        .await;
+    (Archive::read(&run).await, Archive::read(&replayed).await)
+}
+
+async fn resumed_payment(name: &str) -> (Archive, Archive) {
+    let scenario = Scenario::fresh(name);
+    let child = Child::spawn(&scenario, Vec::new(), Some(Hold::Gateway(FIRST_CUT.into())));
+    let killed = first_cut(&scenario, &child, name).await;
+    child.signal(Signal::Kill);
+    assert!(!child.exit().await.success());
+    tokio::time::sleep(DOWNTIME).await;
+    scenario.without_web_input();
+    let resumed = Child::spawn(&scenario, resume(&killed), None)
+        .completed()
+        .await;
+    (Archive::read(&killed).await, Archive::read(&resumed).await)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replayed_sink_input_counts_no_latency() {
+    let (live, replay) = replayed_payment("latency_replayed_sink").await;
+    assert_eq!(
+        live.own_samples("receipts"),
+        live.own_deliveries("receipts"),
+        "the live sink samples each delivery record"
+    );
+    assert!(live.own_samples("receipts") > 0);
+    for sink in ["receipts", "settled"] {
+        assert_eq!(replay.own_samples(sink), 0, "{sink}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replayed_stateful_input_counts_no_latency() {
+    let (live, replay) = replayed_payment("latency_replayed_stateful").await;
+    let authorized = live
+        .snapshot()
+        .expect("the live run settles its ledger")
+        .authorized;
+    assert_eq!(live.own_samples("settlement"), authorized);
+    assert_eq!(replay.own_samples("settlement"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replayed_stateful_emission_omits_origin() {
+    let (live, replay) = replayed_payment("origin_replayed_stateful").await;
+    let emitted = |archive: &Archive| {
+        archive
+            .rows("settlement", RunJournalKind::Data)
+            .find(|row| row.event_type() == SettlementLedger::event_type_name())
+            .expect("the ledger emits")
+            .authored()
+    };
+    let live_ledger = emitted(&live);
+    let origin = live_ledger
+        .correlation_payload()
+        .expect("a live emission starts a journey");
+    assert_eq!(origin.entry_event_id, live_ledger.id);
+    assert!(emitted(&replay).correlation_payload().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replayed_progress_report_omits_capture() {
+    let (_, replay) = replayed_payment("progress_replayed").await;
+    for stage in ["authorize_payment", "settlement", "receipts", "settled"] {
+        let measured = replay
+            .own_captures(stage)
+            .filter(|(row, packet)| {
+                matches!(
+                    &row.payload,
+                    ChainPayload::FlowControl(
+                        obzenflow_core::event::payloads::flow_control_payload::FlowControlPayload::ConsumptionProgress { .. }
+                    )
+                ) && packet.runtime.as_ref().is_some_and(|runtime| {
+                    runtime.timing.is_some() || runtime.latency.is_some()
+                })
+            })
+            .count();
+        assert_eq!(measured, 0, "{stage}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replayed_stateful_emission_keeps_correlation_ids() {
+    let (live, replay) = replayed_payment("correlation_replayed_stateful").await;
+    let ids = |archive: &Archive| {
+        archive
+            .rows("settlement", RunJournalKind::Data)
+            .find(|row| row.event_type() == SettlementLedger::event_type_name())
+            .expect("the ledger emits")
+            .authored()
+            .correlation
+            .clone()
+            .map(|correlation| correlation.ids)
+    };
+    let recorded = ids(&live).expect("the live ledger carries the IDs of its inputs");
+    assert!(!recorded.is_empty());
+    assert_eq!(ids(&replay), Some(recorded));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replayed_source_fact_keeps_recorded_correlation() {
+    let (live, replay) = replayed_payment("correlation_replayed_source").await;
+    for source in ["web_orders", "store_orders"] {
+        let recorded = live.fact_correlations(source);
+        assert!(!recorded.is_empty(), "{source}");
+        assert!(
+            recorded.values().all(Option::is_some),
+            "{source}: each live fact starts a journey"
+        );
+        assert_eq!(replay.fact_correlations(source), recorded, "{source}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replayed_effect_output_keeps_recorded_correlation() {
+    let (live, replay) = replayed_payment("correlation_replayed_effect").await;
+    let recorded = live.fact_correlations("authorize_payment");
+    assert!(!recorded.is_empty());
+    assert!(recorded.values().all(Option::is_some));
+    assert_eq!(replay.fact_correlations("authorize_payment"), recorded);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replayed_outcome_fact_keeps_recorded_capture() {
+    let (live, replay) = replayed_payment("capture_replayed_outcome").await;
+    let recorded = live.fact_captures("authorize_payment");
+    assert!(!recorded.is_empty());
+    assert!(recorded.values().all(Option::is_some));
+    assert_eq!(replay.fact_captures("authorize_payment"), recorded);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replayed_source_answer_mints_no_correlation() {
+    let (live, replay) = replayed_payment("answer_replayed_source").await;
+    for (run, archive) in [("live", &live), ("replay", &replay)] {
+        for source in ["web_orders", "store_orders"] {
+            let correlations: Vec<_> = archive
+                .rows(source, RunJournalKind::Data)
+                .filter(|row| {
+                    matches!(
+                        row.payload,
+                        ChainPayload::Execution(
+                            ExecutionPayload::EffectRecord(_)
+                                | ExecutionPayload::EventReceived(_)
+                                | ExecutionPayload::EffectAttemptStarted(_)
+                        )
+                    )
+                })
+                .map(|row| row.authored().correlation.clone())
+                .collect();
+            assert!(!correlations.is_empty(), "{run} {source}");
+            assert!(
+                correlations.iter().all(Option::is_none),
+                "{run} {source}: {correlations:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reproduced_outcome_commit_keeps_recorded_stamp() {
+    let (killed, resumed) = resumed_payment("stamp_resumed_outcome").await;
+    let killed_flow = killed.manifest()["flow_id"]
+        .as_str()
+        .expect("the manifest names its flow")
+        .to_string();
+    let stamps: Vec<_> = resumed
+        .rows("authorize_payment", RunJournalKind::Data)
+        .filter(|row| {
+            matches!(row.payload, ChainPayload::Fact(_))
+                && row.envelope.provenance.event.replay_context.is_some()
+        })
+        .map(|row| {
+            row.envelope
+                .observability
+                .as_ref()
+                .map(|packet| packet.capture.capture_scope.flow_id.to_string())
+        })
+        .collect();
+    assert!(!stamps.is_empty(), "the resume reproduces its prefix");
+    assert!(
+        stamps
+            .iter()
+            .all(|stamp| stamp.as_deref() == Some(killed_flow.as_str())),
+        "{stamps:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resumed_prefix_input_counts_no_latency() {
+    let (killed, resumed) = resumed_payment("latency_resumed_prefix").await;
+    let live = resumed.own_deliveries("receipts");
+    assert!(killed.own_deliveries("receipts") > 0 && live > 0);
+    assert_eq!(
+        resumed.own_samples("receipts"),
+        live,
+        "only the deliveries that the resumed process settles live count"
+    );
+    assert!(resumed
+        .own_latency_counts("receipts")
+        .windows(2)
+        .all(|pair| pair[0] <= pair[1]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resumed_unsettled_input_counts_latency() {
+    let (_, resumed) = resumed_payment("latency_resumed_unsettled").await;
+    let latency = resumed
+        .newest_latency("receipts")
+        .expect("the resumed sink samples its deliveries");
+    let counts = latency.success.flow_latency_buckets.cumulative();
+    let under_one_second = counts[10];
+    assert!(
+        latency.success.flow_latency_count > under_one_second,
+        "the held order counts the downtime: {latency:?}"
+    );
+    assert!(latency.success.flow_latency_sum_nanos >= DOWNTIME.as_nanos() as u64);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn latency_series_resumed_run_starts_zero() {
+    let (killed, resumed) = resumed_payment("latency_resumed_zero").await;
+    assert!(killed.own_samples("receipts") > 0);
+    assert_eq!(
+        resumed.own_latency_counts("receipts").into_iter().min(),
+        Some(1),
+        "the resumed process counts its samples from zero"
+    );
 }

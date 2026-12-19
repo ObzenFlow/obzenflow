@@ -502,7 +502,7 @@ impl MergeAction {
                     &ctx.data_journal,
                     ctx.flow_context(),
                     message,
-                    ctx.instrumentation.as_ref(),
+                    &ctx.instrumentation,
                     None,
                 )
                 .await

@@ -189,6 +189,10 @@ impl HeartbeatState {
         self.enter_processing(None, None);
     }
 
+    pub fn mark_emission(&self) {
+        self.enter_processing(None, None);
+    }
+
     fn enter_processing(&self, upstream: Option<StageId>, event_id: Option<EventId>) {
         self.handler_activity
             .store(HANDLER_ACTIVITY_PROCESSING, Ordering::Release);
@@ -455,6 +459,11 @@ impl HeartbeatProcessingGuard {
         state.mark_source_poll();
         Self { state }
     }
+
+    pub fn emission(state: Arc<HeartbeatState>) -> Self {
+        state.mark_emission();
+        Self { state }
+    }
 }
 
 impl Drop for HeartbeatProcessingGuard {
@@ -532,18 +541,17 @@ impl LivenessSnapshots {
         guard.insert(stage_id, snapshot);
     }
 
-    fn finish(&self, stage_id: StageId, seconds: StageActivitySeconds) {
-        let published = self
-            .inner
+    fn finish(&self, stage_id: StageId, seconds: Option<StageActivitySeconds>) {
+        let mut finished = self
+            .finished
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.inner
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&stage_id)
-            .is_some();
-        if published {
-            self.finished
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(stage_id, seconds);
+            .remove(&stage_id);
+        if let Some(seconds) = seconds {
+            finished.insert(stage_id, seconds);
         }
     }
 
@@ -557,8 +565,8 @@ impl LivenessSnapshots {
         f(&guard)
     }
 
-    /// `LivenessSnapshots::with_finished` reads the last activity seconds of
-    /// each stage whose heartbeat published and then stopped.
+    /// `LivenessSnapshots::with_finished` reads the last activity seconds of each stage whose
+    /// heartbeat stopped while its heartbeat policy was `Active`.
     pub fn with_finished<R>(
         &self,
         f: impl FnOnce(&HashMap<StageId, StageActivitySeconds>) -> R,
@@ -582,6 +590,7 @@ struct LivenessEntry {
     snapshots: LivenessSnapshots,
     stage_id: StageId,
     state: Arc<HeartbeatState>,
+    execution: RuntimeExecution,
 }
 
 impl LivenessEntry {
@@ -592,8 +601,10 @@ impl LivenessEntry {
 
 impl Drop for LivenessEntry {
     fn drop(&mut self) {
-        self.snapshots
-            .finish(self.stage_id, self.state.activity_seconds());
+        let kept = (self.execution.heartbeat_policy_for(self.stage_id)
+            == HeartbeatExecutionPolicy::Active)
+            .then(|| self.state.activity_seconds());
+        self.snapshots.finish(self.stage_id, kept);
     }
 }
 
@@ -637,16 +648,16 @@ pub fn spawn_heartbeat(
 ) -> HeartbeatHandle {
     let (cancel, mut cancel_rx) = watch::channel(false);
     let state_for_task = state.clone();
+    let entry = config.enabled.then(|| LivenessEntry {
+        snapshots: liveness_snapshots,
+        stage_id,
+        state: state.clone(),
+        execution: runtime_execution.clone(),
+    });
 
     let task = tokio::spawn(async move {
-        if !config.enabled {
+        let Some(entry) = entry else {
             return;
-        }
-
-        let entry = LivenessEntry {
-            snapshots: liveness_snapshots,
-            stage_id,
-            state: state_for_task.clone(),
         };
         let mut heartbeat_seq = SeqNo(0);
         let mut previous_states = vec![EdgeLivenessState::Healthy; state_for_task.edges.len()];
@@ -1328,6 +1339,66 @@ mod tests {
             .with_finished(|finished| finished.get(&stage_id).copied())
             .expect("the ended stage keeps its activity seconds");
         assert_eq!(kept.get(StageActivityKind::Processing), 2.0);
+    }
+
+    fn ended_heartbeat_seconds(
+        execution: RuntimeExecution,
+        crossed: Option<&crate::execution::ResumeControl>,
+    ) -> (StageId, LivenessSnapshots) {
+        let stage_id = StageId::new();
+        let state = HeartbeatState::new(Vec::new());
+        let snapshots = new_liveness_snapshots();
+        let handle = spawn_heartbeat(
+            stage_id,
+            "sink".to_string(),
+            Arc::new(StageInstrumentation::new()),
+            snapshots.clone(),
+            state.clone(),
+            HeartbeatConfig {
+                interval: Duration::from_secs(2),
+                ..HeartbeatConfig::default()
+            },
+            execution,
+        );
+        if let Some(control) = crossed {
+            control.record_generation_boundary(stage_id, ReaderGeneration(1));
+        }
+        let processing = HeartbeatProcessingGuard::new(state.clone(), None, EventId::new());
+        drop(processing);
+        state.mark_completed();
+        drop(handle);
+        (stage_id, snapshots)
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn heartbeat_ended_before_tick_keeps_seconds() {
+        let (stage_id, snapshots) = ended_heartbeat_seconds(live_execution(), None);
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+        }
+        assert!(snapshots.get(stage_id).is_none());
+        assert!(snapshots.with_finished(|finished| finished.contains_key(&stage_id)));
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn dormant_heartbeat_ended_keeps_nothing() {
+        let execution = RuntimeExecution::new(RuntimeMode::Resume, Some(Arc::new(StubArchive)));
+        let (stage_id, snapshots) = ended_heartbeat_seconds(execution, None);
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!snapshots.with_finished(|finished| finished.contains_key(&stage_id)));
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn dormant_heartbeat_crossed_keeps_seconds() {
+        let execution = RuntimeExecution::new(RuntimeMode::Resume, Some(Arc::new(StubArchive)));
+        let control = execution.resume_control().expect("resume control").clone();
+        let (stage_id, snapshots) = ended_heartbeat_seconds(execution, Some(&control));
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+        }
+        assert!(snapshots.with_finished(|finished| finished.contains_key(&stage_id)));
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]

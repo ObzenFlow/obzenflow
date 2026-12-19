@@ -213,6 +213,342 @@ impl Join {
     }
 }
 
+fn catalog_join() -> Join {
+    let mut join = Join::new(
+        hydrating(plan(JoinReferenceMode::FiniteEof, None)),
+        None,
+        Vec::new(),
+    );
+    let resources = join.ctx.resources_mut().unwrap();
+    resources.heartbeat_interval = 1_000;
+    resources.events_since_last_heartbeat = 3;
+    resources.writer_id = Some(WriterId::from(resources.stage_id));
+    join
+}
+
+fn measure_live(join: &mut Join) {
+    let resources = join.ctx.resources_mut().unwrap();
+    let execution = RuntimeExecution::new(crate::execution::RuntimeMode::Live, None);
+    resources.instrumentation = Arc::new(StageInstrumentation::new());
+    resources.instrumentation.bind_observations(
+        resources.flow_id,
+        resources.stage_id.into(),
+        &execution,
+    );
+    resources.runtime_execution = execution;
+    resources.instrumentation.record_processing_time(
+        std::time::Duration::from_millis(3),
+        obzenflow_core::metrics::WorkStatus::Success,
+    );
+}
+
+async fn catalog_end_progress(mut join: Join) -> Vec<ChainEvent> {
+    use obzenflow_core::journal::Journal as _;
+    JoinAction::<Handler>::EmitHydrationHeartbeat
+        .execute_resources(join.ctx.resources_mut().unwrap())
+        .await
+        .unwrap();
+    join.journal
+        .read_all_unordered()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|record| record.authored())
+        .filter(|event| {
+            matches!(
+                event.payload,
+                ChainPayload::Execution(
+                    obzenflow_core::event::payloads::execution_payload::ExecutionPayload::JoinReferenceProgress { .. }
+                )
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn join_catalog_eof_writes_progress() {
+    let progress = catalog_end_progress(catalog_join()).await;
+    let [record] = progress.as_slice() else {
+        panic!("the end of the catalog writes one progress record: {progress:?}");
+    };
+    assert!(matches!(
+        record.payload,
+        ChainPayload::Execution(
+            obzenflow_core::event::payloads::execution_payload::ExecutionPayload::JoinReferenceProgress {
+                reference_inputs_since_last_report: 3
+            }
+        )
+    ));
+}
+
+#[tokio::test]
+async fn join_catalog_progress_carries_measurements() {
+    let mut join = catalog_join();
+    measure_live(&mut join);
+    let progress = catalog_end_progress(join).await;
+    let packet = progress[0]
+        .envelope
+        .observability
+        .clone()
+        .expect("the progress record carries a capture");
+    assert!(packet.processing_time.is_none());
+    assert_eq!(
+        packet
+            .runtime
+            .unwrap()
+            .timing
+            .unwrap()
+            .success
+            .processing_time_count,
+        1
+    );
+}
+
+#[derive(Clone, Debug)]
+struct Fanout {
+    copies: usize,
+}
+
+impl TypedJoinHandler for Fanout {
+    type State = ();
+    type ReferenceKey = u32;
+    type Reference = Price;
+    type Stream = Order;
+    type Output = Price;
+
+    fn initial_state(&self) {}
+
+    fn admit_reference(&self, reference: &Price) -> Result<u32, HandlerError> {
+        Ok(reference.key)
+    }
+
+    fn process_stream(
+        &self,
+        _state: &mut Self::State,
+        _references: &mut JoinReferenceView<'_, u32, Price>,
+        stream: Order,
+    ) -> Result<Vec<Price>, HandlerError> {
+        Ok(vec![Price { key: stream.key }; self.copies])
+    }
+}
+
+type FanoutHandler = TypedJoinHandlerAdapter<Fanout>;
+
+struct EnrichingJoin {
+    supervisor: JoinSupervisor<FanoutHandler>,
+    ctx: JoinContext<FanoutHandler>,
+    registry: crate::backpressure::BackpressureRegistry,
+    stream: StageId,
+    join: StageId,
+    sink: StageId,
+    stream_journal: Arc<dyn Journal<ChainEvent>>,
+    data_journal: Arc<dyn Journal<ChainEvent>>,
+}
+
+async fn enriching_join(copies: usize) -> EnrichingJoin {
+    use crate::backpressure::{BackpressurePlan, BackpressureRegistry};
+    use crate::id_conversions::StageIdExt;
+    use crate::stages::source::finite::fsm::tests::TestJournal;
+    use obzenflow_core::journal::journal_owner::JournalOwner;
+    let mut builder = obzenflow_topology::TopologyBuilder::new();
+    let reference = StageId::from_topology_id(builder.add_stage(Some("prices".into())));
+    let stream = StageId::from_topology_id(builder.add_stage(Some("orders".into())));
+    let join = StageId::from_topology_id(builder.add_stage(Some("posted".into())));
+    let sink = StageId::from_topology_id(builder.add_stage(Some("sink".into())));
+    let topology = builder.build_unchecked().expect("topology");
+    let window = std::num::NonZeroU64::new(1).unwrap();
+    let plan = BackpressurePlan::disabled()
+        .with_stage_enforced(stream, window, std::time::Duration::from_secs(30))
+        .with_stage_enforced(join, window, std::time::Duration::from_secs(30));
+    let registry = BackpressureRegistry::new(&topology, &plan);
+    let reference_journal: Arc<dyn Journal<ChainEvent>> =
+        Arc::new(TestJournal::new(JournalOwner::stage(reference)));
+    let stream_journal: Arc<dyn Journal<ChainEvent>> =
+        Arc::new(TestJournal::new(JournalOwner::stage(stream)));
+    let data_journal: Arc<dyn Journal<ChainEvent>> =
+        Arc::new(TestJournal::new(JournalOwner::stage(join)));
+    let names = HashMap::from([
+        (reference, "prices".to_string()),
+        (stream, "orders".to_string()),
+        (join, "posted".to_string()),
+        (sink, "sink".to_string()),
+    ]);
+    let execution = RuntimeExecution::new(crate::execution::RuntimeMode::Live, None);
+    let flow_id = FlowId::new();
+    let instrumentation = Arc::new(StageInstrumentation::new());
+    instrumentation.bind_observations(flow_id, join.into(), &execution);
+    let mut handler = TypedJoinHandlerAdapter::new(Fanout { copies });
+    handler.install_writer_id(WriterId::from(join));
+    let resources = JoinResources {
+        handler_state: handler.initial_state(),
+        handler: Some(Arc::new(handler)),
+        stage_id: join,
+        stage_name: "posted".to_string(),
+        observers: Default::default(),
+        runtime_execution: execution.clone(),
+        flow_name: "flow".to_string(),
+        flow_id,
+        reference_stage_id: reference,
+        data_journal: data_journal.clone(),
+        error_journal: Arc::new(TestJournal::new(JournalOwner::stage(join))),
+        bus: Arc::new(crate::message_bus::FsmMessageBus::new()),
+        writer_id: None,
+        lineage_policy: Default::default(),
+        reference_subscription: None,
+        stream_subscription: None,
+        reference_contract_state: Vec::new(),
+        reference_last_contract_check: None,
+        stream_contract_state: Vec::new(),
+        stream_last_contract_check: None,
+        reference_high_water_clock: VectorClock::new(),
+        instrumentation,
+        control_strategy: Arc::new(JonestownSignalStrategy),
+        processing_context: Default::default(),
+        reference_subscription_factory: SubscriptionFactory::new(names.clone())
+            .bind(&[(reference, reference_journal)]),
+        stream_subscription_factory: SubscriptionFactory::new(names)
+            .bind(&[(stream, stream_journal.clone())]),
+        witness_keys: super::phase::witness_keys(None, None),
+        phase_witnesses: None,
+        archived_phases: Vec::new(),
+        reference_batch_cap: None,
+        reference_since_last_stream: 0,
+        events_since_last_heartbeat: 0,
+        heartbeat_interval: 0,
+        backpressure_writer: registry.writer(join),
+        output_contract: OutcomeContract::empty(),
+        backpressure_readers: HashMap::from([(stream, registry.reader(stream, join))]),
+        pending_outputs: VecDeque::new(),
+        pending_parent: None,
+        pending_subscription_ack: None,
+        backpressure_pulse: BackpressureActivityPulse::new(),
+        backpressure_stall: Default::default(),
+        heartbeat: None,
+        recorded: None,
+        recorded_order: None,
+        catch_up: context(join, "posted", execution, None),
+        flow_context: Arc::new(make_flow_context(
+            "flow",
+            &flow_id.to_string(),
+            "posted",
+            join,
+            StageType::Join,
+        )),
+    };
+    let mut ctx = JoinContext::new(resources);
+    JoinAction::<FanoutHandler>::AllocateResources
+        .execute_resources(ctx.resources_mut().unwrap())
+        .await
+        .expect("allocate the join's subscriptions");
+    EnrichingJoin {
+        supervisor: JoinSupervisor {
+            name: "posted".to_string(),
+            stage_id: join,
+            reference_subscription: None,
+            stream_subscription: None,
+            _marker: PhantomData,
+        },
+        ctx,
+        registry,
+        stream,
+        join,
+        sink,
+        stream_journal,
+        data_journal,
+    }
+}
+
+impl EnrichingJoin {
+    async fn order(&self, key: u32) {
+        self.registry
+            .writer(self.stream)
+            .reserve(1)
+            .expect("stream credit")
+            .commit(1);
+        self.stream_journal
+            .append(
+                ChainEventFactory::data_event(
+                    WriterId::from(self.stream),
+                    Order::EVENT_TYPE,
+                    std::num::NonZeroU32::MIN,
+                    serde_json::json!({ "key": key }),
+                ),
+                Default::default(),
+            )
+            .await
+            .expect("append the order");
+    }
+
+    async fn dispatch(&mut self) {
+        use crate::supervised_base::HandlerSupervised;
+        let state = to_end(plan(JoinReferenceMode::FiniteEof, None));
+        self.supervisor
+            .dispatch_state(&state, &mut self.ctx)
+            .await
+            .expect("dispatch the join");
+    }
+
+    fn timing(&mut self) -> obzenflow_core::event::observability::TimingMeasurements {
+        self.ctx
+            .resources_mut()
+            .unwrap()
+            .instrumentation
+            .capture_observability(obzenflow_core::event::observability::CaptureReason::Record)
+            .unwrap()
+            .runtime
+            .unwrap()
+            .timing
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn join_output_credit_wait_counts_duration() {
+    let wait = std::time::Duration::from_millis(60);
+    let mut join = enriching_join(2).await;
+    join.order(1).await;
+    join.dispatch().await;
+    assert_eq!(join.timing().success.processing_time_count, 0);
+    tokio::time::sleep(wait).await;
+    join.registry.reader(join.join, join.sink).ack_consumed(1);
+    join.dispatch().await;
+    let timing = join.timing();
+    assert_eq!(timing.success.processing_time_count, 1);
+    assert!(timing.success.processing_time_sum_nanos >= wait.as_nanos() as u64);
+}
+
+#[tokio::test]
+async fn join_unmatched_row_publishes_duration() {
+    let mut join = enriching_join(0).await;
+    join.order(1).await;
+    join.dispatch().await;
+    let report = join
+        .data_journal
+        .read_causally_ordered()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|record| {
+            matches!(
+                record.payload,
+                ChainPayload::FlowControl(FlowControlPayload::ConsumptionProgress { .. })
+            )
+        })
+        .expect("the contract check reports progress");
+    let packet = report.envelope.observability.clone().unwrap();
+    assert!(packet.processing_time.is_none());
+    assert_eq!(
+        packet
+            .runtime
+            .unwrap()
+            .timing
+            .unwrap()
+            .success
+            .processing_time_count,
+        1
+    );
+}
+
 fn shape(action: &JoinAction<Handler>) -> String {
     match action {
         JoinAction::CatchUp(CatchUpAction::AuthorWatermarks { through, .. }) => {

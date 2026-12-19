@@ -821,8 +821,10 @@ impl<H: UnifiedStatefulHandler + Clone + Debug + Send + Sync + 'static> Stateful
         publication::append(
             &ctx.data_journal,
             heartbeat,
-            AppendOptions::default()
-                .with_capture(ctx.instrumentation.journal_capture(None, vec![(0, false)])),
+            AppendOptions::default().with_capture(ctx.instrumentation.journal_capture(
+                None,
+                vec![crate::metrics::instrumentation::CaptureProjection::report()],
+            )),
         )
         .await?;
 
