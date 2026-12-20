@@ -9,7 +9,7 @@ use super::TransformSupervisor;
 use crate::backpressure::DirectFactAdmission;
 use crate::effects::EffectInvocationContext;
 use crate::messaging::DeliveredRecord;
-use crate::metrics::instrumentation::process_with_instrumentation;
+use crate::metrics::instrumentation::{process_with_instrumentation, work_status, HeldInput};
 use crate::stages::common::handler_error::{HandlerError, StageFatal};
 use crate::stages::common::handlers::transform::traits::UnifiedTransformHandler;
 use crate::stages::common::heartbeat::HeartbeatProcessingGuard;
@@ -37,6 +37,7 @@ use obzenflow_core::event::provenance::FlowContext;
 use obzenflow_core::event::status::processing_status::{ErrorKind, ProcessingStatus};
 use obzenflow_core::event::{ChainPayload, StageFatalCode, StageFatalReason};
 use obzenflow_core::journal::AppendOptions;
+use obzenflow_core::metrics::WorkStatus;
 use obzenflow_core::{ChainEvent, MiddlewareExecutionScope, StageId};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -215,9 +216,13 @@ async fn fail<H: UnifiedTransformHandler + Clone + std::fmt::Debug + Send + Sync
     sup: &mut TransformSupervisor<H>,
     ctx: &mut TransformResources<H>,
     continuation: DirectFactContinuation,
+    held: Option<HeldInput>,
     fatal: StageFatal,
 ) -> Result<EventLoopDirective<TransformEvent<H>>, Box<dyn std::error::Error + Send + Sync>> {
     close_and_track(sup, &continuation).await?;
+    if let Some(held) = held {
+        held.fail(&ctx.instrumentation);
+    }
     let writer_id = ctx
         .writer_id
         .ok_or_else(|| "fatal generated input has no stage writer id".to_string())?;
@@ -267,6 +272,7 @@ async fn finish_success<
         transformed_events.as_slice(),
     );
 
+    let held = HeldInput::new(continuation.started, work_status(&transformed_events));
     let mut pending = VecDeque::<PendingOutput>::new();
     for event in transformed_events {
         let is_error_row = matches!(event.processing.status, ProcessingStatus::Error { .. });
@@ -275,6 +281,7 @@ async fn finish_success<
                 sup,
                 ctx,
                 continuation,
+                Some(held),
                 direct_fatal(
                     StageFatalCode::Protocol,
                     StageFatalReason::ProtocolInputIntegrity,
@@ -306,6 +313,7 @@ async fn finish_success<
                     sup,
                     ctx,
                     continuation,
+                    Some(held),
                     direct_fatal(
                         StageFatalCode::Journal,
                         StageFatalReason::JournalFailure,
@@ -333,6 +341,7 @@ async fn finish_success<
                     sup,
                     ctx,
                     continuation,
+                    Some(held),
                     direct_fatal(
                         StageFatalCode::Journal,
                         StageFatalReason::JournalFailure,
@@ -346,8 +355,13 @@ async fn finish_success<
                 causal: crate::supervised_base::publication::capture(),
                 event,
                 scope: continuation.scope,
+                held: None,
             });
         }
+    }
+    match pending.back_mut() {
+        Some(last) => last.held = Some(held),
+        None => held.release(&ctx.instrumentation),
     }
 
     while let Some(output) = pending.pop_front() {
@@ -375,17 +389,19 @@ async fn finish_success<
                 unreachable!("non-Data generated output cannot be blocked by backpressure")
             }
             Err(error) => {
+                let held = pending.iter_mut().find_map(|output| output.held.take());
                 return fail(
                     sup,
                     ctx,
                     continuation,
+                    held,
                     direct_fatal(
                         StageFatalCode::Journal,
                         StageFatalReason::JournalFailure,
                         format!("generated non-Data output commit failed: {error}"),
                     ),
                 )
-                .await
+                .await;
             }
         }
     }
@@ -417,10 +433,12 @@ pub(super) async fn service<
     if continuation.admission.event_type().as_str() != continuation.envelope.event_type() {
         let observed = continuation.envelope.event_type();
         let expected = continuation.admission.event_type().as_str().to_string();
+        let held = HeldInput::new(continuation.started, WorkStatus::Error);
         return fail(
             sup,
             ctx,
             continuation,
+            Some(held),
             direct_fatal(
                 StageFatalCode::Configuration,
                 StageFatalReason::ConfigurationInvariant,
@@ -472,15 +490,24 @@ pub(super) async fn service<
                                 StageFatalReason::CoordinationFailure,
                             )
                         };
-                        return fail(sup, ctx, continuation, direct_fatal(code, reason, message))
-                            .await;
+                        let held = HeldInput::new(continuation.started, WorkStatus::Error);
+                        return fail(
+                            sup,
+                            ctx,
+                            continuation,
+                            Some(held),
+                            direct_fatal(code, reason, message),
+                        )
+                        .await;
                     }
                 };
                 if let Err(message) = continuation.admission.grant(lease) {
+                    let held = HeldInput::new(continuation.started, WorkStatus::Error);
                     return fail(
                         sup,
                         ctx,
                         continuation,
+                        Some(held),
                         direct_fatal(
                             StageFatalCode::Coordination,
                             StageFatalReason::CoordinationFailure,
@@ -514,7 +541,8 @@ pub(super) async fn service<
                                     format!("generated handler future failed: {error}"),
                                 )
                             });
-                        return fail(sup, ctx, continuation, fatal).await;
+                        let held = HeldInput::new(continuation.started, WorkStatus::Error);
+                        return fail(sup, ctx, continuation, Some(held), fatal).await;
                     }
                     Poll::Pending => {
                         if continuation.admission.is_requested() {

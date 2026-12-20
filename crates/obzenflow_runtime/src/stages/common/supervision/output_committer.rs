@@ -34,9 +34,11 @@
 //! its compatibility append until typed outcome facts replace it.
 
 use crate::messaging::DeliveredRecord;
+use obzenflow_core::event::observability::LatencyPopulation;
+use obzenflow_core::event::payloads::effect_payload::EffectOutcomePayload;
 use obzenflow_core::event::payloads::execution_payload::ExecutionPayload;
 use obzenflow_core::journal::AppendOptions;
-use obzenflow_core::metrics::ControlSurface;
+use obzenflow_core::metrics::{ControlSurface, WorkStatus};
 use std::sync::Arc;
 
 use obzenflow_core::event::context::{MiddlewareExecutionScope, StageType};
@@ -50,7 +52,10 @@ use obzenflow_core::{ChainEvent, WriterId};
 
 use crate::backpressure::{BackpressureReservation, BackpressureWriter, DirectFactClaim};
 use crate::feed_plan::OutcomeContract;
-use crate::metrics::instrumentation::{CaptureProjection, RuntimeCapture, StageInstrumentation};
+use crate::metrics::instrumentation::{
+    latency_since, ByStatus, CaptureProjection, MeasurementCarrier, RuntimeCapture,
+    StageInstrumentation,
+};
 use crate::stages::common::heartbeat::HeartbeatState;
 
 fn output_contract_summary(output_contract: &OutcomeContract) -> String {
@@ -671,14 +676,13 @@ impl OutputCommitter<'_> {
         let mut snapshot = self
             .instrumentation
             .map(|instrumentation| instrumentation.capture_accounting());
+        let samples_deliveries = self.samples_deliveries();
+        let mut pending = ByStatus::<LatencyPopulation>::default();
+        let mut sampled_input = None;
         for (index, entry) in entries.into_iter().enumerate() {
+            let parent = parents.member(index);
             let mut event = self
-                .prepare_prebuilt_with_intent(
-                    entry.event,
-                    parents.member(index),
-                    entry.options,
-                    entry.intent,
-                )
+                .prepare_prebuilt_with_intent(entry.event, parent, entry.options, entry.intent)
                 .await?;
             if let Some(snapshot) = &mut snapshot {
                 self.project_committed_output(snapshot, &event, entry.options);
@@ -688,10 +692,29 @@ impl OutputCommitter<'_> {
                 emitted += 1;
                 last_emission = Some((event.id, event.writer_id));
             }
+            let mut measurements = entry
+                .intent
+                .receives_runtime_data_enrichment()
+                .then_some(MeasurementCarrier::Output);
+            if let (true, Some(status), Some(parent)) =
+                (samples_deliveries, delivery_status(&event), parent)
+            {
+                measurements = Some(MeasurementCarrier::Output);
+                if sampled_input != Some(*parent.id()) {
+                    sampled_input = Some(*parent.id());
+                    if let Some(sample) = parent
+                        .correlation_payload()
+                        .and_then(|origin| latency_since(origin.entry_time_ns))
+                    {
+                        pending.of_mut(status).record(sample);
+                    }
+                }
+            }
             projections.push(CaptureProjection {
                 emitted,
-                measurements: entry.intent.receives_runtime_data_enrichment(),
+                measurements,
                 last_emission,
+                pending,
             });
             prepared.push(event);
             metadata.push((entry.options, entry.intent));
@@ -760,7 +783,19 @@ impl OutputCommitter<'_> {
         for (envelope, (options, _)) in written.iter().zip(&metadata) {
             self.account_committed(envelope, *options);
         }
+        if let Some(instrumentation) = self.instrumentation {
+            instrumentation.settle_latency(&pending);
+        }
         Ok(written)
+    }
+
+    fn samples_deliveries(&self) -> bool {
+        self.instrumentation
+            .is_some_and(|instrumentation| !instrumentation.measurements_refused())
+            && !self.observer_scope.is_deterministic_replay()
+            && self
+                .flow_context
+                .is_some_and(|flow| flow.stage_type == StageType::Sink)
     }
 
     async fn prepare_prebuilt_with_intent(
@@ -806,7 +841,7 @@ impl OutputCommitter<'_> {
             if intent.receives_runtime_data_enrichment()
                 && !self.observer_scope.is_deterministic_replay()
             {
-                apply_runtime_journey_identity(&mut event, flow_context);
+                apply_runtime_journey_identity(&mut event, flow_context, self.observer_scope);
             }
         }
 
@@ -820,20 +855,13 @@ impl OutputCommitter<'_> {
     }
 
     fn source_read_record(&self, event: &ChainEvent) -> bool {
-        matches!(
-            event.payload,
-            ChainPayload::Execution(
-                ExecutionPayload::EventReceived(_)
-                    | ExecutionPayload::EffectRecord(_)
-                    | ExecutionPayload::EffectAttemptStarted(_)
-                    | ExecutionPayload::EffectRecoveryAbandoned(_)
-            )
-        ) && self.flow_context.is_some_and(|flow| {
-            matches!(
-                flow.stage_type,
-                StageType::FiniteSource | StageType::InfiniteSource
-            )
-        })
+        framework_effect_record(event)
+            && self.flow_context.is_some_and(|flow| {
+                matches!(
+                    flow.stage_type,
+                    StageType::FiniteSource | StageType::InfiniteSource
+                )
+            })
     }
 
     fn observation_capture<P: Into<CaptureProjection>>(
@@ -1065,26 +1093,79 @@ pub(crate) fn is_framework_middleware_observability_event(event: &ChainEvent) ->
     )
 }
 
-fn apply_runtime_journey_identity(event: &mut ChainEvent, flow: &FlowContext) {
-    if !event.consumes_data_credit() || event.correlation.is_some() {
+fn framework_effect_record(event: &ChainEvent) -> bool {
+    matches!(
+        event.payload,
+        ChainPayload::Execution(
+            ExecutionPayload::EventReceived(_)
+                | ExecutionPayload::EffectRecord(_)
+                | ExecutionPayload::EffectAttemptStarted(_)
+                | ExecutionPayload::EffectRecoveryAbandoned(_)
+        )
+    )
+}
+
+fn apply_runtime_journey_identity(
+    event: &mut ChainEvent,
+    flow: &FlowContext,
+    scope: MiddlewareExecutionScope,
+) {
+    if !event.consumes_data_credit() || framework_effect_record(event) {
         return;
     }
-
-    let should_mint = matches!(
+    let source = matches!(
         flow.stage_type,
         StageType::FiniteSource | StageType::InfiniteSource
-    ) || event.causality.is_root();
+    );
+    let accumulation = flow.stage_type == StageType::Stateful
+        && scope != MiddlewareExecutionScope::LiveEffectBoundary;
+    let id = event.id;
+    let root = event.causality.is_root();
+    let accepted_at_ns = event
+        .ingress_context
+        .as_ref()
+        .map(|ingress| ingress.accepted_at_ns)
+        .filter(|_| source);
+    match event.correlation.as_mut() {
+        Some(correlation) => {
+            if accumulation {
+                correlation.payload = Some(CorrelationPayload::new(id));
+            }
+        }
+        None if source || accumulation || root => {
+            let origin = match accepted_at_ns {
+                Some(entry_time_ns) => CorrelationPayload {
+                    entry_time_ns,
+                    entry_event_id: id,
+                    metadata: None,
+                },
+                None => CorrelationPayload::new(id),
+            };
+            event.set_single_correlation(CorrelationId::new(), Some(origin));
+        }
+        None => {
+            tracing::warn!(
+                event_id = %event.id,
+                stage_name = %flow.stage_name,
+                "Non-source derived data event missing correlation_id"
+            );
+        }
+    }
+}
 
-    if should_mint {
-        let correlation_id = CorrelationId::new();
-        let payload = CorrelationPayload::new(event.id);
-        event.set_single_correlation(correlation_id, Some(payload));
-    } else {
-        tracing::warn!(
-            event_id = %event.id,
-            stage_name = %flow.stage_name,
-            "Non-source derived data event missing correlation_id"
-        );
+fn delivery_status(event: &ChainEvent) -> Option<WorkStatus> {
+    match &event.payload {
+        ChainPayload::Execution(ExecutionPayload::EffectRecord(record)) if !record.is_query() => {
+            Some(match record.outcome {
+                EffectOutcomePayload::Failed { .. } => WorkStatus::Error,
+                EffectOutcomePayload::Succeeded { .. }
+                | EffectOutcomePayload::SucceededFact { .. } => WorkStatus::Success,
+            })
+        }
+        ChainPayload::Execution(ExecutionPayload::EffectRecoveryAbandoned(_)) => {
+            Some(WorkStatus::Error)
+        }
+        _ => None,
     }
 }
 
@@ -1104,7 +1185,7 @@ mod tests {
             std::num::NonZeroU32::MIN,
             serde_json::json!({"id": 1}),
         );
-        apply_runtime_journey_identity(&mut event, &flow);
+        apply_runtime_journey_identity(&mut event, &flow, MiddlewareExecutionScope::LiveHandler);
         let origin = event.correlation_payload().unwrap();
         assert_eq!(origin.entry_event_id, event.id);
         assert!(origin.entry_time_ns > 0);
@@ -1132,8 +1213,47 @@ mod tests {
                 .unwrap()
                 .metadata = Some(metadata);
             let original = event.correlation.clone();
-            apply_runtime_journey_identity(&mut event, &flow);
+            apply_runtime_journey_identity(
+                &mut event,
+                &flow,
+                MiddlewareExecutionScope::LiveHandler,
+            );
             assert_eq!(event.correlation, original);
+        }
+    }
+
+    #[test]
+    fn source_answer_record_omits_journey_root() {
+        use obzenflow_core::event::payloads::effect_payload::{
+            CallKind, EffectCursor, EffectDescriptor, EffectObservation, EffectOutcomePayload,
+            EffectRecord,
+        };
+        let stage = obzenflow_core::StageId::new();
+        let mut flow = FlowContext::new("source", stage);
+        flow.stage_type = StageType::FiniteSource;
+        let answer = EffectRecord {
+            observation: EffectObservation::returned_success(),
+            cursor: EffectCursor::new("flow", "source", 1, 0),
+            descriptor_hash: "hash".into(),
+            descriptor: EffectDescriptor::new("source.read", "read", 1, "v1", "input"),
+            outcome: EffectOutcomePayload::Succeeded {
+                output: serde_json::json!({"rows": 1}),
+            },
+            origin: None,
+            call: CallKind::Query,
+            request: None,
+        };
+        let mut event = ChainEventFactory::execution_event(
+            WriterId::from(stage),
+            ExecutionPayload::EffectRecord(Box::new(answer)),
+        );
+        assert!(event.consumes_data_credit());
+        for scope in [
+            MiddlewareExecutionScope::LiveHandler,
+            MiddlewareExecutionScope::LiveEffectBoundary,
+        ] {
+            apply_runtime_journey_identity(&mut event, &flow, scope);
+            assert!(event.correlation.is_none(), "{scope:?}");
         }
     }
 }

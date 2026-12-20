@@ -130,6 +130,7 @@ fn visit_families(
             event_loops_total,
             event_loops_with_work_total,
             timing,
+            latency,
         } = runtime;
         macro_rules! field {
             ($name:ident) => {
@@ -156,6 +157,8 @@ fn visit_families(
         field!(event_loops_with_work_total);
         let timing = timing.as_ref().filter(|timing| timing.is_valid());
         field!(timing);
+        let latency = latency.as_ref().filter(|latency| latency.is_valid());
+        field!(latency);
     }
     macro_rules! field {
         ($name:ident) => {

@@ -12,6 +12,7 @@ use super::{
 };
 use crate::contracts::ContractChain;
 use crate::messaging::upstream_subscription_policy::default_policy_stack;
+use crate::metrics::instrumentation::StageInstrumentation;
 use async_trait::async_trait;
 use obzenflow_core::event::provenance::FlowContext;
 use obzenflow_core::event::types::SeqNo;
@@ -411,6 +412,17 @@ where
         self
     }
 
+    pub(crate) fn with_contract_measurements(
+        mut self,
+        instrumentation: Arc<StageInstrumentation>,
+    ) -> Self {
+        self.contract_tracker
+            .as_mut()
+            .expect("contract measurements require contract wiring")
+            .instrumentation = Some(instrumentation);
+        self
+    }
+
     /// Enable contract emission for at-least-once delivery guarantees
     pub fn with_contracts(mut self, wiring: ContractsWiring) -> Self {
         let ContractsWiring {
@@ -428,6 +440,7 @@ where
             reader_stage,
             flow_context: None,
             output_events_written: SeqNo(0),
+            instrumentation: None,
         });
 
         // Initialize per-reader contract chains using the new Contract framework.

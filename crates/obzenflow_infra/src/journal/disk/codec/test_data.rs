@@ -9,7 +9,7 @@ use obzenflow_core::event::journal_record::JournalRecord;
 use obzenflow_core::event::observability::{
     CaptureReason, CaptureScope, CaptureSeq, CaptureStamp, ExecutionProgress, MeasurementWindow,
     ObservabilityContext, ObservationRecord, RateLimiterMeasurements, RuntimeObservability,
-    RuntimeSnapshot, TimingMeasurements,
+    RuntimeSnapshot, TimingMeasurements, TimingPopulation,
 };
 use obzenflow_core::event::payloads::correlation_payload::CorrelationPayload;
 use obzenflow_core::event::provenance::causality_context::{CausalInput, CausalityContext};
@@ -20,7 +20,7 @@ use obzenflow_core::event::provenance::{
 use obzenflow_core::event::status::processing_status::ErrorKind;
 use obzenflow_core::event::vector_clock::VectorClock;
 use obzenflow_core::event::{ChainEventFactory, ChainPayload, CorrelationId};
-use obzenflow_core::metrics::ControlSurface;
+use obzenflow_core::metrics::{ControlSurface, DurationBuckets};
 use obzenflow_core::time::MetricsDuration;
 use obzenflow_core::{
     EventId, EventType, FlowId, JournalId, JournalWriterId, ReaderGeneration, StageId, WriterId,
@@ -216,19 +216,23 @@ pub(super) fn record(stage: Stage, index: u64) -> JournalRecord<ChainPayload> {
         event_loops_total: Some(processed + stage as u64 * 2),
         event_loops_with_work_total: Some(processed + stage as u64),
         timing: Some(TimingMeasurements {
-            processing_time_count: processed,
-            processing_time_sum_nanos: processed * (14_000 + stage as u64 * 10_000)
-                + index * (index + 1) / 2 * 137,
-            recent_p50_ms: Some(0),
-            recent_p90_ms: Some(0),
-            recent_p95_ms: Some(0),
-            recent_p99_ms: Some(0),
-            recent_p999_ms: Some(0),
+            success: TimingPopulation {
+                processing_time_count: processed,
+                processing_time_sum_nanos: processed * (14_000 + stage as u64 * 10_000)
+                    + index * (index + 1) / 2 * 137,
+                processing_time_buckets: DurationBuckets::from_counts({
+                    let mut counts = [0; DurationBuckets::LEN];
+                    counts[0] = processed;
+                    counts
+                }),
+            },
+            error: None,
             window: MeasurementWindow {
                 started_at_ms: START_MS,
                 ended_at_ms: event_time,
             },
         }),
+        latency: None,
     });
     if stage == Stage::Source {
         let bucket_tokens = 999.162083 - index as f64 * 0.875;

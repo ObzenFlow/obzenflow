@@ -40,7 +40,10 @@ impl EffectsCore {
             self.reauthor_recorded_crossing(ActionRow::Member(cursor))
                 .await?;
             self.mark_lineage(&mut event, RowLineage::Reproduced(None));
-            self.answer = Some(self.commit_framework_event(event).await?);
+            self.answer = Some(
+                self.commit_framework_event(event, RowLineage::Reproduced(None))
+                    .await?,
+            );
             return Ok(member);
         }
         if matches!(plan, ActionPlan::Reproduce)
@@ -66,7 +69,7 @@ impl EffectsCore {
             ExecutionPayload::EventReceived(Box::new(record)),
         );
         self.mark_lineage(&mut event, RowLineage::Live);
-        self.answer = Some(self.commit_framework_event(event).await?);
+        self.answer = Some(self.commit_framework_event(event, RowLineage::Live).await?);
         Ok(member)
     }
 }

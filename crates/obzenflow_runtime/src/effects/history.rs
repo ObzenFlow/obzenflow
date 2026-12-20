@@ -6,7 +6,7 @@ use super::*;
 use obzenflow_core::event::payloads::effect_payload::EFFECT_RECOVERY_PROGRESS_GROUP_PREFIX;
 use obzenflow_core::event::payloads::execution_payload::ExecutionPayload;
 use obzenflow_core::event::provenance::JournalGroupMember;
-use obzenflow_core::event::CausalFrontier;
+use obzenflow_core::event::{CausalFrontier, CorrelationContext};
 use obzenflow_core::journal::ArchiveStatus;
 use obzenflow_core::{EventDescriptor, StageKey};
 use std::collections::{BTreeMap, HashSet};
@@ -218,6 +218,7 @@ pub struct EffectHistory {
     pub(crate) members: HashMap<EffectCursor, ChainEvent>,
     pub(super) fact_observations:
         HashMap<EventId, obzenflow_core::event::observability::ObservabilityContext>,
+    pub(super) fact_correlations: HashMap<EventId, CorrelationContext>,
     causal: Arc<HashMap<EffectCursor, CausalFrontier>>,
     recorded_flow_id: RecordedFlowId,
     records: Arc<Vec<EffectRecord>>,
@@ -389,6 +390,10 @@ impl EffectHistory {
         history
             .fact_observations
             .extend(newer.fact_observations.clone());
+        history.fact_correlations = self.fact_correlations;
+        history
+            .fact_correlations
+            .extend(newer.fact_correlations.clone());
         let actions = actions.with_in_doubt(|cursor| !history.index.contains_key(cursor));
         history.actions = Arc::new(actions);
         Ok(history)
@@ -490,6 +495,7 @@ impl EffectHistory {
         Self {
             members: HashMap::new(),
             fact_observations: HashMap::new(),
+            fact_correlations: HashMap::new(),
             causal: Arc::new(causal),
             recorded_flow_id,
             records: Arc::new(records),
@@ -513,6 +519,7 @@ impl EffectHistory {
         let mut reader = archive.open_effect_history(stage_key).await?;
         let mut members = HashMap::new();
         let mut fact_observations = HashMap::new();
+        let mut fact_correlations = HashMap::new();
         let mut causal = HashMap::<EffectCursor, CausalFrontier>::new();
         let mut records = Vec::new();
         let mut attempts: HashMap<EffectCursor, Vec<EffectAttemptStarted>> = HashMap::new();
@@ -537,6 +544,9 @@ impl EffectHistory {
             ) {
                 if let Some(packet) = &envelope.envelope.observability {
                     fact_observations.insert(*envelope.id(), packet.clone());
+                }
+                if let Some(correlation) = &envelope.envelope.provenance.event.correlation {
+                    fact_correlations.insert(*envelope.id(), correlation.clone());
                 }
             }
             let event = envelope.authored();
@@ -731,6 +741,7 @@ impl EffectHistory {
         }
         history.members = members;
         history.fact_observations = fact_observations;
+        history.fact_correlations = fact_correlations;
         history.causal = Arc::new(causal);
         history.attempts = Arc::new(attempts);
         history.abandonments = Arc::new(abandonments);
@@ -894,6 +905,7 @@ impl EffectHistory {
         Ok(Self {
             members: HashMap::new(),
             fact_observations: HashMap::new(),
+            fact_correlations: HashMap::new(),
             causal: Arc::new(HashMap::new()),
             recorded_flow_id,
             records: Arc::new(records),

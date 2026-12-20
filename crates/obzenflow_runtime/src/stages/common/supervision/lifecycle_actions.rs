@@ -2,13 +2,17 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-use crate::metrics::instrumentation::{snapshot_stage_accounting, StageInstrumentation};
+use crate::metrics::instrumentation::{
+    snapshot_stage_accounting, CaptureProjection, StageInstrumentation,
+};
 use crate::stages::common::stage_handle::{
     FORCE_SHUTDOWN_MESSAGE, STOP_REASON_TIMEOUT, STOP_REASON_USER_STOP,
 };
+use crate::supervised_base::publication;
 use obzenflow_core::event::payloads::execution_payload::{ExecutionPayload, StageLifecycleFact};
 use obzenflow_core::event::provenance::FlowContext;
 use obzenflow_core::event::ChainEventFactory;
+use obzenflow_core::journal::AppendOptions;
 use obzenflow_core::{ChainEvent, Journal};
 use std::future::Future;
 use std::sync::Arc;
@@ -17,13 +21,14 @@ async fn publish(
     journal: &Arc<dyn Journal<ChainEvent>>,
     context: FlowContext,
     fact: StageLifecycleFact,
+    options: AppendOptions<ChainEvent>,
 ) -> Result<(), obzenflow_fsm::FsmError> {
     let event = ChainEventFactory::execution_event(
         context.stage_id.into(),
         ExecutionPayload::StageLifecycle(fact),
     )
     .with_flow_context(context);
-    crate::supervised_base::publication::append(journal, event, Default::default())
+    publication::append(journal, event, options)
         .await
         .map_err(|error| obzenflow_fsm::FsmError::HandlerError(error.to_string()))?;
     Ok(())
@@ -34,7 +39,13 @@ pub(crate) async fn publish_running(
     context: FlowContext,
 ) -> Result<(), obzenflow_fsm::FsmError> {
     let stage_id = context.stage_id;
-    publish(journal, context, StageLifecycleFact::Running { stage_id }).await
+    publish(
+        journal,
+        context,
+        StageLifecycleFact::Running { stage_id },
+        AppendOptions::default(),
+    )
+    .await
 }
 
 pub(crate) async fn send_completion(
@@ -50,6 +61,7 @@ pub(crate) async fn send_completion(
             stage_id,
             accounting: Some(snapshot_stage_accounting(instrumentation)),
         },
+        AppendOptions::default(),
     )
     .await
 }
@@ -58,33 +70,41 @@ pub(crate) async fn send_failure(
     journal: &Arc<dyn Journal<ChainEvent>>,
     context: FlowContext,
     message: &str,
-    instrumentation: &StageInstrumentation,
+    instrumentation: &Arc<StageInstrumentation>,
     causal_event_id: Option<obzenflow_core::EventId>,
 ) -> Result<(), obzenflow_fsm::FsmError> {
     let stage_id = context.stage_id;
     let accounting = Some(snapshot_stage_accounting(instrumentation));
-    let fact = match message {
+    let (fact, options) = match message {
         FORCE_SHUTDOWN_MESSAGE | STOP_REASON_USER_STOP | STOP_REASON_TIMEOUT => {
             let reason = if message == STOP_REASON_TIMEOUT {
                 STOP_REASON_TIMEOUT
             } else {
                 STOP_REASON_USER_STOP
             };
-            StageLifecycleFact::Cancelled {
-                stage_id,
-                reason: reason.to_string(),
-                accounting,
-            }
+            (
+                StageLifecycleFact::Cancelled {
+                    stage_id,
+                    reason: reason.to_string(),
+                    accounting,
+                },
+                AppendOptions::default(),
+            )
         }
-        _ => StageLifecycleFact::Failed {
-            stage_id,
-            error: message.to_string(),
-            recoverable: Some(false),
-            accounting,
-            causal_event_id,
-        },
+        _ => (
+            StageLifecycleFact::Failed {
+                stage_id,
+                error: message.to_string(),
+                recoverable: Some(false),
+                accounting,
+                causal_event_id,
+            },
+            AppendOptions::default().with_capture(
+                instrumentation.journal_capture(None, vec![CaptureProjection::report()]),
+            ),
+        ),
     };
-    publish(journal, context, fact).await
+    publish(journal, context, fact, options).await
 }
 
 pub(crate) async fn cleanup_best_effort<E, Fut>(
@@ -221,7 +241,7 @@ mod tests {
         let stage_id = StageId::new();
         let system = Arc::new(RecordingJournal::new(stage_id));
         let journal: Arc<dyn Journal<ChainEvent>> = system.clone();
-        let instrumentation = StageInstrumentation::new();
+        let instrumentation = Arc::new(StageInstrumentation::new());
         send_failure(
             &journal,
             FlowContext::new("test_stage", stage_id),
@@ -235,6 +255,48 @@ mod tests {
         let events = system.take();
         assert_eq!(events.len(), 1, "expected exactly one stage fact");
         events.into_iter().next().expect("missing stage fact")
+    }
+
+    #[tokio::test]
+    async fn failure_fact_fatal_input_counts_error() {
+        use crate::execution::{RuntimeExecution, RuntimeMode};
+        use obzenflow_core::metrics::WorkStatus;
+        use std::time::Duration;
+        let stage_id = StageId::new();
+        let system = Arc::new(RecordingJournal::new(stage_id));
+        let journal: Arc<dyn Journal<ChainEvent>> = system.clone();
+        let instrumentation = Arc::new(StageInstrumentation::new());
+        let execution = RuntimeExecution::new(RuntimeMode::Live, None);
+        instrumentation.bind_observations(
+            obzenflow_core::FlowId::new(),
+            stage_id.into(),
+            &execution,
+        );
+        instrumentation.record_processing_time(Duration::from_millis(3), WorkStatus::Error);
+        send_failure(
+            &journal,
+            FlowContext::new("test_stage", stage_id),
+            "fatal input",
+            &instrumentation,
+            None,
+        )
+        .await
+        .unwrap();
+        let fact = system.take().pop().expect("missing stage fact");
+        assert!(matches!(
+            fact.payload,
+            ChainPayload::Execution(ExecutionPayload::StageLifecycle(
+                StageLifecycleFact::Failed { .. }
+            ))
+        ));
+        let packet = fact
+            .envelope
+            .observability
+            .expect("the fact carries a capture");
+        assert!(packet.processing_time.is_none());
+        let timing = packet.runtime.unwrap().timing.unwrap();
+        assert_eq!(timing.success.processing_time_count, 0);
+        assert_eq!(timing.error.unwrap().processing_time_count, 1);
     }
 
     #[tokio::test]

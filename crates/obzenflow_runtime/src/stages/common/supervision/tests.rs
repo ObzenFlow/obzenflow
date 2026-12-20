@@ -37,9 +37,11 @@ use obzenflow_core::{FlowId, JournalRecord, MiddlewareExecutionScope, SccId, Sta
 use obzenflow_topology::{TopologyBuilder, TypeHintInfo};
 use serde_json::json;
 use std::collections::VecDeque;
+use std::io;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::Notify;
 use ulid::Ulid;
 
 #[derive(Debug)]
@@ -555,8 +557,8 @@ enum CommitResult {
 
 #[derive(Debug)]
 struct CommitGate {
-    entered: tokio::sync::Notify,
-    release: tokio::sync::Notify,
+    entered: Notify,
+    release: Notify,
     result: CommitResult,
 }
 
@@ -610,6 +612,19 @@ impl obzenflow_core::journal::JournalStorage<ChainEvent> for CreditCheckingJourn
             self.writer.min_downstream_credit(),
             self.expected_credit_at_append
         );
+        if let Some(gate) = &self.gate {
+            gate.entered.notify_one();
+            gate.release.notified().await;
+            match gate.result {
+                CommitResult::Committed => {}
+                CommitResult::Rejected => return Err(JournalError::Full),
+                CommitResult::Indeterminate => {
+                    return Err(JournalError::CommitIndeterminate {
+                        source: io::Error::other("uncertain physical commit").into(),
+                    })
+                }
+            }
+        }
         self.appended.lock().unwrap().extend(events.clone());
         let mut records = self.records.lock().unwrap();
         let mut written = Vec::new();
@@ -639,7 +654,7 @@ impl obzenflow_core::journal::JournalStorage<ChainEvent> for CreditCheckingJourn
                 CommitResult::Rejected => return Err(JournalError::Full),
                 CommitResult::Indeterminate => {
                     return Err(JournalError::CommitIndeterminate {
-                        source: std::io::Error::other("uncertain physical commit").into(),
+                        source: io::Error::other("uncertain physical commit").into(),
                     })
                 }
             }
@@ -1037,6 +1052,7 @@ async fn fan_out_trickle_acks_never_reset_the_stall_deadline() {
             json!({"n": 1}),
         ),
         scope: MiddlewareExecutionScope::LiveHandler,
+        held: None,
     });
 
     let started = tokio::time::Instant::now();
@@ -1402,8 +1418,8 @@ async fn cancelled_pending_output_retains_commit_accounting_and_reservation() {
     ] {
         let (stage_id, writer) = make_writer_with_window(NonZeroU64::new(1).unwrap());
         let gate = Arc::new(CommitGate {
-            entered: tokio::sync::Notify::new(),
-            release: tokio::sync::Notify::new(),
+            entered: Notify::new(),
+            release: Notify::new(),
             result,
         });
         let mut journal =
@@ -1438,6 +1454,7 @@ async fn cancelled_pending_output_retains_commit_accounting_and_reservation() {
                                 json!({"n":1}),
                             ),
                             scope: MiddlewareExecutionScope::LiveHandler,
+                            held: None,
                         },
                         flow_context: &flow_context,
                         stage_id,
@@ -1554,6 +1571,7 @@ async fn drain_one_pending_reserves_before_journal_append_and_records_output_for
             causal: publication::capture(),
             event,
             scope: MiddlewareExecutionScope::LiveHandler,
+            held: None,
         },
         flow_context: &flow_context,
         stage_id,
@@ -1615,6 +1633,7 @@ async fn drain_one_pending_accepts_semantic_event_for_versioned_output_contract(
             causal: publication::capture(),
             event,
             scope: MiddlewareExecutionScope::LiveHandler,
+            held: None,
         },
         flow_context: &flow_context,
         stage_id,
@@ -1673,6 +1692,7 @@ async fn drain_one_pending_rejects_undeclared_data_output() {
             causal: publication::capture(),
             event,
             scope: MiddlewareExecutionScope::LiveHandler,
+            held: None,
         },
         flow_context: &flow_context,
         stage_id,
@@ -1732,6 +1752,7 @@ async fn drain_one_pending_does_not_reserve_for_non_data() {
             causal: publication::capture(),
             event,
             scope: MiddlewareExecutionScope::LiveHandler,
+            held: None,
         },
         flow_context: &flow_context,
         stage_id,
@@ -1800,6 +1821,7 @@ async fn drain_one_pending_seals_a_local_terminal_at_the_committed_data_frontier
             causal: publication::capture(),
             event: terminal,
             scope: MiddlewareExecutionScope::LiveHandler,
+            held: None,
         },
         flow_context: &flow_context,
         stage_id,
@@ -1895,6 +1917,7 @@ async fn drain_one_pending_rejects_conflicting_terminal_frontier_evidence() {
             causal: publication::capture(),
             event: terminal,
             scope: MiddlewareExecutionScope::LiveHandler,
+            held: None,
         },
         flow_context: &flow_context,
         stage_id,
@@ -1941,6 +1964,7 @@ async fn drain_one_pending_rejects_conflicting_terminal_frontier_evidence() {
             causal: publication::capture(),
             event: terminal,
             scope: MiddlewareExecutionScope::LiveHandler,
+            held: None,
         },
         flow_context: &flow_context,
         stage_id,
@@ -2004,6 +2028,7 @@ async fn drain_one_pending_requeues_and_returns_backed_off_when_reserve_fails() 
             causal: publication::capture(),
             event,
             scope: MiddlewareExecutionScope::LiveHandler,
+            held: None,
         },
         flow_context: &flow_context,
         stage_id,
@@ -2087,6 +2112,7 @@ async fn reconstruction_scoped_drain_commits_at_zero_credit(scope: MiddlewareExe
                 json!({"n": 1}),
             ),
             scope,
+            held: None,
         },
         flow_context: &flow_context,
         stage_id: s,
@@ -2157,6 +2183,7 @@ async fn reconstruction_scoped_drain_commits_at_zero_credit(scope: MiddlewareExe
                 json!({"n": 2}),
             ),
             scope,
+            held: None,
         },
         flow_context: &flow_context,
         stage_id: s,
@@ -2241,6 +2268,7 @@ async fn resume_handoff_first_live_output_gates_on_catch_up_backlog() {
                     json!({ "n": n }),
                 ),
                 scope: MiddlewareExecutionScope::ResumeHandler,
+                held: None,
             },
             flow_context: &flow_context,
             stage_id: s,
@@ -2281,6 +2309,7 @@ async fn resume_handoff_first_live_output_gates_on_catch_up_backlog() {
                 json!({ "n": 99 }),
             ),
             scope: MiddlewareExecutionScope::LiveHandler,
+            held: None,
         },
         flow_context: &flow_context,
         stage_id: s,
@@ -2374,6 +2403,7 @@ impl RecordedBacklogHandoff {
                 json!({ "n": n }),
             ),
             scope,
+            held: None,
         }
     }
 
@@ -2472,4 +2502,429 @@ async fn resume_handoff_stalls_one_ceiling_after_the_reader_stops() {
         (Duration::from_secs(90)..Duration::from_secs(91)).contains(&waited),
         "the stall comes one ceiling after the last ack, not after the first miss: {waited:?}"
     );
+}
+
+mod delivery_samples {
+    use super::*;
+    use crate::execution::{RuntimeExecution, RuntimeMode};
+    use crate::messaging::DeliveredRecord;
+    use crate::metrics::instrumentation::ByStatus;
+    use crate::stages::common::supervision::output_committer::{
+        AtomicCommitEntry, CommitOptions, OutputCommitter, StageAppendIntent,
+    };
+    use crate::testing::causal_fixture::committed_input;
+    use obzenflow_core::event::context::StageType;
+    use obzenflow_core::event::observability::{
+        CaptureReason, LatencyPopulation, ObservationSource,
+    };
+    use obzenflow_core::event::payloads::correlation_payload::CorrelationPayload;
+    use obzenflow_core::event::payloads::effect_payload::{
+        CallKind, EffectCursor, EffectDescriptor, EffectObservation, EffectOutcomePayload,
+        EffectRecord, RetryDisposition,
+    };
+    use obzenflow_core::event::CorrelationId;
+    use obzenflow_core::ingress::{IngressAttemptSeq, IngressContext};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    type Settled =
+        Result<Vec<JournalRecord<ChainPayload>>, Box<dyn std::error::Error + Send + Sync>>;
+
+    struct Stage {
+        id: StageId,
+        instrumentation: Arc<StageInstrumentation>,
+        execution: RuntimeExecution,
+    }
+
+    fn stage() -> Stage {
+        let id = StageId::new();
+        let instrumentation = Arc::new(StageInstrumentation::new());
+        let execution = RuntimeExecution::new(RuntimeMode::Live, None);
+        instrumentation.bind_observations(FlowId::new(), id.into(), &execution);
+        Stage {
+            id,
+            instrumentation,
+            execution,
+        }
+    }
+
+    fn journal(gate: Option<Arc<CommitGate>>) -> Arc<CreditCheckingJournal> {
+        let (owner, writer) = make_writer_with_window(NonZeroU64::new(2).unwrap());
+        let mut journal = CreditCheckingJournal::new(JournalOwner::stage(owner), writer, 2);
+        journal.gate = gate;
+        Arc::new(journal)
+    }
+
+    fn now_ns() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64
+    }
+
+    fn input(entered: Option<Duration>) -> DeliveredRecord<ChainPayload> {
+        let mut event = ChainEventFactory::data_event(
+            WriterId::from(StageId::new()),
+            "order",
+            NonZeroU32::MIN,
+            json!({}),
+        );
+        if let Some(ago) = entered {
+            let origin = CorrelationPayload {
+                entry_time_ns: now_ns() - ago.as_nanos() as u64,
+                entry_event_id: event.id,
+                metadata: None,
+            };
+            event.set_single_correlation(CorrelationId::new(), Some(origin));
+        }
+        DeliveredRecord::from(committed_input(
+            JournalWriterId::from(JournalId::new()),
+            event,
+        ))
+    }
+
+    fn delivered() -> EffectOutcomePayload {
+        EffectOutcomePayload::Succeeded {
+            output: json!({"ok": true}),
+        }
+    }
+
+    fn refused() -> EffectOutcomePayload {
+        EffectOutcomePayload::Failed {
+            error_type: "remote".into(),
+            error_message: "refused".to_string(),
+            retry: RetryDisposition::NotRetryable,
+            cause: None,
+            detail: None,
+        }
+    }
+
+    fn delivery(stage: StageId, input_seq: u64, outcome: EffectOutcomePayload) -> ChainEvent {
+        let observation = match outcome {
+            EffectOutcomePayload::Failed { .. } => EffectObservation::returned_failure(),
+            _ => EffectObservation::returned_success(),
+        };
+        let record = EffectRecord {
+            observation,
+            cursor: EffectCursor::new("flow", "sink", input_seq, 0),
+            descriptor_hash: "hash".into(),
+            descriptor: EffectDescriptor::new("sink.deliver", "deliver", 1, "v1", "input"),
+            outcome,
+            origin: None,
+            call: CallKind::Command,
+            request: None,
+        };
+        ChainEventFactory::execution_event(
+            stage.into(),
+            ExecutionPayload::EffectRecord(Box::new(record)),
+        )
+    }
+
+    async fn settle(
+        journal: Arc<CreditCheckingJournal>,
+        instrumentation: Arc<StageInstrumentation>,
+        stage: StageId,
+        stage_type: StageType,
+        members: Vec<(ChainEvent, DeliveredRecord<ChainPayload>)>,
+    ) -> Settled {
+        let data_journal: Arc<dyn Journal<ChainEvent>> = journal;
+        let flow_context = make_flow_context("flow", "flow_id", "sink", stage, stage_type);
+        let committer = OutputCommitter {
+            data_journal: &data_journal,
+            flow_context: Some(&flow_context),
+            instrumentation: Some(&instrumentation),
+            heartbeat_state: None,
+            output_contract: None,
+            backpressure_writer: None,
+            observer_scope: MiddlewareExecutionScope::LiveEffectBoundary,
+            recovery_unit: None,
+        };
+        let members = members
+            .into_iter()
+            .map(|(event, parent)| {
+                (
+                    AtomicCommitEntry {
+                        event,
+                        options: CommitOptions::default(),
+                        intent: StageAppendIntent::NonDataStageFact,
+                    },
+                    parent,
+                )
+            })
+            .collect();
+        committer
+            .commit_group_with_parents("delivery".to_string(), members)
+            .await
+    }
+
+    fn live(stage: &Stage) -> ByStatus<LatencyPopulation> {
+        *stage.instrumentation.latency_samples.read().unwrap()
+    }
+
+    fn journaled(record: &ChainEvent) -> Option<LatencyPopulation> {
+        record
+            .envelope
+            .observability
+            .as_ref()?
+            .runtime
+            .as_ref()?
+            .latency
+            .as_ref()
+            .map(|latency| latency.success)
+    }
+
+    fn latest_count(stage: &Stage) -> u64 {
+        stage
+            .execution
+            .observations()
+            .snapshot()
+            .iter()
+            .filter_map(|packet| packet.runtime.as_ref()?.latency.as_ref())
+            .map(|latency| latency.success.flow_latency_count)
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[tokio::test]
+    async fn sink_settlement_live_input_counts_sample() {
+        let sink = stage();
+        let journal = journal(None);
+        let member = (
+            delivery(sink.id, 1, delivered()),
+            input(Some(Duration::from_millis(30))),
+        );
+        settle(
+            journal.clone(),
+            sink.instrumentation.clone(),
+            sink.id,
+            StageType::Sink,
+            vec![member],
+        )
+        .await
+        .unwrap();
+        let counted = live(&sink);
+        assert_eq!(counted.success.flow_latency_count, 1);
+        assert_eq!(counted.error.flow_latency_count, 0);
+        assert!(counted.success.flow_latency_sum_nanos >= 30_000_000);
+        let record = &journal.appended()[0];
+        assert_eq!(journaled(record).unwrap().flow_latency_count, 1);
+        assert!(record
+            .envelope
+            .observability
+            .as_ref()
+            .unwrap()
+            .processing_time
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn sink_group_settlement_counts_each_input() {
+        let sink = stage();
+        let journal = journal(None);
+        let members = (1..=3)
+            .map(|seq| {
+                (
+                    delivery(sink.id, seq, delivered()),
+                    input(Some(Duration::from_millis(5))),
+                )
+            })
+            .collect();
+        settle(
+            journal.clone(),
+            sink.instrumentation.clone(),
+            sink.id,
+            StageType::Sink,
+            members,
+        )
+        .await
+        .unwrap();
+        assert_eq!(live(&sink).success.flow_latency_count, 3);
+        let counts: Vec<u64> = journal
+            .appended()
+            .iter()
+            .map(|record| journaled(record).unwrap().flow_latency_count)
+            .collect();
+        assert_eq!(counts, [1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn sink_settlement_missing_payload_counts_nothing() {
+        let sink = stage();
+        let journal = journal(None);
+        settle(
+            journal.clone(),
+            sink.instrumentation.clone(),
+            sink.id,
+            StageType::Sink,
+            vec![(delivery(sink.id, 1, delivered()), input(None))],
+        )
+        .await
+        .unwrap();
+        assert!(live(&sink).is_empty());
+        assert!(journaled(&journal.appended()[0]).is_none());
+    }
+
+    #[tokio::test]
+    async fn transform_effect_record_counts_nothing() {
+        let transform = stage();
+        let journal = journal(None);
+        settle(
+            journal.clone(),
+            transform.instrumentation.clone(),
+            transform.id,
+            StageType::Transform,
+            vec![(
+                delivery(transform.id, 1, delivered()),
+                input(Some(Duration::from_millis(5))),
+            )],
+        )
+        .await
+        .unwrap();
+        assert!(live(&transform).is_empty());
+    }
+
+    #[tokio::test]
+    async fn sink_refused_delivery_counts_error_latency() {
+        let sink = stage();
+        let journal = journal(None);
+        settle(
+            journal.clone(),
+            sink.instrumentation.clone(),
+            sink.id,
+            StageType::Sink,
+            vec![(
+                delivery(sink.id, 1, refused()),
+                input(Some(Duration::from_millis(5))),
+            )],
+        )
+        .await
+        .unwrap();
+        let counted = live(&sink);
+        assert_eq!(counted.success.flow_latency_count, 0);
+        assert_eq!(counted.error.flow_latency_count, 1);
+        let latency = sink
+            .instrumentation
+            .capture_observability(CaptureReason::Record)
+            .unwrap()
+            .runtime
+            .unwrap()
+            .latency
+            .unwrap();
+        assert_eq!(latency.error.unwrap().flow_latency_count, 1);
+    }
+
+    #[tokio::test]
+    async fn sink_failed_append_counts_nothing() {
+        for (inputs, result) in [
+            (1, CommitResult::Rejected),
+            (1, CommitResult::Indeterminate),
+            (3, CommitResult::Rejected),
+            (3, CommitResult::Indeterminate),
+        ] {
+            let sink = stage();
+            settle(
+                journal(None),
+                sink.instrumentation.clone(),
+                sink.id,
+                StageType::Sink,
+                vec![(
+                    delivery(sink.id, 1, delivered()),
+                    input(Some(Duration::from_millis(5))),
+                )],
+            )
+            .await
+            .unwrap();
+            sink.instrumentation.offer_capture(CaptureReason::Periodic);
+            assert_eq!(latest_count(&sink), 1);
+
+            let gate = Arc::new(CommitGate {
+                entered: Notify::new(),
+                release: Notify::new(),
+                result,
+            });
+            let held = journal(Some(gate.clone()));
+            let members = (2..2 + inputs)
+                .map(|seq| {
+                    (
+                        delivery(sink.id, seq, delivered()),
+                        input(Some(Duration::from_millis(5))),
+                    )
+                })
+                .collect();
+            let append = tokio::spawn(settle(
+                held.clone(),
+                sink.instrumentation.clone(),
+                sink.id,
+                StageType::Sink,
+                members,
+            ));
+            gate.entered.notified().await;
+            assert_eq!(
+                latest_count(&sink),
+                1,
+                "a pending sample reached the latest map"
+            );
+            assert_eq!(live(&sink).success.flow_latency_count, 1);
+            gate.release.notify_one();
+            assert!(append.await.unwrap().is_err());
+
+            assert_eq!(live(&sink).success.flow_latency_count, 1);
+            assert_eq!(latest_count(&sink), 1);
+            let last = sink
+                .instrumentation
+                .capture_observability(CaptureReason::Final)
+                .unwrap()
+                .runtime
+                .unwrap()
+                .latency
+                .unwrap();
+            assert_eq!(last.success.flow_latency_count, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn ingress_record_commit_keeps_acceptance_time() {
+        let source = stage();
+        let journal = journal(None);
+        let data_journal: Arc<dyn Journal<ChainEvent>> = journal.clone();
+        let flow_context = make_flow_context(
+            "flow",
+            "flow_id",
+            "orders",
+            source.id,
+            StageType::InfiniteSource,
+        );
+        let committer = OutputCommitter {
+            data_journal: &data_journal,
+            flow_context: Some(&flow_context),
+            instrumentation: Some(&source.instrumentation),
+            heartbeat_state: None,
+            output_contract: None,
+            backpressure_writer: None,
+            observer_scope: MiddlewareExecutionScope::LiveHandler,
+            recovery_unit: None,
+        };
+        let accepted =
+            ChainEventFactory::data_event(source.id.into(), "order", NonZeroU32::MIN, json!({}))
+                .with_ingress_context(IngressContext {
+                    accepted_at_ns: 1_789_512_042_500_000_000,
+                    ingress_key: "orders".into(),
+                    batch_index: None,
+                    attempt_seq: IngressAttemptSeq(0),
+                    request: None,
+                });
+        let read =
+            ChainEventFactory::data_event(source.id.into(), "order", NonZeroU32::MIN, json!({}));
+        for event in [accepted, read] {
+            committer
+                .commit_prebuilt(event, None, CommitOptions::default())
+                .await
+                .unwrap();
+        }
+        let records = journal.appended();
+        let origin = records[0].correlation_payload().unwrap();
+        assert_eq!(origin.entry_time_ns, 1_789_512_042_500_000_000);
+        assert_eq!(origin.entry_event_id, records[0].id);
+        let committed = records[1].correlation_payload().unwrap();
+        assert!(committed.entry_time_ns > 1_789_512_042_500_000_000);
+    }
 }

@@ -148,6 +148,16 @@ pub trait StatefulHandler: Send + Sync {
     fn outputs_committed(&self, _state: &mut Self::State) {}
 }
 
+/// `StatefulOutputs` tells where the outputs of a stateful handler come from. An
+/// accumulation emits from the state that its inputs built, so each input ends its journey
+/// there. An input-driven handler outputs from one input, so the journey continues.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatefulOutputs {
+    Accumulated,
+    InputDriven,
+}
+
 #[doc(hidden)]
 #[async_trait]
 pub trait UnifiedStatefulHandler: Send + Sync {
@@ -158,6 +168,13 @@ pub trait UnifiedStatefulHandler: Send + Sync {
         Self: Sized,
     {
         EffectHistoryScan::Skip
+    }
+
+    fn outputs() -> StatefulOutputs
+    where
+        Self: Sized,
+    {
+        StatefulOutputs::Accumulated
     }
 
     /// FLOWIP-010 §7: forwarded to the wrapped handler at stage build.
@@ -474,6 +491,10 @@ where
 {
     fn effect_history_scan() -> EffectHistoryScan {
         EffectHistoryScan::Actions { pass_through: None }
+    }
+
+    fn outputs() -> StatefulOutputs {
+        StatefulOutputs::InputDriven
     }
 
     fn install_observation_recorder(&mut self, recorder: Arc<dyn ObservationRecorder>) {

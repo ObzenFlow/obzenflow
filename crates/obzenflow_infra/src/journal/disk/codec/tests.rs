@@ -3,6 +3,7 @@
 // https://obzenflow.dev
 
 use super::*;
+use obzenflow_core::event::observability::RuntimeObservability;
 use obzenflow_core::event::provenance::RuntimeProvenance;
 use obzenflow_core::event::{ChainEvent, ChainEventFactory, ChainPayload};
 use obzenflow_core::{EventId, JournalWriterId, StageId, WriterId};
@@ -504,9 +505,14 @@ fn complete_observation_record() -> JournalRecord<ChainPayload> {
         "processing_time": u64::MAX,
         "runtime": {"in_flight":0,"join_reference_since_last_stream": u64::MAX,"time_in_state_ms":1001,
             "event_loops_total":u64::MAX,"event_loops_with_work_total":0,
-            "timing":{"processing_time_count":u64::MAX,"processing_time_sum_nanos":u64::MAX,
-                "recent_p50_ms":0,"recent_p90_ms":null,"recent_p95_ms":1,"recent_p99_ms":u64::MAX,"recent_p999_ms":u64::MAX,
-                "window":{"started_at_ms":0,"ended_at_ms":u64::MAX}}},
+            "timing":{"success":{"processing_time_count":u64::MAX,"processing_time_sum_nanos":u64::MAX,
+                    "processing_time_buckets":[0,1,127,128,u64::MAX,0,0,0,0,0,0,0,0,0,0,0,0,u64::MAX]},
+                "error":{"processing_time_count":1,"processing_time_sum_nanos":0,
+                    "processing_time_buckets":[1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]},
+                "window":{"started_at_ms":0,"ended_at_ms":u64::MAX}},
+            "latency":{"success":{"flow_latency_count":u64::MAX,"flow_latency_sum_nanos":1001,
+                    "flow_latency_buckets":[u64::MAX,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1000,1001]},
+                "window":{"started_at_ms":u64::MAX,"ended_at_ms":u64::MAX}}},
         "runtime_snapshot":{"capture":snapshot_capture,"fsm_state":"Running","progress":{"reader_seq":u64::MAX,"writer_seq":1000,
             "last_consumed_event_id":parent,"last_consumed_writer":JournalWriterId::new(),"last_consumed_vector_clock":clock,
             "last_emitted_event_id":value["envelope"]["provenance"]["event"]["id"],"last_emitted_writer":author}},
@@ -820,6 +826,73 @@ fn frame_contains(bytes: &[u8], text: &str) -> bool {
         .any(|window| window == text.as_bytes())
 }
 
+fn measured_record(runtime: Value) -> JournalRecord<ChainPayload> {
+    let mut value = serde_json::to_value(record()).unwrap();
+    let observer = serde_json::to_value(WriterId::from(StageId::new())).unwrap();
+    value["envelope"]["observability"] = json!({
+        "capture": {"capture_scope": {"flow_id": obzenflow_core::FlowId::new(), "resume_generation": 0},
+            "observer": observer, "capture_seq": 7, "capture_reason": "record", "observed_at_ms": 1001},
+        "runtime": runtime
+    });
+    let bytes = frame_round_trip(value);
+    decode(Path::new("fixture.log"), 0, &bytes).unwrap()
+}
+
+fn restored_runtime(record: JournalRecord<ChainPayload>) -> RuntimeObservability {
+    record
+        .into_parts()
+        .0
+        .observability
+        .unwrap()
+        .runtime
+        .unwrap()
+}
+
+#[test]
+fn latency_measurements_round_trip_returns_fields() {
+    let buckets = [3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, u64::MAX];
+    let restored = measured_record(json!({
+        "latency": {"success": {"flow_latency_count": u64::MAX, "flow_latency_sum_nanos": 128,
+            "flow_latency_buckets": buckets},
+            "window": {"started_at_ms": 5, "ended_at_ms": 1001}}
+    }));
+    let latency = restored_runtime(restored).latency.unwrap();
+    assert_eq!(latency.success.flow_latency_count, u64::MAX);
+    assert_eq!(latency.success.flow_latency_sum_nanos, 128);
+    assert_eq!(latency.success.flow_latency_buckets.counts(), &buckets);
+    assert!(latency.error.is_none());
+    assert_eq!(latency.window.started_at_ms, 5);
+    assert_eq!(latency.window.ended_at_ms, 1001);
+}
+
+#[test]
+fn error_population_round_trip_returns_fields() {
+    let served = [0, 127, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let failed = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0];
+    let restored = measured_record(json!({
+        "timing": {"success": {"processing_time_count": 255, "processing_time_sum_nanos": 0,
+                "processing_time_buckets": served},
+            "error": {"processing_time_count": 2, "processing_time_sum_nanos": 1_800_000_000,
+                "processing_time_buckets": failed},
+            "window": {"started_at_ms": 0, "ended_at_ms": 1001}},
+        "latency": {"success": {"flow_latency_count": 0, "flow_latency_sum_nanos": 0,
+                "flow_latency_buckets": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]},
+            "error": {"flow_latency_count": 1, "flow_latency_sum_nanos": 9,
+                "flow_latency_buckets": [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]},
+            "window": {"started_at_ms": 0, "ended_at_ms": 1001}}
+    }));
+    let runtime = restored_runtime(restored);
+    let timing = runtime.timing.unwrap();
+    assert_eq!(timing.success.processing_time_buckets.counts(), &served);
+    let error = timing.error.unwrap();
+    assert_eq!(error.processing_time_count, 2);
+    assert_eq!(error.processing_time_sum_nanos, 1_800_000_000);
+    assert_eq!(error.processing_time_buckets.counts(), &failed);
+    let latency_error = runtime.latency.unwrap().error.unwrap();
+    assert_eq!(latency_error.flow_latency_count, 1);
+    assert_eq!(latency_error.flow_latency_sum_nanos, 9);
+}
+
 #[test]
 fn control_entry_encoded_omits_field_names() {
     let mut value = serde_json::to_value(record()).unwrap();
@@ -911,7 +984,7 @@ fn codec_current_schema_reproduces_fixtures() {
         if let Some(packet) = record.into_parts().0.observability {
             let families =
                 obzenflow_core::event::observability::observation_families(packet).unwrap();
-            assert_eq!(families.len(), 23);
+            assert_eq!(families.len(), 24);
             let keys: std::collections::HashSet<_> = families.iter().map(|(key, _)| key).collect();
             assert_eq!(
                 keys.len(),

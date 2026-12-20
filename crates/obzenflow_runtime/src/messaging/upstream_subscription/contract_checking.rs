@@ -4,6 +4,8 @@
 
 use super::{ContractStatus, ContractTracker, ReaderProgress, UpstreamSubscription};
 use crate::messaging::upstream_subscription_policy::{EdgeContext, EdgeContractDecision};
+use crate::metrics::instrumentation::{CaptureProjection, StageInstrumentation};
+use crate::supervised_base::publication;
 use obzenflow_core::contracts::{
     ContractPhase, SubscriptionFeed, SubscriptionScope, SubscriptionSelection,
 };
@@ -17,7 +19,9 @@ use obzenflow_core::event::types::{
 use obzenflow_core::event::{
     ChainEventFactory, ConsumptionFinalEventParams, ConsumptionProgressEventParams, JournalEvent,
 };
+use obzenflow_core::journal::AppendOptions;
 use obzenflow_core::{ContractResult, EventDescriptor, TransportContract, ViolationCause};
+use std::sync::Arc;
 use tokio::time::Instant;
 
 fn contract_result_labels_for_emission(
@@ -280,12 +284,7 @@ where
                     },
                 );
                 let result_event = tracker.with_owner_context(result_event);
-                if let Err(e) = crate::supervised_base::publication::append(
-                    journal,
-                    result_event,
-                    Default::default(),
-                )
-                .await
+                if let Err(e) = publication::append(journal, result_event, Default::default()).await
                 {
                     append_ok = false;
                     tracing::error!(
@@ -315,13 +314,7 @@ where
                 },
             );
             let status_event = tracker.with_owner_context(status_event);
-            if let Err(e) = crate::supervised_base::publication::append(
-                journal,
-                status_event,
-                Default::default(),
-            )
-            .await
-            {
+            if let Err(e) = publication::append(journal, status_event, Default::default()).await {
                 append_ok = false;
                 tracing::error!(
                     owner = %self.owner_label,
@@ -388,7 +381,7 @@ where
     async fn emit_direct_feed_progress_contract_results(
         &mut self,
         writer_id: obzenflow_core::WriterId,
-        journal: std::sync::Arc<dyn obzenflow_core::Journal<obzenflow_core::ChainEvent>>,
+        journal: Arc<dyn obzenflow_core::Journal<obzenflow_core::ChainEvent>>,
         flow_context: Option<obzenflow_core::event::provenance::FlowContext>,
         progress: &ReaderProgress,
         index: usize,
@@ -425,12 +418,8 @@ where
                     Some(owner) => result_event.with_flow_context(owner.clone()),
                     None => result_event,
                 };
-                if let Err(e) = crate::supervised_base::publication::append(
-                    &journal,
-                    result_event,
-                    Default::default(),
-                )
-                .await
+                if let Err(e) =
+                    publication::append(&journal, result_event, Default::default()).await
                 {
                     tracing::error!(
                         owner = %self.owner_label,
@@ -478,6 +467,10 @@ where
         };
 
         let mut status = ContractStatus::Healthy;
+        let mut measurements = self
+            .contract_tracker
+            .as_ref()
+            .and_then(|tracker| tracker.instrumentation.clone());
 
         for (index, progress) in reader_progress.iter_mut().enumerate() {
             if progress.final_emitted {
@@ -495,8 +488,17 @@ where
                 .await;
 
             if self.should_emit_progress(progress, index) {
-                self.emit_progress_for_reader(progress, index, &mut edge_status)
-                    .await;
+                if self
+                    .emit_progress_for_reader(
+                        progress,
+                        index,
+                        &mut edge_status,
+                        measurements.as_ref(),
+                    )
+                    .await
+                {
+                    measurements = None;
+                }
 
                 // Check for EOF contract validation
                 if self.state.is_reader_eof(index) && !progress.final_emitted {
@@ -626,12 +628,7 @@ where
                     },
                 );
                 let result_event = tracker.with_owner_context(result_event);
-                if let Err(e) = crate::supervised_base::publication::append(
-                    journal,
-                    result_event,
-                    Default::default(),
-                )
-                .await
+                if let Err(e) = publication::append(journal, result_event, Default::default()).await
                 {
                     tracing::error!(
                         owner = %self.owner_label,
@@ -696,12 +693,8 @@ where
                         },
                     );
                     let status_event = tracker.with_owner_context(status_event);
-                    if let Err(e) = crate::supervised_base::publication::append(
-                        journal,
-                        status_event,
-                        Default::default(),
-                    )
-                    .await
+                    if let Err(e) =
+                        publication::append(journal, status_event, Default::default()).await
                     {
                         tracing::error!(
                             owner = %self.owner_label,
@@ -724,9 +717,10 @@ where
         progress: &mut ReaderProgress,
         index: usize,
         status: &mut ContractStatus,
-    ) {
+        measurements: Option<&Arc<StageInstrumentation>>,
+    ) -> bool {
         let Some(tracker) = &self.contract_tracker else {
-            return;
+            return false;
         };
         let progress_seq = progress.reader_seq;
         let progress_last_event_id = progress.last_event_id;
@@ -750,19 +744,20 @@ where
                 },
             ));
 
-        match crate::supervised_base::publication::append(
-            &tracker.journal,
-            progress_event,
-            Default::default(),
-        )
-        .await
-        {
+        let options = match measurements {
+            Some(instrumentation) => AppendOptions::default().with_capture(
+                instrumentation.journal_capture(None, vec![CaptureProjection::report()]),
+            ),
+            None => Default::default(),
+        };
+        match publication::append(&tracker.journal, progress_event, options).await {
             Ok(_) => {
                 progress.last_progress_seq = progress_seq;
 
                 if matches!(status, ContractStatus::Healthy) {
                     *status = ContractStatus::ProgressEmitted;
                 }
+                true
             }
             Err(e) => {
                 tracing::error!(
@@ -772,6 +767,7 @@ where
                     error = %e,
                     "Failed to append progress event; skipping state update"
                 );
+                false
             }
         }
     }
@@ -840,12 +836,8 @@ where
                         },
                     );
                     let result_event = tracker.with_owner_context(result_event);
-                    if let Err(e) = crate::supervised_base::publication::append(
-                        journal,
-                        result_event,
-                        Default::default(),
-                    )
-                    .await
+                    if let Err(e) =
+                        publication::append(journal, result_event, Default::default()).await
                     {
                         evidence_append_ok = false;
                         tracing::error!(
@@ -905,7 +897,7 @@ where
                                         progress.stage_id,
                                     ),
                                 );
-                                if let Err(e) = crate::supervised_base::publication::append(
+                                if let Err(e) = publication::append(
                                     &tracker.journal,
                                     gap_event,
                                     Default::default(),
@@ -947,12 +939,8 @@ where
                             advertised,
                             progress.stage_id,
                         ));
-                    if let Err(e) = crate::supervised_base::publication::append(
-                        &tracker.journal,
-                        gap_event,
-                        Default::default(),
-                    )
-                    .await
+                    if let Err(e) =
+                        publication::append(&tracker.journal, gap_event, Default::default()).await
                     {
                         evidence_append_ok = false;
                         tracing::error!(
@@ -1021,12 +1009,8 @@ where
                         progress.advertised_writer_seq,
                     ));
 
-                if let Err(e) = crate::supervised_base::publication::append(
-                    &tracker.journal,
-                    violation_event,
-                    Default::default(),
-                )
-                .await
+                if let Err(e) =
+                    publication::append(&tracker.journal, violation_event, Default::default()).await
                 {
                     evidence_append_ok = false;
                     tracing::error!(
@@ -1070,13 +1054,7 @@ where
                 },
             );
             let status_event = tracker.with_owner_context(status_event);
-            if let Err(e) = crate::supervised_base::publication::append(
-                journal,
-                status_event,
-                Default::default(),
-            )
-            .await
-            {
+            if let Err(e) = publication::append(journal, status_event, Default::default()).await {
                 status_append_ok = false;
                 tracing::error!(
                     owner = %self.owner_label,
@@ -1110,25 +1088,20 @@ where
             },
         ));
 
-        let final_append_ok = match crate::supervised_base::publication::append(
-            &tracker.journal,
-            final_event,
-            Default::default(),
-        )
-        .await
-        {
-            Ok(_) => true,
-            Err(e) => {
-                tracing::error!(
-                    owner = %self.owner_label,
-                    upstream = ?progress.stage_id,
-                    reader_index = index,
-                    error = %e,
-                    "Failed to append final event; skipping state update"
-                );
-                false
-            }
-        };
+        let final_append_ok =
+            match publication::append(&tracker.journal, final_event, Default::default()).await {
+                Ok(_) => true,
+                Err(e) => {
+                    tracing::error!(
+                        owner = %self.owner_label,
+                        upstream = ?progress.stage_id,
+                        reader_index = index,
+                        error = %e,
+                        "Failed to append final event; skipping state update"
+                    );
+                    false
+                }
+            };
 
         if final_append_ok {
             progress.final_emitted = true;

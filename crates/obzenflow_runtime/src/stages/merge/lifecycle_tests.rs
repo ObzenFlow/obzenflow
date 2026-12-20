@@ -3,6 +3,7 @@
 // https://obzenflow.dev
 
 use std::collections::HashMap;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::Arc;
 
 use futures::FutureExt;
@@ -123,7 +124,7 @@ async fn failure_is_visible_while_a_merge_row_and_its_failure_publication_are_bl
             ChainEventFactory::data_event(
                 fixture.batch_id.into(),
                 "trades.row",
-                std::num::NonZeroU32::MIN,
+                NonZeroU32::MIN,
                 serde_json::json!({"trade": 1}),
             ),
             Default::default(),
@@ -295,4 +296,280 @@ async fn a_failed_verdict_write_fails_the_merge_before_it_completes() {
                 | ExecutionPayload::StageLifecycle(StageLifecycleFact::Completed { .. })
         )
     )));
+}
+
+mod measurements {
+    use super::*;
+    use crate::backpressure::{BackpressurePlan, BackpressureRegistry};
+    use crate::id_conversions::StageIdExt;
+    use crate::stages::merge::fsm::{MergeAction, MergeInputs};
+    use crate::supervised_base::{EventLoopDirective, HandlerSupervised};
+    use obzenflow_core::event::observability::{CaptureReason, TimingMeasurements};
+    use obzenflow_core::event::payloads::flow_control_payload::{EofKind, FlowControlPayload};
+    use std::time::Duration;
+
+    struct MergeStage {
+        supervisor: MergeSupervisor,
+        ctx: MergeContext,
+        registry: BackpressureRegistry,
+        stage_id: StageId,
+        batch_id: StageId,
+        sink_id: StageId,
+        batch: Arc<TestJournal<ChainEvent>>,
+        data: Arc<TestJournal<ChainEvent>>,
+    }
+
+    async fn merge_stage(window: u64, stall_timeout: Duration) -> MergeStage {
+        let mut builder = obzenflow_topology::TopologyBuilder::new();
+        let batch_id = StageId::from_topology_id(builder.add_stage(Some("batch".into())));
+        let live_id = StageId::from_topology_id(builder.add_stage(Some("live".into())));
+        let stage_id = StageId::from_topology_id(builder.add_stage(Some("trades".into())));
+        let sink_id = StageId::from_topology_id(builder.add_stage(Some("sink".into())));
+        let topology = builder.build_unchecked().expect("topology");
+        let plan = BackpressurePlan::disabled()
+            .with_stage_enforced(
+                batch_id,
+                NonZeroU64::new(8).unwrap(),
+                Duration::from_secs(30),
+            )
+            .with_stage_enforced(stage_id, NonZeroU64::new(window).unwrap(), stall_timeout);
+        let registry = BackpressureRegistry::new(&topology, &plan);
+        let data = Arc::new(TestJournal::new(JournalOwner::stage(stage_id)));
+        let batch = Arc::new(TestJournal::new(JournalOwner::stage(batch_id)));
+        let live: Arc<dyn Journal<ChainEvent>> =
+            Arc::new(TestJournal::new(JournalOwner::stage(live_id)));
+        let execution = RuntimeExecution::new(RuntimeMode::Live, None);
+        let flow_id = FlowId::new();
+        let instrumentation = Arc::new(StageInstrumentation::new());
+        instrumentation.bind_observations(flow_id, stage_id.into(), &execution);
+        let mut resources = MergeResources {
+            stage_id,
+            stage_name: "trades".to_string(),
+            strategy: MergeStrategyKind::ThenLive,
+            writer_id: None,
+            runtime_execution: execution.clone(),
+            lineage_policy: Default::default(),
+            data_journal: data.clone(),
+            instrumentation,
+            control_strategy: Arc::new(JonestownSignalStrategy),
+            processing_context: Default::default(),
+            first_phase_subscription_factory: SubscriptionFactory::new(HashMap::new())
+                .bind(&[(batch_id, batch.clone() as Arc<dyn Journal<ChainEvent>>)]),
+            held_subscription_factory: SubscriptionFactory::new(HashMap::new())
+                .bind(&[(live_id, live)]),
+            first_phase: Default::default(),
+            held: Default::default(),
+            held_producers: vec![live_id],
+            backpressure_writer: registry.writer(stage_id),
+            backpressure_readers: HashMap::from([(batch_id, registry.reader(batch_id, stage_id))]),
+            output_contract: OutcomeContract::empty(),
+            pending: None,
+            backpressure_pulse: BackpressureActivityPulse::new(),
+            backpressure_stall: Default::default(),
+            heartbeat: None,
+            catch_up: context(stage_id, "trades", execution, None),
+            flow_context: Arc::new(make_flow_context(
+                "flow",
+                &flow_id.to_string(),
+                "trades",
+                stage_id,
+                StageType::Merge,
+            )),
+        };
+        MergeAction::AllocateResources
+            .execute_resources(&mut resources)
+            .await
+            .expect("allocate the merge's subscriptions");
+        MergeStage {
+            supervisor: MergeSupervisor::new("trades".to_string(), stage_id),
+            ctx: MergeContext::new(resources),
+            registry,
+            stage_id,
+            batch_id,
+            sink_id,
+            batch,
+            data,
+        }
+    }
+
+    impl MergeStage {
+        async fn row(&self, trade: u64) {
+            self.registry
+                .writer(self.batch_id)
+                .reserve(1)
+                .expect("batch credit")
+                .commit(1);
+            self.batch
+                .append(
+                    ChainEventFactory::data_event(
+                        self.batch_id.into(),
+                        "trades.row",
+                        NonZeroU32::MIN,
+                        serde_json::json!({ "trade": trade }),
+                    ),
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+        }
+
+        async fn dispatch(
+            &mut self,
+        ) -> Result<EventLoopDirective<MergeEvent>, Box<dyn std::error::Error + Send + Sync>>
+        {
+            self.supervisor
+                .dispatch_state(
+                    &MergeState::FirstPhase(MergeInputs::default()),
+                    &mut self.ctx,
+                )
+                .await
+        }
+
+        fn timing(&mut self) -> TimingMeasurements {
+            self.ctx
+                .resources_mut()
+                .unwrap()
+                .instrumentation
+                .capture_observability(CaptureReason::Record)
+                .unwrap()
+                .runtime
+                .unwrap()
+                .timing
+                .unwrap()
+        }
+
+        async fn forwarded(&self) -> Vec<ChainEvent> {
+            self.data
+                .read_all_unordered()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|record| matches!(record.payload, ChainPayload::Fact(_)))
+                .map(|record| record.authored())
+                .collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn merge_forwarded_input_records_duration() {
+        let mut merge = merge_stage(4, Duration::from_secs(30)).await;
+        merge.row(1).await;
+        merge.row(2).await;
+        merge.dispatch().await.unwrap();
+        merge.dispatch().await.unwrap();
+        assert_eq!(merge.forwarded().await.len(), 2);
+        let timing = merge.timing();
+        assert_eq!(timing.success.processing_time_count, 2);
+        assert!(timing.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn merge_live_output_carries_processing_time() {
+        let mut merge = merge_stage(4, Duration::from_secs(30)).await;
+        merge.row(1).await;
+        merge.dispatch().await.unwrap();
+        let [forwarded] = merge.forwarded().await.try_into().unwrap();
+        let packet = forwarded.envelope.observability.clone().unwrap();
+        assert!(packet.processing_time.is_some());
+        assert_eq!(
+            packet
+                .runtime
+                .unwrap()
+                .timing
+                .unwrap()
+                .success
+                .processing_time_count,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn merge_credit_wait_counts_duration() {
+        let wait = Duration::from_millis(60);
+        let mut merge = merge_stage(1, Duration::from_secs(30)).await;
+        merge.row(1).await;
+        merge.row(2).await;
+        merge.dispatch().await.unwrap();
+        merge.dispatch().await.unwrap();
+        assert_eq!(merge.timing().success.processing_time_count, 1);
+        tokio::time::sleep(wait).await;
+        merge
+            .registry
+            .reader(merge.stage_id, merge.sink_id)
+            .ack_consumed(1);
+        merge.dispatch().await.unwrap();
+        let timing = merge.timing();
+        assert_eq!(timing.success.processing_time_count, 2);
+        assert!(timing.success.processing_time_sum_nanos >= wait.as_nanos() as u64);
+    }
+
+    #[tokio::test]
+    async fn merge_stalled_hold_counts_error_duration() {
+        let mut merge = merge_stage(1, Duration::from_millis(200)).await;
+        merge.row(1).await;
+        merge.row(2).await;
+        merge.dispatch().await.unwrap();
+        let error = loop {
+            if let Err(error) = merge.dispatch().await {
+                break error;
+            }
+        };
+        assert!(
+            error.to_string().starts_with("backpressure.stalled"),
+            "{error}"
+        );
+        let timing = merge.timing();
+        assert_eq!(timing.success.processing_time_count, 1);
+        assert_eq!(timing.error.unwrap().processing_time_count, 1);
+        let poison = merge
+            .data
+            .read_all_unordered()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|record| {
+                matches!(
+                    record.payload,
+                    ChainPayload::FlowControl(FlowControlPayload::Eof {
+                        kind: EofKind::Poison,
+                        ..
+                    })
+                )
+            })
+            .expect("the stall writes a poison EOF");
+        let packet = poison.envelope.observability.clone().unwrap();
+        assert_eq!(
+            packet
+                .runtime
+                .unwrap()
+                .timing
+                .unwrap()
+                .error
+                .unwrap()
+                .processing_time_count,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn merge_contract_append_counts_nothing() {
+        let mut merge = merge_stage(4, Duration::from_secs(30)).await;
+        for trade in 1..=3 {
+            merge.row(trade).await;
+            merge.dispatch().await.unwrap();
+        }
+        let records = merge.data.read_all_unordered().await.unwrap();
+        assert!(records.iter().any(|record| matches!(
+            record.payload,
+            ChainPayload::FlowControl(FlowControlPayload::ConsumptionProgress { .. })
+        )));
+        assert_eq!(merge.timing().success.processing_time_count, 3);
+        assert!(records
+            .iter()
+            .filter(|record| matches!(
+                record.payload,
+                ChainPayload::FlowControl(FlowControlPayload::ConsumptionProgress { .. })
+            ))
+            .all(|record| record.envelope.observability.is_none()));
+    }
 }

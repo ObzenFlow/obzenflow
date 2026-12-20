@@ -6,8 +6,10 @@
 
 use crate::effects::EffectInvocationContext;
 use crate::messaging::PollResult;
-use crate::metrics::instrumentation::process_with_instrumentation_no_count;
-use crate::stages::common::handlers::{StatefulOutputContext, UnifiedStatefulHandler};
+use crate::metrics::instrumentation::{latency_since, HeldInput};
+use crate::stages::common::handlers::{
+    StatefulOutputContext, StatefulOutputs, UnifiedStatefulHandler,
+};
 use crate::stages::common::heartbeat::HeartbeatProcessingGuard;
 use crate::stages::common::supervision::backpressure_drain::{
     drain_one_pending, DrainOutcome, DrainRequest, PendingOutput,
@@ -32,6 +34,7 @@ use obzenflow_core::event::payloads::flow_control_payload::EofKind;
 use obzenflow_core::event::status::processing_status::ErrorKind;
 use obzenflow_core::event::ChainPayload;
 use obzenflow_core::journal::AppendOptions;
+use obzenflow_core::metrics::WorkStatus;
 use obzenflow_core::WriterId;
 use obzenflow_fsm::StateVariant;
 use std::sync::atomic::Ordering;
@@ -295,6 +298,7 @@ pub(super) async fn dispatch_accumulating<
 
                     let heartbeat_state = ctx.heartbeat.as_ref().map(|h| h.state.clone());
 
+                    ctx.instrumentation.invocation_started();
                     ctx.instrumentation
                         .in_flight_count
                         .fetch_add(1, Ordering::Relaxed);
@@ -354,11 +358,10 @@ pub(super) async fn dispatch_accumulating<
                             ));
                         }
                         if let Some(fatal) = err.as_fatal() {
-                            let duration = start.elapsed();
                             ctx.instrumentation
                                 .in_flight_count
                                 .fetch_sub(1, Ordering::Relaxed);
-                            ctx.instrumentation.record_processing_time(duration);
+                            HeldInput::new(start, WorkStatus::Error).release(&ctx.instrumentation);
                             ctx.instrumentation.record_error(err.kind());
                             let writer_id = ctx.writer_id.ok_or_else(|| {
                                 "fatal stateful input has no stage writer id".to_string()
@@ -394,16 +397,10 @@ pub(super) async fn dispatch_accumulating<
                             envelope.view(),
                             &ctx.stage_name,
                         ) {
-                            let duration = start.elapsed();
                             ctx.instrumentation
                                 .in_flight_count
                                 .fetch_sub(1, Ordering::Relaxed);
-                            ctx.instrumentation.record_processing_time(duration);
-                            if ctx.instrumentation.check_anomaly(duration) {
-                                ctx.instrumentation
-                                    .anomalies_total
-                                    .fetch_add(1, Ordering::Relaxed);
-                            }
+                            HeldInput::new(start, WorkStatus::Error).release(&ctx.instrumentation);
                             ctx.instrumentation.record_error(err.kind());
                             return Ok(directive);
                         }
@@ -418,16 +415,26 @@ pub(super) async fn dispatch_accumulating<
                     if let Some(state) = &heartbeat_state {
                         state.record_last_consumed(event_id);
                     }
-                    let duration = start.elapsed();
                     ctx.instrumentation
                         .in_flight_count
                         .fetch_sub(1, Ordering::Relaxed);
-
-                    ctx.instrumentation.record_processing_time(duration);
-                    if ctx.instrumentation.check_anomaly(duration) {
-                        ctx.instrumentation
-                            .anomalies_total
-                            .fetch_add(1, Ordering::Relaxed);
+                    let status = if accumulate_result.is_ok() {
+                        WorkStatus::Success
+                    } else {
+                        WorkStatus::Error
+                    };
+                    HeldInput::new(start, status).release(&ctx.instrumentation);
+                    if status == WorkStatus::Success
+                        && H::outputs() == StatefulOutputs::Accumulated
+                        && !scope.is_deterministic_replay()
+                    {
+                        if let Some(sample) = envelope
+                            .correlation_payload()
+                            .and_then(|origin| latency_since(origin.entry_time_ns))
+                        {
+                            ctx.instrumentation
+                                .record_latency(sample, WorkStatus::Success);
+                        }
                     }
                     ctx.instrumentation
                         .events_processed_total
@@ -724,12 +731,16 @@ pub(super) async fn dispatch_emitting<
                 ),
             });
 
-    let emit_result = process_with_instrumentation_no_count(&ctx.instrumentation, || async move {
+    let emit_result = {
+        let _processing = ctx
+            .heartbeat
+            .as_ref()
+            .map(|heartbeat| HeartbeatProcessingGuard::emission(heartbeat.state.clone()));
+        instrumentation.invocation_started();
         handler
             .emit_with_context(&mut *current_state, output_context)
             .inspect_err(|_| instrumentation.record_error(ErrorKind::Unknown))
-    })
-    .await;
+    };
 
     match emit_result {
         Ok(mut events) if !events.is_empty() => {
@@ -781,6 +792,7 @@ pub(super) async fn dispatch_emitting<
                     causal: publication::capture(),
                     event,
                     scope,
+                    held: None,
                 });
             }
 

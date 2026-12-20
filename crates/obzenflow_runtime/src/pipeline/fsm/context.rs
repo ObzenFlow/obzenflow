@@ -15,7 +15,7 @@ use obzenflow_core::id::{FlowId, StageKey, SystemId};
 use obzenflow_core::journal::Journal;
 use obzenflow_core::StageId;
 use obzenflow_fsm::FsmContext;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -171,6 +171,7 @@ pub(crate) struct PipelineContext {
     pub(crate) catch_up: Option<SinkCatchUp>,
     pub(crate) metrics_journals: Option<crate::metrics::builder::MetricsJournals>,
     pub(crate) metrics_exporter: Option<Arc<dyn obzenflow_core::metrics::MetricsSnapshotExporter>>,
+    pub(crate) journey_ends: BTreeSet<StageId>,
     pub(crate) stage_data_journals: Vec<(StageId, Arc<dyn Journal<ChainEvent>>)>,
     pub(crate) stage_error_journals: Vec<(StageId, Arc<dyn Journal<ChainEvent>>)>,
     pub(crate) observations: Arc<ObservationRegistry>,

@@ -9,7 +9,8 @@ pub mod typed;
 
 pub use traits::{EffectfulStatefulHandler, EffectfulStatefulHandlerAdapter};
 pub use traits::{
-    StatefulOutputContext, StatefulTerminationKind, TerminalValidation, UnifiedStatefulHandler,
+    StatefulOutputContext, StatefulOutputs, StatefulTerminationKind, TerminalValidation,
+    UnifiedStatefulHandler,
 };
 pub use typed::{
     StatefulEmission, TypedStatefulContribution, TypedStatefulDrainInvocation,

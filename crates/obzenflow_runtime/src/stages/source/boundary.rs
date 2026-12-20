@@ -17,7 +17,7 @@ use obzenflow_core::ChainEvent;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// One live source-poll future handed to the boundary.
 pub type SourcePollExecution<'a> = Pin<Box<dyn Future<Output = SourcePollReport> + Send + 'a>>;
@@ -49,11 +49,17 @@ pub struct SourcePollReport {
     /// boundary policy, output staging, and idle delay are excluded.
     pub poll_duration: Duration,
     pub retry_after: Option<Duration>,
+    pub held_since: Instant,
 }
 
 impl SourcePollReport {
-    pub(crate) fn from_erased(invocation: ErasedSourceInvocation, poll_duration: Duration) -> Self {
+    pub(crate) fn from_erased(
+        invocation: ErasedSourceInvocation,
+        poll_duration: Duration,
+        poll_started: Instant,
+    ) -> Self {
         let retry_after = invocation.retry_after();
+        let held_since = invocation.found_at().unwrap_or(poll_started);
         let result = match invocation.into_outcome() {
             ErasedSourceOutcome::Completed(ErasedSourceCompletion::Batch(events)) => {
                 SourcePollResult::Completed(SourcePollCompletion::Batch(events))
@@ -68,6 +74,7 @@ impl SourcePollReport {
             result,
             poll_duration,
             retry_after,
+            held_since,
         }
     }
 }

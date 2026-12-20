@@ -399,5 +399,8 @@ impl From<SourceRemaining> for ObservationRecord {
     }
 }
 pub use measurement_snapshots::{MetricsSnapshot, SliSnapshot};
-pub use runtime_observability::{MeasurementWindow, RuntimeObservability, TimingMeasurements};
+pub use runtime_observability::{
+    FlowLatency, LatencyPopulation, MeasurementWindow, RuntimeObservability, TimingMeasurements,
+    TimingPopulation,
+};
 pub use runtime_snapshot::{ExecutionProgress, RuntimeSnapshot};

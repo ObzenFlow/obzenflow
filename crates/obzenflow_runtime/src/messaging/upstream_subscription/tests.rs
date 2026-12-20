@@ -8,10 +8,13 @@ use super::{
     ReaderSelectionPolicy, RecordedOrder, SelectedFeedMetadata, SelectedFeedRole,
     StageInputPosition, UpstreamSubscription,
 };
+use crate::execution::{RuntimeExecution, RuntimeMode};
+use crate::metrics::instrumentation::StageInstrumentation;
 use crate::testing::causal_fixture::fact_descriptor;
 use async_trait::async_trait;
 use obzenflow_core::event::journal_event::JournalEvent;
 use obzenflow_core::event::journal_record::JournalRecord;
+use obzenflow_core::event::observability::ObservabilityContext;
 use obzenflow_core::event::payloads::effect_payload::{EffectFactOwner, EffectProvenance};
 use obzenflow_core::event::payloads::execution_payload::ExecutionPayload;
 use obzenflow_core::event::payloads::flow_control_payload::FlowControlPayload;
@@ -27,11 +30,13 @@ use obzenflow_core::journal::journal_owner::JournalOwner;
 use obzenflow_core::journal::reader::JournalReader;
 use obzenflow_core::journal::AppendOptions;
 use obzenflow_core::journal::Journal;
+use obzenflow_core::metrics::WorkStatus;
 use obzenflow_core::{EventId, EventType, ReaderGeneration, StageId, TransportContract, WriterId};
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 #[path = "pending_read_tests.rs"]
 mod pending_read;
@@ -127,6 +132,104 @@ async fn contract_owner_context_survives_fan_in_append_failure_and_retry() {
     }
     assert_eq!(observed.get(&0), Some(&(upstream_a.to_string(), SeqNo(1))));
     assert_eq!(observed.get(&1), Some(&(upstream_b.to_string(), SeqNo(2))));
+}
+
+fn measured_stage(stage: StageId) -> Arc<StageInstrumentation> {
+    let instrumentation = Arc::new(StageInstrumentation::new());
+    let execution = RuntimeExecution::new(RuntimeMode::Live, None);
+    instrumentation.bind_observations(obzenflow_core::FlowId::new(), stage.into(), &execution);
+    instrumentation.record_processing_time(Duration::from_millis(3), WorkStatus::Success);
+    instrumentation
+}
+
+async fn progress_reports(
+    readers: usize,
+    measured: impl FnOnce(StageId) -> Option<Arc<StageInstrumentation>>,
+) -> Vec<Option<ObservabilityContext>> {
+    let upstreams: Vec<_> = (0..readers)
+        .map(|_| {
+            let id = StageId::new();
+            (
+                id,
+                id.to_string(),
+                Arc::new(TestJournal::new(JournalOwner::stage(id))) as Arc<dyn Journal<ChainEvent>>,
+            )
+        })
+        .collect();
+    let owner = contract_flow_context(StageId::new());
+    let journal: Arc<dyn Journal<ChainEvent>> =
+        Arc::new(TestJournal::new(JournalOwner::stage(owner.stage_id)));
+    let measurements = measured(owner.stage_id);
+    let mut sub = UpstreamSubscription::new_with_names("consumer", &upstreams)
+        .await
+        .unwrap()
+        .with_contracts(ContractsWiring {
+            writer_id: WriterId::from(owner.stage_id),
+            contract_journal: journal.clone(),
+            config: ContractConfig::default(),
+            reader_stage: Some(owner.stage_id),
+            cycle_guard_config: None,
+        })
+        .with_contract_flow_context(owner);
+    if let Some(instrumentation) = measurements {
+        sub = sub.with_contract_measurements(instrumentation);
+    }
+    let mut progress: Vec<_> = upstreams
+        .iter()
+        .map(|(id, _, _)| {
+            let mut progress = ReaderProgress::new(*id);
+            progress.reader_seq = SeqNo(1);
+            progress
+        })
+        .collect();
+    assert!(matches!(
+        sub.check_contracts(&mut progress).await,
+        ContractStatus::ProgressEmitted
+    ));
+    journal
+        .read_causally_ordered()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|record| {
+            let (envelope, payload) = record.into_parts();
+            matches!(
+                payload,
+                ChainPayload::FlowControl(FlowControlPayload::ConsumptionProgress { .. })
+            )
+            .then_some(envelope.observability)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn check_two_readers_attaches_one_capture() {
+    let reports = progress_reports(2, |stage| Some(measured_stage(stage))).await;
+    let timed: Vec<bool> = reports
+        .into_iter()
+        .map(|packet| {
+            packet
+                .and_then(|packet| packet.runtime)
+                .is_some_and(|runtime| runtime.timing.is_some())
+        })
+        .collect();
+    assert_eq!(timed, [true, false]);
+}
+
+#[tokio::test]
+async fn live_progress_record_omits_processing_time() {
+    let reports = progress_reports(1, |stage| Some(measured_stage(stage))).await;
+    let packet = reports[0].clone().expect("the report carries a capture");
+    assert!(packet.processing_time.is_none());
+    let timing = packet.runtime.unwrap().timing.unwrap();
+    assert_eq!(timing.success.processing_time_count, 1);
+}
+
+#[tokio::test]
+async fn merge_progress_report_omits_capture() {
+    let reports = progress_reports(1, |_| None).await;
+    assert_eq!(reports.len(), 1);
+    assert!(reports[0].is_none());
 }
 
 #[tokio::test]
@@ -908,7 +1011,7 @@ async fn reader_idle_appends_nothing() {
     )));
 
     for _ in 0..4 {
-        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+        tokio::time::advance(Duration::from_secs(2)).await;
         let status = subscription.check_contracts(&mut reader_progress).await;
         assert!(matches!(status, ContractStatus::Healthy), "{status:?}");
     }

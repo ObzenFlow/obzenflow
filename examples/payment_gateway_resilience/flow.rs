@@ -25,9 +25,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::Duration;
 
-const SOURCE_RATE_LIMIT_EVENTS_PER_SECOND: f64 = 20.0;
 const SOURCE_RATE_LIMIT_BURST: f64 = 1.0;
-const AUTHORIZE_CALLS_PER_SECOND: f64 = 1.0;
 const AUTHORIZE_BREAKER_OPEN_FOR: Duration = Duration::from_secs(5);
 const AUTHORIZE_BREAKER_OPEN_FOR_MULTIPLIER: f64 = 2.0;
 const AUTHORIZE_BREAKER_MAX_OPEN_FOR: Duration = Duration::from_secs(20);
@@ -43,12 +41,24 @@ pub enum Processor {
     SlowAnswer,
 }
 
+/// The traffic of the order feeds, chosen by `traffic` in the config's `[app]`. With `steady`,
+/// each feed sends one order a second, and the warmup is longer.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Traffic {
+    #[default]
+    Rush,
+    Steady,
+}
+
 /// The `[app]` table of this example's obzenflow.toml.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PaymentSettings {
     processor: Processor,
     processor_calls: PathBuf,
+    #[serde(default)]
+    traffic: Traffic,
 }
 
 pub fn build_flow() -> FlowDefinition {
@@ -57,11 +67,16 @@ pub fn build_flow() -> FlowDefinition {
             Processor::Simulated => simulated_processor(&settings.processor_calls),
             Processor::SlowAnswer => slow_answer_processor(&settings.processor_calls),
         };
+        let (warmup_orders, orders_per_second, calls_per_second) = match settings.traffic {
+            Traffic::Rush => (8, 20.0, 1.0),
+            Traffic::Steady => (26, 1.0, 3.0),
+        };
         Ok(assemble_flow(
-            fixtures::scripted_web_orders(),
-            fixtures::scripted_store_orders(),
+            fixtures::scripted_web_orders(warmup_orders),
+            fixtures::scripted_store_orders(warmup_orders),
+            orders_per_second,
             Some(FIRST_RECOVERY_PAUSE),
-            AUTHORIZE_CALLS_PER_SECOND,
+            calls_per_second,
             PathBuf::from(DEMO_JOURNAL_ROOT),
             port,
         ))
@@ -71,6 +86,7 @@ pub fn build_flow() -> FlowDefinition {
 pub fn assemble_flow(
     scripted_web_orders: Vec<CustomerOrderPlaced>,
     scripted_store_orders: Vec<CustomerOrderPlaced>,
+    orders_per_second: f64,
     first_recovery_pause: Option<Duration>,
     authorize_calls_per_second: f64,
     journal_root: PathBuf,
@@ -113,11 +129,11 @@ pub fn assemble_flow(
 
             stages: {
                 web_orders = source!(CustomerOrderPlaced with {
-                    rate_limit(SOURCE_RATE_LIMIT_EVENTS_PER_SECOND)
+                    rate_limit(orders_per_second)
                         .burst_capacity(SOURCE_RATE_LIMIT_BURST)
                 } => web_orders_feed);
                 store_orders = source!(CustomerOrderPlaced with {
-                    rate_limit(SOURCE_RATE_LIMIT_EVENTS_PER_SECOND)
+                    rate_limit(orders_per_second)
                         .burst_capacity(SOURCE_RATE_LIMIT_BURST)
                 } => store_orders_feed);
 

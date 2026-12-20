@@ -5,14 +5,18 @@
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Instant;
 
 use obzenflow_core::event::payloads::flow_control_payload::FlowControlPayload;
 use obzenflow_core::event::{ChainEventFactory, ChainPayload};
 use obzenflow_core::ChainEvent;
 use obzenflow_fsm::StateVariant;
 
+use obzenflow_core::metrics::WorkStatus;
+
 use super::BoxError;
 use crate::messaging::{DeliveredRecord, PollResult, UpstreamSubscription};
+use crate::metrics::instrumentation::HeldInput;
 use crate::stages::common::supervision::backpressure_drain::{
     drain_one_pending, DrainOutcome, DrainRequest, PendingOutput,
 };
@@ -107,6 +111,8 @@ fn queue_row(
     ctx: &mut MergeResources,
     envelope: DeliveredRecord<ChainPayload>,
 ) -> Result<(), BoxError> {
+    ctx.instrumentation.invocation_started();
+    let held = HeldInput::new(Instant::now(), WorkStatus::Success);
     let upstream = subscription.last_delivered_upstream_stage();
     let scope = ctx.runtime_execution.dispatch_scope(
         ctx.stage_id,
@@ -129,6 +135,7 @@ fn queue_row(
             causal: crate::supervised_base::publication::capture(),
             event: output,
             scope,
+            held: Some(held),
         }]),
     });
     Ok(())
@@ -223,6 +230,13 @@ pub(super) async fn dispatch_reading(
                 .await?;
             } else if envelope.consumes_data_credit() {
                 queue_row(subscription, ctx, envelope)?;
+                let flushed = flush_pending_outputs(ctx).await?;
+                for _ in 0..flushed.data_outputs {
+                    subscription.track_output_event();
+                }
+                if flushed.backed_off {
+                    return Ok(EventLoopDirective::Continue);
+                }
             }
             contract_tick(subscription, contract_state, last_contract_check).await?;
             Ok(EventLoopDirective::Continue)

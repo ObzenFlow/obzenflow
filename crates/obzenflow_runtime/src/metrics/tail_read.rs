@@ -95,8 +95,12 @@ pub async fn read_stage_metrics_from_tail(
     for packet in observations.snapshot() {
         if let Some(runtime) = packet.runtime {
             metrics.merge_runtime_measurements(&runtime);
+            metrics.merge_populations(&runtime);
         }
     }
+    let processing_time_count = metrics.processing_time_count();
+    let processing_time_sum_nanos = metrics.processing_time_sum_nanos();
+    let timing_window = metrics.timing.as_ref().map(|timing| timing.window);
     metrics
         .latest_events_processed_total
         .map(|events| StageMetricsSnapshot {
@@ -106,14 +110,9 @@ pub async fn read_stage_metrics_from_tail(
             errors_total: metrics.latest_errors_total.unwrap_or(0),
             errors_by_kind: metrics.errors_by_kind,
             in_flight: metrics.last_in_flight,
-            recent_p50_ms: metrics.snapshot_p50_ms,
-            recent_p90_ms: metrics.snapshot_p90_ms,
-            recent_p95_ms: metrics.snapshot_p95_ms,
-            recent_p99_ms: metrics.snapshot_p99_ms,
-            recent_p999_ms: metrics.snapshot_p999_ms,
-            processing_time_count: metrics.processing_time_count,
-            processing_time_sum_nanos: metrics.processing_time_sum_nanos,
-            timing_window: metrics.timing_window,
+            processing_time_count,
+            processing_time_sum_nanos,
+            timing_window,
             event_loops_total: metrics.event_loops_total,
             event_loops_with_work_total: metrics.event_loops_with_work_total,
         })

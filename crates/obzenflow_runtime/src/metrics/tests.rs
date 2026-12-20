@@ -177,6 +177,7 @@ fn fact(stage: StageId, writer: WriterId, total: u64, gauge: u32) -> ChainEvent 
     });
     use obzenflow_core::event::observability::*;
     use obzenflow_core::event::provenance::{ExecutionAccounting, RuntimeProvenance};
+    use obzenflow_core::metrics::DurationBuckets;
     let mut packet = ObservabilityContext::new(CaptureStamp {
         capture_scope: CaptureScope {
             flow_id: "00000000000000000000000001".parse().unwrap(),
@@ -190,13 +191,16 @@ fn fact(stage: StageId, writer: WriterId, total: u64, gauge: u32) -> ChainEvent 
     packet.runtime = Some(RuntimeObservability {
         in_flight: Some(gauge),
         timing: Some(TimingMeasurements {
-            processing_time_count: total,
-            processing_time_sum_nanos: total * 10,
-            recent_p50_ms: Some(gauge.into()),
-            recent_p90_ms: Some(gauge.into()),
-            recent_p95_ms: Some(gauge.into()),
-            recent_p99_ms: Some(gauge.into()),
-            recent_p999_ms: Some(gauge.into()),
+            success: TimingPopulation {
+                processing_time_count: total,
+                processing_time_sum_nanos: total * 10,
+                processing_time_buckets: DurationBuckets::from_counts({
+                    let mut counts = [0; DurationBuckets::LEN];
+                    counts[0] = total;
+                    counts
+                }),
+            },
+            error: None,
             window: MeasurementWindow {
                 started_at_ms: 0,
                 ended_at_ms: total,

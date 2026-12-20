@@ -486,6 +486,7 @@ mod tests {
     use crate::metrics::instrumentation::StageInstrumentation;
     use obzenflow_core::event::observability::{MeasurementWindow, TimingMeasurements};
     use obzenflow_core::event::ChainEventFactory;
+    use obzenflow_core::metrics::WorkStatus;
     use obzenflow_core::{JournalRecord, JournalWriterId, ReaderGeneration, StageId};
     use std::sync::mpsc;
     use std::time::Duration;
@@ -895,13 +896,8 @@ mod tests {
         let mut timing = packet(scope, writer, 3, 0);
         timing.runtime.as_mut().unwrap().in_flight = None;
         timing.runtime.as_mut().unwrap().timing = Some(TimingMeasurements {
-            processing_time_count: 0,
-            processing_time_sum_nanos: 0,
-            recent_p50_ms: None,
-            recent_p90_ms: None,
-            recent_p95_ms: None,
-            recent_p99_ms: None,
-            recent_p999_ms: None,
+            success: Default::default(),
+            error: None,
             window: MeasurementWindow {
                 started_at_ms: 0,
                 ended_at_ms: 3,
@@ -1035,15 +1031,15 @@ mod tests {
         let execution = RuntimeExecution::new(RuntimeMode::Live, None);
         let instrumentation = Arc::new(StageInstrumentation::new());
         instrumentation.bind_observations(FlowId::new(), StageId::new().into(), &execution);
-        instrumentation.record_processing_time(Duration::ZERO);
+        instrumentation.record_processing_time(Duration::ZERO, WorkStatus::Success);
         let captured = instrumentation
             .capture_observability(CaptureReason::Record)
             .unwrap();
         let timing = captured.runtime.unwrap().timing.unwrap();
-        assert_eq!(timing.processing_time_count, 1);
-        assert_eq!(timing.processing_time_sum_nanos, 0);
-        assert_eq!(timing.recent_p50_ms, Some(0));
-        let held = instrumentation.processing_time_histogram.write().unwrap();
+        assert_eq!(timing.success.processing_time_count, 1);
+        assert_eq!(timing.success.processing_time_sum_nanos, 0);
+        assert_eq!(timing.success.processing_time_buckets.counts()[0], 1);
+        let held = instrumentation.processing_times.write().unwrap();
         let partial = instrumentation
             .capture_observability(CaptureReason::Periodic)
             .unwrap()
@@ -1059,7 +1055,7 @@ mod tests {
         let execution = RuntimeExecution::new(RuntimeMode::Replay, None);
         let instrumentation = Arc::new(StageInstrumentation::new());
         instrumentation.bind_observations(FlowId::new(), StageId::new().into(), &execution);
-        instrumentation.record_processing_time(Duration::from_millis(5));
+        instrumentation.record_processing_time(Duration::from_millis(5), WorkStatus::Success);
         assert!(instrumentation
             .capture_observability(CaptureReason::Final)
             .is_none());

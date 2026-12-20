@@ -3,10 +3,12 @@
 // https://obzenflow.dev
 
 use crate::messaging::PollResult;
+use crate::metrics::instrumentation::HeldInput;
 use crate::stages::common::handlers::UnifiedJoinHandler;
 use crate::stages::common::heartbeat::HeartbeatProcessingGuard;
 use crate::supervised_base::EventLoopDirective;
 use obzenflow_core::event::ChainPayload;
+use obzenflow_core::metrics::WorkStatus;
 use obzenflow_fsm::StateVariant;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -115,6 +117,7 @@ pub(super) async fn dispatch_hydrating<
                     common::observe_join_input(ctx, scope, delivery_snapshot.as_ref(), None)
                         .await?;
 
+                    ctx.instrumentation.invocation_started();
                     ctx.instrumentation
                         .in_flight_count
                         .fetch_add(1, Ordering::Relaxed);
@@ -136,17 +139,15 @@ pub(super) async fn dispatch_hydrating<
                     if let Some(state) = &heartbeat_state {
                         state.record_last_consumed(event_id);
                     }
-                    let duration = start.elapsed();
                     ctx.instrumentation
                         .in_flight_count
                         .fetch_sub(1, Ordering::Relaxed);
-
-                    ctx.instrumentation.record_processing_time(duration);
-                    if ctx.instrumentation.check_anomaly(duration) {
-                        ctx.instrumentation
-                            .anomalies_total
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
+                    let status = if result.is_ok() {
+                        WorkStatus::Success
+                    } else {
+                        WorkStatus::Error
+                    };
+                    HeldInput::new(start, status).release(&ctx.instrumentation);
                     ctx.instrumentation
                         .events_processed_total
                         .fetch_add(1, Ordering::Relaxed);
@@ -175,7 +176,7 @@ pub(super) async fn dispatch_hydrating<
                             ctx.events_since_last_heartbeat =
                                 ctx.events_since_last_heartbeat.saturating_add(1);
                             if let Err(e) =
-                                common::emit_join_heartbeat_if_due(ctx, ctx.stage_id).await
+                                common::emit_join_heartbeat_if_due(ctx, ctx.stage_id, false).await
                             {
                                 tracing::warn!(
                                     stage_name = %ctx.stage_name,

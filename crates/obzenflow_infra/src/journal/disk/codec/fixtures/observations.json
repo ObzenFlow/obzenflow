@@ -135,15 +135,86 @@
         "event_loops_total": 18446744073709551615,
         "event_loops_with_work_total": 0,
         "timing": {
-          "processing_time_count": 18446744073709551615,
-          "processing_time_sum_nanos": 18446744073709551615,
-          "recent_p50_ms": 0,
-          "recent_p90_ms": null,
-          "recent_p95_ms": 1,
-          "recent_p99_ms": 18446744073709551615,
-          "recent_p999_ms": 18446744073709551615,
+          "success": {
+            "processing_time_count": 18446744073709551615,
+            "processing_time_sum_nanos": 18446744073709551615,
+            "processing_time_buckets": [
+              0,
+              1,
+              127,
+              128,
+              18446744073709551615,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              18446744073709551615
+            ]
+          },
+          "error": {
+            "processing_time_count": 1,
+            "processing_time_sum_nanos": 0,
+            "processing_time_buckets": [
+              1,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ]
+          },
           "window": {
             "started_at_ms": 0,
+            "ended_at_ms": 18446744073709551615
+          }
+        },
+        "latency": {
+          "success": {
+            "flow_latency_count": 18446744073709551615,
+            "flow_latency_sum_nanos": 1001,
+            "flow_latency_buckets": [
+              18446744073709551615,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              1000,
+              1001
+            ]
+          },
+          "window": {
+            "started_at_ms": 18446744073709551615,
             "ended_at_ms": 18446744073709551615
           }
         }

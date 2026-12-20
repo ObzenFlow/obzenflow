@@ -10,8 +10,10 @@
 
 use obzenflow_core::event::chain_event::ChainPayload;
 use obzenflow_core::event::context::StageType;
+use obzenflow_core::event::observability::{
+    FlowLatency, MeasurementWindow, RuntimeObservability, TimingMeasurements,
+};
 use obzenflow_core::event::observability::{HttpPullMeasurements, HttpSurfaceRouteMetricsSnapshot};
-use obzenflow_core::event::observability::{MeasurementWindow, RuntimeObservability};
 use obzenflow_core::event::payloads::execution_payload::{
     CircuitBreakerFact, CircuitState, ExecutionPayload, RateLimiterFact,
 };
@@ -21,7 +23,7 @@ use obzenflow_core::event::{SystemPayload, WriterId};
 use obzenflow_core::id::{FlowId, StageId, SystemId};
 use obzenflow_core::metrics::{
     BoundaryMetricsView, ContractMetricEdgeKey, ContractMetricsSnapshot, ControlSurface,
-    ControlUnit, ControlUnitOwner, Percentile, StageMetadata,
+    ControlUnit, ControlUnitOwner, HistogramSnapshot, StageMetadata, WorkStatus,
 };
 use obzenflow_core::time::MetricsDuration;
 use obzenflow_core::web::HttpMethod;
@@ -30,7 +32,7 @@ use obzenflow_fsm::{
     fsm, EventVariant, FsmAction, FsmContext, StateMachine, StateVariant, Transition,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -290,16 +292,8 @@ pub struct StageMetrics {
     pub latest_errors_total: Option<u64>,
     pub event_loops_total: Option<u64>,
     pub event_loops_with_work_total: Option<u64>,
-    // Wide-event snapshot percentiles (Phase 6) - pre-computed by stage, in milliseconds
-    pub snapshot_p50_ms: Option<u64>,
-    pub snapshot_p90_ms: Option<u64>,
-    pub snapshot_p95_ms: Option<u64>,
-    pub snapshot_p99_ms: Option<u64>,
-    pub snapshot_p999_ms: Option<u64>,
-    // Actual sum of processing times (nanoseconds) - never reconstructed from percentiles
-    pub processing_time_sum_nanos: Option<u64>,
-    pub processing_time_count: Option<u64>,
-    pub timing_window: Option<MeasurementWindow>,
+    pub timing: Option<TimingMeasurements>,
+    pub latency: Option<FlowLatency>,
     // Stage-specific timing for accurate rate calculation
     pub first_event_time: Option<std::time::Instant>,
     pub last_event_time: Option<std::time::Instant>,
@@ -319,18 +313,51 @@ impl StageMetrics {
         if let Some(event_loops_with_work_total) = runtime.event_loops_with_work_total {
             self.event_loops_with_work_total = Some(event_loops_with_work_total);
         }
-        if let Some(timing) = &runtime.timing {
-            if timing.is_valid() {
-                self.processing_time_count = Some(timing.processing_time_count);
-                self.processing_time_sum_nanos = Some(timing.processing_time_sum_nanos);
-                self.timing_window = Some(timing.window);
-                self.snapshot_p50_ms = timing.recent_p50_ms;
-                self.snapshot_p90_ms = timing.recent_p90_ms;
-                self.snapshot_p95_ms = timing.recent_p95_ms;
-                self.snapshot_p99_ms = timing.recent_p99_ms;
-                self.snapshot_p999_ms = timing.recent_p999_ms;
-            }
+    }
+
+    pub(super) fn merge_populations(&mut self, runtime: &RuntimeObservability) {
+        if let Some(timing) = runtime.timing.as_ref().filter(|timing| timing.is_valid()) {
+            self.timing = Some(timing.clone());
         }
+        if let Some(latency) = runtime
+            .latency
+            .as_ref()
+            .filter(|latency| latency.is_valid())
+        {
+            self.latency = Some(latency.clone());
+        }
+    }
+
+    pub(super) fn seed_populations(&mut self, window: MeasurementWindow, ends_journeys: bool) {
+        self.timing = Some(TimingMeasurements {
+            success: Default::default(),
+            error: None,
+            window,
+        });
+        self.latency = ends_journeys.then_some(FlowLatency {
+            success: Default::default(),
+            error: None,
+            window,
+        });
+    }
+
+    pub(super) fn processing_time_count(&self) -> Option<u64> {
+        self.timing.as_ref().map(|timing| {
+            timing
+                .success
+                .processing_time_count
+                .saturating_add(timing.error.map_or(0, |error| error.processing_time_count))
+        })
+    }
+
+    pub(super) fn processing_time_sum_nanos(&self) -> Option<u64> {
+        self.timing.as_ref().map(|timing| {
+            timing.success.processing_time_sum_nanos.saturating_add(
+                timing
+                    .error
+                    .map_or(0, |error| error.processing_time_sum_nanos),
+            )
+        })
     }
 
     /// Merge protected accounting with cumulative maxima so repeated evidence,
@@ -676,39 +703,39 @@ impl MetricsAggregatorResources {
                     .insert(*stage_id, metrics.errors_by_kind.clone());
             }
 
-            // Add processing time histogram reconstructed from runtime_context percentiles.
-            if let (Some(count), Some(sum_nanos)) = (
-                metrics.processing_time_count,
-                metrics.processing_time_sum_nanos,
-            ) {
-                let mut percentiles = std::collections::HashMap::new();
-                if let Some(p50) = metrics.snapshot_p50_ms {
-                    percentiles.insert(Percentile::P50, (p50 * 1_000_000) as f64);
+            if let Some(timing) = &metrics.timing {
+                for (status, population) in [
+                    (WorkStatus::Success, Some(timing.success)),
+                    (WorkStatus::Error, timing.error),
+                ] {
+                    if let Some(population) = population {
+                        snapshot.processing_times.insert(
+                            (*stage_id, status),
+                            HistogramSnapshot::counted(
+                                population.processing_time_count,
+                                population.processing_time_sum_nanos,
+                                &population.processing_time_buckets,
+                            ),
+                        );
+                    }
                 }
-                if let Some(p90) = metrics.snapshot_p90_ms {
-                    percentiles.insert(Percentile::P90, (p90 * 1_000_000) as f64);
+            }
+            if let Some(latency) = &metrics.latency {
+                for (status, population) in [
+                    (WorkStatus::Success, Some(latency.success)),
+                    (WorkStatus::Error, latency.error),
+                ] {
+                    if let Some(population) = population {
+                        snapshot.flow_latency_seconds.insert(
+                            (*stage_id, status),
+                            HistogramSnapshot::counted(
+                                population.flow_latency_count,
+                                population.flow_latency_sum_nanos,
+                                &population.flow_latency_buckets,
+                            ),
+                        );
+                    }
                 }
-                if let Some(p95) = metrics.snapshot_p95_ms {
-                    percentiles.insert(Percentile::P95, (p95 * 1_000_000) as f64);
-                }
-                if let Some(p99) = metrics.snapshot_p99_ms {
-                    percentiles.insert(Percentile::P99, (p99 * 1_000_000) as f64);
-                }
-                if let Some(p999) = metrics.snapshot_p999_ms {
-                    percentiles.insert(Percentile::P999, (p999 * 1_000_000) as f64);
-                }
-
-                // Use actual sum - never reconstructed from percentiles (FLOWIP-059a-3)
-
-                let hist_snapshot = obzenflow_core::metrics::HistogramSnapshot {
-                    count,
-                    sum: sum_nanos as f64,
-                    min: (metrics.snapshot_p50_ms.unwrap_or(0) * 1_000_000) as f64,
-                    max: (metrics.snapshot_p999_ms.unwrap_or(0) * 1_000_000) as f64,
-                    percentiles,
-                };
-
-                snapshot.processing_times.insert(*stage_id, hist_snapshot);
             }
 
             // Add runtime context metrics if available (FLOWIP-056c)
@@ -944,6 +971,24 @@ impl MetricsAggregatorResources {
 }
 
 impl MetricsStore {
+    pub(crate) fn seed_populations(
+        &mut self,
+        stages: impl IntoIterator<Item = StageId>,
+        journey_ends: &BTreeSet<StageId>,
+    ) {
+        let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+        let window = MeasurementWindow {
+            started_at_ms: now_ms,
+            ended_at_ms: now_ms,
+        };
+        for stage in stages {
+            self.stage_metrics
+                .entry(stage)
+                .or_default()
+                .seed_populations(window, journey_ends.contains(&stage));
+        }
+    }
+
     pub(crate) fn seed_control_units(&mut self, units: super::control_fold::SeededUnits) {
         self.control.seed(units);
     }
@@ -1108,10 +1153,11 @@ impl MetricsStore {
                 continue;
             };
             if let Some(runtime) = &packet.runtime {
-                self.stage_metrics
-                    .entry(stage_id)
-                    .or_default()
-                    .merge_runtime_measurements(runtime);
+                let metrics = self.stage_metrics.entry(stage_id).or_default();
+                metrics.merge_runtime_measurements(runtime);
+                if active_scope == Some(packet.capture.capture_scope) {
+                    metrics.merge_populations(runtime);
+                }
             }
             let stage_name = stage_metadata
                 .get(&stage_id)
@@ -1782,7 +1828,7 @@ fn metrics_cancelled<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use obzenflow_core::event::observability::CaptureScope;
+    use obzenflow_core::event::observability::{CaptureScope, ObservabilityContext};
     use obzenflow_core::FlowId;
 
     use async_trait::async_trait;
@@ -1792,7 +1838,7 @@ mod tests {
     use obzenflow_core::journal::journal_error::JournalError;
     use obzenflow_core::journal::journal_owner::JournalOwner;
     use obzenflow_core::journal::reader::JournalReader;
-    use obzenflow_core::metrics::StageMetadata;
+    use obzenflow_core::metrics::{DurationBuckets, StageMetadata};
     use obzenflow_core::JournalRecord;
     use std::marker::PhantomData;
 
@@ -1844,9 +1890,10 @@ mod tests {
     #[test]
     fn retained_timing_population_is_independent_of_accounting_and_empty_replaces_it() {
         use obzenflow_core::event::observability::{
-            MeasurementWindow, RuntimeObservability, TimingMeasurements,
+            MeasurementWindow, RuntimeObservability, TimingMeasurements, TimingPopulation,
         };
         use obzenflow_core::event::provenance::RuntimeProvenance;
+        use obzenflow_core::time::MetricsDuration;
         let mut metrics = StageMetrics::default();
         let mut facts = RuntimeProvenance::default();
         facts.accounting.events_processed_total = 1000;
@@ -1854,53 +1901,230 @@ mod tests {
         metrics.merge_runtime_context(&facts);
         assert_eq!(metrics.latest_events_processed_total, Some(1000));
         assert_eq!(metrics.latest_errors_total, Some(10));
-        assert!(metrics.last_in_flight.is_none() && metrics.snapshot_p50_ms.is_none());
+        assert!(metrics.last_in_flight.is_none() && metrics.timing.is_none());
 
+        let mut served = TimingPopulation::default();
+        served.record(MetricsDuration::from_millis(4));
+        served.record(MetricsDuration::from_millis(4));
+        let mut failed = TimingPopulation::default();
+        failed.record(MetricsDuration::from_millis(1));
         let mut timing = TimingMeasurements {
-            processing_time_count: 2,
-            processing_time_sum_nanos: 8_000_000,
-            recent_p50_ms: Some(4),
-            recent_p90_ms: Some(4),
-            recent_p95_ms: Some(4),
-            recent_p99_ms: Some(4),
-            recent_p999_ms: Some(4),
+            success: served,
+            error: Some(failed),
             window: MeasurementWindow {
                 started_at_ms: 10,
                 ended_at_ms: 20,
             },
         };
-        metrics.merge_runtime_measurements(&RuntimeObservability {
+        let measured = |timing: &TimingMeasurements| RuntimeObservability {
             timing: Some(timing.clone()),
             ..Default::default()
-        });
+        };
+        metrics.merge_runtime_measurements(&measured(&timing));
+        metrics.merge_populations(&measured(&timing));
         facts.accounting.events_processed_total = 2000;
         metrics.merge_runtime_context(&facts);
-        metrics.merge_runtime_measurements(&RuntimeObservability {
+        let in_flight = RuntimeObservability {
             in_flight: Some(0),
             ..Default::default()
-        });
+        };
+        metrics.merge_runtime_measurements(&in_flight);
+        metrics.merge_populations(&in_flight);
         assert_eq!(metrics.latest_events_processed_total, Some(2000));
-        assert_eq!(metrics.processing_time_count, Some(2));
-        assert_eq!(metrics.processing_time_sum_nanos, Some(8_000_000));
-        assert_eq!(metrics.snapshot_p50_ms, Some(4));
+        assert_eq!(metrics.processing_time_count(), Some(3));
+        assert_eq!(metrics.processing_time_sum_nanos(), Some(9_000_000));
         assert_eq!(metrics.last_in_flight, Some(0));
 
-        timing.processing_time_count = 0;
-        timing.processing_time_sum_nanos = 0;
-        timing.recent_p50_ms = None;
-        timing.recent_p90_ms = None;
-        timing.recent_p95_ms = None;
-        timing.recent_p99_ms = None;
-        timing.recent_p999_ms = None;
+        timing.success = TimingPopulation::default();
+        timing.error = None;
         timing.window.ended_at_ms = 30;
-        metrics.merge_runtime_measurements(&RuntimeObservability {
-            timing: Some(timing),
-            ..Default::default()
-        });
-        assert_eq!(metrics.processing_time_count, Some(0));
-        assert!(metrics.snapshot_p50_ms.is_none() && metrics.snapshot_p999_ms.is_none());
+        metrics.merge_populations(&measured(&timing));
+        assert_eq!(metrics.processing_time_count(), Some(0));
+        assert!(metrics.timing.as_ref().unwrap().error.is_none());
         assert_eq!(metrics.last_in_flight, Some(0));
-        assert_eq!(metrics.timing_window.unwrap().ended_at_ms, 30);
+        assert_eq!(metrics.timing.as_ref().unwrap().window.ended_at_ms, 30);
+    }
+
+    fn population_capture(
+        stage_id: StageId,
+        scope: CaptureScope,
+        seq: u64,
+        runtime: RuntimeObservability,
+    ) -> ObservabilityContext {
+        use obzenflow_core::event::observability::*;
+        let mut packet = ObservabilityContext::new(CaptureStamp {
+            capture_scope: scope,
+            observer: stage_id.into(),
+            capture_seq: CaptureSeq(seq),
+            capture_reason: CaptureReason::Record,
+            observed_at_ms: seq,
+        });
+        packet.runtime = Some(runtime);
+        packet
+    }
+
+    fn timing_of(durations: &[u64], failed: &[u64]) -> RuntimeObservability {
+        use obzenflow_core::event::observability::{
+            MeasurementWindow, TimingMeasurements, TimingPopulation,
+        };
+        let population = |durations: &[u64]| {
+            let mut population = TimingPopulation::default();
+            for millis in durations {
+                population.record(MetricsDuration::from_millis(*millis));
+            }
+            population
+        };
+        RuntimeObservability {
+            timing: Some(TimingMeasurements {
+                success: population(durations),
+                error: (!failed.is_empty()).then(|| population(failed)),
+                window: MeasurementWindow {
+                    started_at_ms: 0,
+                    ended_at_ms: 10,
+                },
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn latency_of(samples: &[u64], failed: &[u64]) -> RuntimeObservability {
+        use obzenflow_core::event::observability::{
+            FlowLatency, LatencyPopulation, MeasurementWindow,
+        };
+        let population = |samples: &[u64]| {
+            let mut population = LatencyPopulation::default();
+            for millis in samples {
+                population.record(MetricsDuration::from_millis(*millis));
+            }
+            population
+        };
+        RuntimeObservability {
+            latency: Some(FlowLatency {
+                success: population(samples),
+                error: (!failed.is_empty()).then(|| population(failed)),
+                window: MeasurementWindow {
+                    started_at_ms: 0,
+                    ended_at_ms: 10,
+                },
+            }),
+            ..Default::default()
+        }
+    }
+
+    use obzenflow_core::event::observability::ObservationSink as _;
+
+    fn active_store() -> (MetricsStore, StageId, CaptureScope) {
+        let stage_id = StageId::new();
+        let store = MetricsStore::default();
+        let scope = CaptureScope {
+            flow_id: FlowId::new(),
+            resume_generation: obzenflow_core::ReaderGeneration(1),
+        };
+        store.observations.activate_scope(scope);
+        (store, stage_id, scope)
+    }
+
+    #[test]
+    fn timing_fold_newest_capture_returns_buckets() {
+        let (mut store, stage_id, scope) = active_store();
+        store.seed_populations([stage_id], &BTreeSet::new());
+        store.observations.offer(population_capture(
+            stage_id,
+            scope,
+            2,
+            timing_of(&[3, 40], &[]),
+        ));
+        store
+            .observations
+            .offer(population_capture(stage_id, scope, 1, timing_of(&[3], &[])));
+        store.refresh_measurements(&HashMap::new());
+        let timing = store.stage_metrics[&stage_id].timing.clone().unwrap();
+        assert_eq!(timing.success.processing_time_count, 2);
+        let mut expected = [0u64; DurationBuckets::LEN];
+        expected[3] = 1;
+        expected[6] = 1;
+        assert_eq!(timing.success.processing_time_buckets.counts(), &expected);
+    }
+
+    #[test]
+    fn duration_fold_earlier_scope_ignored() {
+        let (mut store, stage_id, scope) = active_store();
+        let mut journey_ends = BTreeSet::new();
+        journey_ends.insert(stage_id);
+        store.seed_populations([stage_id], &journey_ends);
+        let earlier = CaptureScope {
+            resume_generation: obzenflow_core::ReaderGeneration(0),
+            ..scope
+        };
+        let mut recorded = timing_of(&[3, 4, 5], &[9]);
+        recorded.latency = latency_of(&[61_000], &[]).latency;
+        store
+            .observations
+            .latest()
+            .offer_recorded(&population_capture(stage_id, earlier, 9, recorded));
+        store.refresh_measurements(&HashMap::new());
+        let metrics = &store.stage_metrics[&stage_id];
+        assert_eq!(metrics.processing_time_count(), Some(0));
+        assert_eq!(
+            metrics.latency.as_ref().unwrap().success.flow_latency_count,
+            0
+        );
+    }
+
+    #[test]
+    fn timing_fold_absent_error_returns_none() {
+        let (mut store, stage_id, scope) = active_store();
+        store.observations.offer(population_capture(
+            stage_id,
+            scope,
+            1,
+            timing_of(&[3], &[8]),
+        ));
+        store.refresh_measurements(&HashMap::new());
+        assert!(store.stage_metrics[&stage_id]
+            .timing
+            .as_ref()
+            .unwrap()
+            .error
+            .is_some());
+        store.observations.offer(population_capture(
+            stage_id,
+            scope,
+            2,
+            timing_of(&[3, 4], &[]),
+        ));
+        store.refresh_measurements(&HashMap::new());
+        let timing = store.stage_metrics[&stage_id].timing.clone().unwrap();
+        assert!(timing.error.is_none());
+        assert_eq!(timing.success.processing_time_count, 2);
+    }
+
+    #[test]
+    fn latency_fold_absent_error_returns_none() {
+        let (mut store, stage_id, scope) = active_store();
+        store.observations.offer(population_capture(
+            stage_id,
+            scope,
+            1,
+            latency_of(&[3], &[8]),
+        ));
+        store.refresh_measurements(&HashMap::new());
+        assert!(store.stage_metrics[&stage_id]
+            .latency
+            .as_ref()
+            .unwrap()
+            .error
+            .is_some());
+        store.observations.offer(population_capture(
+            stage_id,
+            scope,
+            2,
+            latency_of(&[3, 4], &[]),
+        ));
+        store.refresh_measurements(&HashMap::new());
+        let latency = store.stage_metrics[&stage_id].latency.clone().unwrap();
+        assert!(latency.error.is_none());
+        assert_eq!(latency.success.flow_latency_count, 2);
     }
 
     #[test]

@@ -5,11 +5,14 @@
 use super::finite::fsm::tests::TestJournal;
 use super::*;
 use crate::effects::{EffectDeclaration, EffectPortRegistry};
+use crate::events::{source_channel, Events};
 use crate::id_conversions::StageIdExt;
 use crate::queries::FiniteRead;
 use crate::stages::common::handlers::source::prepared::{AdmitSource, AdmittedSource};
 use crate::stages::common::handlers::source::SourceRead;
-use crate::stages::common::handlers::UnifiedAsyncFiniteSourceHandler;
+use crate::stages::common::handlers::{
+    UnifiedAsyncFiniteSourceHandler, UnifiedAsyncInfiniteSourceHandler,
+};
 use crate::stages::resources_builder::{StageResources, StageResourcesBuilder};
 use crate::supervised_base::{SupervisorBuilder, SupervisorHandle};
 use crate::systems::Port;
@@ -32,6 +35,7 @@ use obzenflow_core::journal::factory::CurrentRunLocator;
 use obzenflow_core::journal::reader::JournalReader;
 use obzenflow_core::journal::{journal_owner::JournalOwner, Journal};
 use obzenflow_core::journal::{ArchiveStatus, StatusDerivation};
+use obzenflow_core::time::MetricsDuration;
 use obzenflow_core::{ChainEvent, EventId, FlowId, StageId, SystemId, TypedPayload};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -1475,7 +1479,7 @@ impl crate::events::IngressDecoder for RowIngress {
 }
 
 #[derive(Clone)]
-struct ChannelRows(crate::systems::Port<dyn crate::events::Events>);
+struct ChannelRows(Port<dyn Events>);
 
 #[async_trait]
 impl TypedAsyncInfiniteSourceHandler for ChannelRows {
@@ -1492,11 +1496,9 @@ impl TypedAsyncInfiniteSourceHandler for ChannelRows {
 
 #[tokio::test(start_paused = true)]
 async fn held_member_past_deadline_commits_once() {
-    let (sender, receiver) = crate::events::source_channel::<Row>(1);
-    let (source, ports, declarations) = admitted::<
-        dyn crate::stages::common::handlers::UnifiedAsyncInfiniteSourceHandler,
-        _,
-    >(ChannelRows(crate::systems::Port::to(receiver)));
+    let (sender, receiver) = source_channel::<Row>(1);
+    let (source, ports, declarations) =
+        admitted::<dyn UnifiedAsyncInfiniteSourceHandler, _>(ChannelRows(Port::to(receiver)));
     let (stage, mut resources, _) = resources_with_ports(ports, declarations).await;
     let journal = Arc::new(TestJournal::<ChainEvent>::new(JournalOwner::stage(stage)));
     let (writing, release) = journal.block_matching_append(|event| {
@@ -1542,6 +1544,60 @@ async fn held_member_past_deadline_commits_once() {
         .count();
     assert_eq!(members, 1, "the held member commits once");
     assert_eq!(facts(&rows), 1, "the held member advances to its record");
+}
+
+#[tokio::test]
+async fn push_source_wait_counts_no_duration() {
+    let wait = Duration::from_millis(300);
+    let (sender, receiver) = source_channel::<Row>(1);
+    let (source, ports, declarations) =
+        admitted::<dyn UnifiedAsyncInfiniteSourceHandler, _>(ChannelRows(Port::to(receiver)));
+    let (stage, resources, journals) = resources_with_ports(ports, declarations).await;
+    let config = infinite::InfiniteSourceConfig::new(stage, "input", "lifecycle");
+    let handle = infinite::AsyncInfiniteSourceBuilder::new(source, config, resources)
+        .build()
+        .await
+        .unwrap();
+    for event in [
+        infinite::InfiniteSourceEvent::Initialize,
+        infinite::InfiniteSourceEvent::Ready,
+        infinite::InfiniteSourceEvent::Start,
+    ] {
+        handle.send_event(event).await.unwrap();
+    }
+    tokio::time::sleep(wait).await;
+    sender.send(Row).await.expect("the channel has space");
+    let fact = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let rows = journals.data.read_all_unordered().await.unwrap();
+            if let Some(fact) = rows
+                .into_iter()
+                .find(|row| matches!(row.payload, ChainPayload::Fact(_)))
+            {
+                break fact;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the pushed event publishes its record");
+    handle
+        .send_event(infinite::InfiniteSourceEvent::BeginDrain)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), handle.wait_for_completion())
+        .await
+        .expect("source terminates")
+        .expect("source completes");
+
+    let packet = fact.envelope.observability.clone().expect("a capture");
+    let duration = packet.processing_time.expect("the record ends its poll");
+    assert!(
+        duration < MetricsDuration::from_millis(250),
+        "the wait for the event counts in the duration: {duration:?}"
+    );
+    let timing = packet.runtime.unwrap().timing.unwrap();
+    assert_eq!(timing.success.processing_time_count, 1);
 }
 
 mod channel_lifecycle {

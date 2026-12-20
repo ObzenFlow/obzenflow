@@ -66,7 +66,7 @@ posted = join!(catalog accounts: Account, Transaction -> Posted => post);
 The catalog clause declares the reference binding and type; tuples create the
 edges. Multiple stream tuples share one catalog edge. Duplicate tuples, plain
 inputs, swapped roles, and unknown bindings fail before journals are created.
-Composite outputs resolve against their role types. A composite input port
+Composite outputs resolve against their role types. A composite input
 cannot belong to a join; internal composite joins use
 `CompositeBuildContext::join`.
 
