@@ -3,7 +3,6 @@
 // https://obzenflow.dev
 
 use async_trait::async_trait;
-use obzenflow_core::event::observability::{ObservationRecord, ObservationSource};
 use obzenflow_core::event::payloads::execution_payload::ExecutionPayload;
 use obzenflow_core::event::{ChainEvent, ChainPayload, EdgeLivenessState};
 use obzenflow_core::journal::Journal;
@@ -87,11 +86,11 @@ async fn liveness_slow_but_healthy_completes_and_emits_liveness_transitions() {
     type StageJournals = Vec<Arc<dyn Journal<ChainEvent>>>;
     let stage_journals_slot: Arc<Mutex<Option<StageJournals>>> = Arc::new(Mutex::new(None));
     let stage_journals_slot_hook = stage_journals_slot.clone();
-    let observations: Arc<Mutex<Option<Arc<dyn ObservationSource>>>> = Arc::new(Mutex::new(None));
-    let observations_hook = observations.clone();
+    let mut liveness = liveness_observations::LivenessTrace::default();
+    let liveness_source = liveness.source.clone();
 
     let hook = Box::new(move |handle: &Arc<FlowHandle>| {
-        *observations_hook.lock().unwrap() = Some(handle.observations());
+        *liveness_source.lock().unwrap() = handle.liveness_snapshots();
         let stage_journals = handle
             .stage_journals()
             .into_iter()
@@ -136,19 +135,8 @@ async fn liveness_slow_but_healthy_completes_and_emits_liveness_transitions() {
     });
 
     let mut result = None;
-    let mut saw_suspect = false;
-    let mut saw_recovered = false;
     for _ in 0..240 {
-        if let Some(source) = observations.lock().unwrap().as_ref() {
-            for packet in source.snapshot() {
-                for record in packet.records {
-                    if let ObservationRecord::EdgeLiveness { state, .. } = record {
-                        saw_suspect |= state == EdgeLivenessState::Suspect;
-                        saw_recovered |= state == EdgeLivenessState::Recovered;
-                    }
-                }
-            }
-        }
+        liveness.capture();
         match run_task.poll() {
             Poll::Ready(res) => {
                 result = Some(res);
@@ -205,11 +193,16 @@ async fn liveness_slow_but_healthy_completes_and_emits_liveness_transitions() {
     );
 
     assert!(
-        saw_suspect,
-        "expected at least one EdgeLiveness Suspect transition during slow handler call"
+        liveness
+            .states
+            .iter()
+            .any(|(_, _, state)| *state == EdgeLivenessState::Suspect),
+        "expected at least one suspect edge during slow handler call"
     );
     assert!(
-        saw_recovered,
-        "expected EdgeLiveness Recovered after the handler returned and progress resumed"
+        !liveness.readers_healthy_again().is_empty(),
+        "expected an edge to show healthy again after the handler returned and progress resumed"
     );
 }
+
+use crate::liveness_observations;

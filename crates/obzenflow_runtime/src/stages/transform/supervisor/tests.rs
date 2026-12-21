@@ -179,8 +179,6 @@ async fn build_cycle_entry_harness<
         pending_outputs: std::collections::VecDeque::new(),
         pending_parent: None,
         pending_ack_upstream: None,
-        backpressure_pulse:
-            crate::stages::common::backpressure_activity_pulse::BackpressureActivityPulse::new(),
         backpressure_stall: Default::default(),
         backpressure_registry: std::sync::Arc::new(registry.clone()),
         cycle_guard_config: Some(cycle_guard_config),
@@ -629,8 +627,6 @@ async fn build_transform_harness_with<
         pending_outputs: std::collections::VecDeque::new(),
         pending_parent: None,
         pending_ack_upstream: None,
-        backpressure_pulse:
-            crate::stages::common::backpressure_activity_pulse::BackpressureActivityPulse::new(),
         backpressure_stall: Default::default(),
         backpressure_registry: std::sync::Arc::new(registry.clone()),
         cycle_guard_config: None,
@@ -1157,6 +1153,7 @@ impl crate::effects::EffectBoundary for AdmitAllSinkBoundary {
 async fn hold_sink_harness(
     calls: &Arc<std::sync::atomic::AtomicUsize>,
     history: Option<Arc<crate::effects::EffectHistory>>,
+    heartbeat: Option<Arc<crate::stages::common::heartbeat::HeartbeatState>>,
 ) -> TransformHarness<
     impl crate::stages::common::handlers::UnifiedTransformHandler + Clone + std::fmt::Debug + 'static,
 > {
@@ -1192,6 +1189,23 @@ async fn hold_sink_harness(
                 );
             }
             resources.effect_history = history;
+            resources.heartbeat = heartbeat.map(|state| {
+                crate::stages::common::heartbeat::spawn_heartbeat(
+                    resources.stage_id,
+                    resources.stage_name.clone(),
+                    Arc::new(crate::metrics::instrumentation::StageInstrumentation::new()),
+                    crate::stages::common::heartbeat::new_liveness_snapshots(),
+                    state,
+                    crate::stages::common::heartbeat::HeartbeatConfig {
+                        enabled: false,
+                        ..crate::stages::common::heartbeat::HeartbeatConfig::default()
+                    },
+                    crate::execution::RuntimeExecution::new(
+                        crate::execution::RuntimeMode::Live,
+                        None,
+                    ),
+                )
+            });
         },
     )
     .await
@@ -1242,28 +1256,13 @@ async fn effect_records_in(
 }
 
 #[tokio::test]
-async fn sink_group_delivery_counts_processing() {
-    use crate::stages::common::heartbeat::{
-        new_liveness_snapshots, spawn_heartbeat, HeartbeatConfig, HeartbeatState,
-    };
+async fn sink_group_delivery_counts_calling() {
+    use crate::stages::common::heartbeat::HeartbeatState;
     use obzenflow_core::event::observability::StageActivityKind;
     let recorded_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let state = HeartbeatState::new(Vec::new());
     let (mut supervisor, mut ctx, registry, s, _t, _k, upstream_journal, _data_journal) =
-        hold_sink_harness(&recorded_calls, None).await;
-    let state = HeartbeatState::new(vec![s]);
-    let resources = ctx.resources_mut().unwrap();
-    resources.heartbeat = Some(spawn_heartbeat(
-        resources.stage_id,
-        resources.stage_name.clone(),
-        Arc::new(crate::metrics::instrumentation::StageInstrumentation::new()),
-        new_liveness_snapshots(),
-        state.clone(),
-        HeartbeatConfig {
-            enabled: false,
-            ..HeartbeatConfig::default()
-        },
-        crate::execution::RuntimeExecution::new(crate::execution::RuntimeMode::Live, None),
-    ));
+        hold_sink_harness(&recorded_calls, None, Some(state.clone())).await;
     append_hold_inputs(&registry, s, &upstream_journal, 1..=2).await;
     for _ in 0..8 {
         if recorded_calls.load(Ordering::SeqCst) == 2 {
@@ -1275,7 +1274,7 @@ async fn sink_group_delivery_counts_processing() {
             .expect("dispatch a sink input");
     }
     assert_eq!(recorded_calls.load(Ordering::SeqCst), 2);
-    assert!(state.activity_seconds().get(StageActivityKind::Processing) > 0.0);
+    assert!(state.activity_seconds().get(StageActivityKind::Calling) > 0.0);
 }
 
 #[tokio::test]
@@ -1283,7 +1282,7 @@ async fn rebuild_open_group_commits_before_cancel() {
     use obzenflow_core::event::payloads::flow_control_payload::{EofKind, FlowControlPayload};
     let recorded_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (mut supervisor, mut ctx, registry, s, _t, _k, upstream_journal, data_journal) =
-        hold_sink_harness(&recorded_calls, None).await;
+        hold_sink_harness(&recorded_calls, None, None).await;
     append_hold_inputs(&registry, s, &upstream_journal, 1..=2).await;
     for _ in 0..8 {
         if recorded_calls.load(Ordering::SeqCst) == 2 {
@@ -1306,7 +1305,7 @@ async fn rebuild_open_group_commits_before_cancel() {
 
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (mut supervisor, mut ctx, registry, s, _t, _k, upstream_journal, data_journal) =
-        hold_sink_harness(&calls, Some(history)).await;
+        hold_sink_harness(&calls, Some(history), None).await;
     append_hold_inputs(&registry, s, &upstream_journal, 1..=3).await;
     let mut directive = None;
     for _ in 0..8 {
@@ -1474,6 +1473,7 @@ async fn held_milestone_follows_truncated_end() {
             matches!(
                 actions.as_slice(),
                 [
+                    TransformAction::Host(SupervisorAction::RecordTransition(_)),
                     TransformAction::TruncateEnd,
                     TransformAction::ForwardEOF,
                     TransformAction::ReleaseInputs,
@@ -2924,4 +2924,128 @@ mod measurements {
         assert_eq!(timing.success.processing_time_count, 1);
         assert!(timing.success.processing_time_sum_nanos >= CREDIT_WAIT.as_nanos() as u64);
     }
+}
+
+#[tokio::test]
+async fn transform_transitions_write_ordered_facts() {
+    use crate::supervised_base::handler_supervised::SupervisorAction;
+    use obzenflow_core::event::payloads::supervisor_transition::{
+        SupervisorEventName as V, SupervisorStateName as N,
+    };
+    let (supervisor, mut ctx, ..) = build_transform_harness(|_| held_handler(), 1, 1).await;
+    let mut facts = Vec::new();
+    for (initial, events) in [
+        (
+            TransformState::Created,
+            vec![
+                TransformEvent::Initialize,
+                TransformEvent::InitializationCompleted,
+                TransformEvent::Ready,
+                TransformEvent::ActivationCompleted,
+                TransformEvent::ReceivedEOF,
+                TransformEvent::ReceivedEOF,
+                TransformEvent::CycleDrained,
+                TransformEvent::CycleClosed,
+                TransformEvent::FinalizationCompleted,
+            ],
+        ),
+        (
+            TransformState::Running,
+            vec![
+                TransformEvent::RecordingEnded,
+                TransformEvent::HoldSettled,
+                TransformEvent::Error("held".into()),
+                TransformEvent::TerminationSettled,
+            ],
+        ),
+        (
+            TransformState::Running,
+            vec![
+                TransformEvent::BeginDrain,
+                TransformEvent::DrainComplete,
+                TransformEvent::Error("settling".into()),
+            ],
+        ),
+    ] {
+        let mut machine = supervisor.build_state_machine(initial);
+        for event in events {
+            let actions = machine.handle(event, &mut ctx).await.unwrap();
+            facts.extend(actions.iter().filter_map(|action| match action {
+                TransformAction::Host(SupervisorAction::RecordTransition(fact)) => {
+                    Some((fact.from_state, fact.event, fact.to_state))
+                }
+                _ => None,
+            }));
+        }
+    }
+    assert_eq!(
+        facts,
+        [
+            (N::Created, V::Initialize, N::Initializing),
+            (N::Initializing, V::InitializationCompleted, N::Initialized),
+            (N::Initialized, V::Ready, N::Starting),
+            (N::Starting, V::ActivationCompleted, N::Running),
+            (N::Running, V::ReceivedEof, N::Draining),
+            (N::Draining, V::CycleDrained, N::ClosingCycle),
+            (N::ClosingCycle, V::CycleClosed, N::Finalizing),
+            (N::Running, V::RecordingEnded, N::Holding),
+            (N::Holding, V::HoldSettled, N::Held),
+            (N::Held, V::Error, N::Failing),
+            (N::Running, V::BeginDrain, N::Draining),
+            (N::Draining, V::DrainComplete, N::Finalizing),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn unhandled_event_omits_fact() {
+    let (supervisor, mut ctx, ..) = build_transform_harness(|_| held_handler(), 1, 1).await;
+    let mut machine = supervisor.build_state_machine(TransformState::Running);
+    let actions = machine
+        .handle(TransformEvent::Initialize, &mut ctx)
+        .await
+        .unwrap();
+    assert!(actions.is_empty());
+    assert_eq!(machine.state(), &TransformState::Running);
+}
+
+#[tokio::test]
+async fn drained_transform_writes_no_terminal_fact() {
+    let (supervisor, mut ctx, ..) = build_transform_harness(|_| held_handler(), 1, 1).await;
+    let mut machine = supervisor.build_state_machine(TransformState::Finalizing);
+    let actions = machine
+        .handle(TransformEvent::FinalizationCompleted, &mut ctx)
+        .await
+        .unwrap();
+    assert!(actions.is_empty());
+    assert_eq!(machine.state(), &TransformState::Drained);
+}
+
+#[tokio::test]
+async fn strict_replay_fact_omits_context() {
+    use crate::execution::{RuntimeExecution, RuntimeMode};
+    use obzenflow_core::event::payloads::supervisor_transition::{
+        SupervisorEventName, SupervisorStateName, SupervisorTransitionFact,
+    };
+    let fact = SupervisorTransitionFact {
+        from_state: SupervisorStateName::Running,
+        event: SupervisorEventName::ReceivedEof,
+        to_state: SupervisorStateName::Draining,
+    };
+    let mut observed = Vec::new();
+    for mode in [RuntimeMode::Live, RuntimeMode::Replay] {
+        let (supervisor, mut ctx, .., data_journal) =
+            build_transform_harness(|_| held_handler(), 1, 1).await;
+        let resources = ctx.resources_mut().unwrap();
+        resources.runtime_execution = RuntimeExecution::new(mode, None);
+        resources.instrumentation.bind_observations(
+            resources.flow_id,
+            resources.stage_id.into(),
+            &resources.runtime_execution,
+        );
+        supervisor.transition_record(&ctx, fact).await.unwrap();
+        let records = data_journal.read_causally_ordered().await.unwrap();
+        observed.push(records.last().unwrap().envelope.observability.is_some());
+    }
+    assert_eq!(observed, [true, false]);
 }

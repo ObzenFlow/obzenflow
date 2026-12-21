@@ -21,7 +21,7 @@ use crate::stages::source::supervision::{
     drain_pending_outputs_async, observe_source_boundary_rejection, poll_error_backoff,
     poll_error_summary, record_source_stage_fatal, source_error_kind, source_poll_error_record,
     stage_boundary_control_events, stage_source_poll_outputs, terminal_poll_failure,
-    PendingFailure, SourceDrain, SourcePollObservation,
+    PendingFailure, PollDelay, SourceDrain, SourcePollObservation,
 };
 use crate::stages::source::{
     SourceBoundary, SourceBoundaryOutcome, SourceContinuation, SourcePollCompletion,
@@ -44,7 +44,7 @@ use obzenflow_fsm::{fsm, EventVariant, FsmError, StateMachine, StateVariant, Tra
 use std::error::Error;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tokio::time;
 
 /// Supervisor for async infinite source stages.
@@ -78,7 +78,7 @@ pub(crate) struct AsyncInfiniteSourceSupervisor<
     pub(crate) idle_backoff: IdleBackoff,
 
     /// Delay scheduled after the completed poll outputs have drained.
-    pub(crate) pending_idle_delay: Option<Duration>,
+    pub(crate) pending_idle_delay: Option<PollDelay>,
 
     /// External control events (Initialize/Ready/Start/BeginDrain).
     pub(crate) external_events: SourceControl<InfiniteSourceEvent<H>>,
@@ -129,104 +129,140 @@ impl<H: UnifiedAsyncInfiniteSourceHandler + Send + Sync + 'static> Supervisor
             initial: initial_state;
 
             state InfiniteSourceState::Created {
-                on InfiniteSourceEvent::Initialize => |_state: &InfiniteSourceState<H>, _event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: InfiniteSourceState::Initializing, actions: vec![InfiniteSourceAction::Host(SupervisorAction::Register), InfiniteSourceAction::AllocateResources, InfiniteSourceAction::Host(SupervisorAction::Emit(InfiniteSourceEvent::InitializationCompleted))] }) })
+                on InfiniteSourceEvent::Initialize => |state: &InfiniteSourceState<H>, event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
+                    let next_state = InfiniteSourceState::Initializing;
+                    let record = InfiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![InfiniteSourceAction::Host(SupervisorAction::Register), record, InfiniteSourceAction::AllocateResources, InfiniteSourceAction::Host(SupervisorAction::Emit(InfiniteSourceEvent::InitializationCompleted))] }) })
                 };
-                on InfiniteSourceEvent::BeginDrain => |_state: &InfiniteSourceState<H>, _event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: InfiniteSourceState::Draining, actions: vec![] }) })
+                on InfiniteSourceEvent::BeginDrain => |state: &InfiniteSourceState<H>, event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
+                    let next_state = InfiniteSourceState::Draining;
+                    let record = InfiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record] }) })
                 };
-                on InfiniteSourceEvent::Error => |_state: &InfiniteSourceState<H>, event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
+                on InfiniteSourceEvent::Error => |state: &InfiniteSourceState<H>, event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
                     let InfiniteSourceEvent::Error(cause) = event else { unreachable!() };
                     let cause = cause.clone();
+                    let next_state = InfiniteSourceState::failure(cause.clone());
+                    let record = InfiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
                     Box::pin(async move { Ok(Transition {
-                        next_state: InfiniteSourceState::failure(cause.clone()),
-                        actions: vec![InfiniteSourceAction::SendError { message: cause }, InfiniteSourceAction::Cleanup, InfiniteSourceAction::Host(SupervisorAction::Cleanup), InfiniteSourceAction::Host(SupervisorAction::CloseMailbox), InfiniteSourceAction::Host(SupervisorAction::SettlePublications), InfiniteSourceAction::Host(SupervisorAction::Emit(InfiniteSourceEvent::TerminationSettled))],
+                        next_state,
+                        actions: vec![record, InfiniteSourceAction::SendError { message: cause }, InfiniteSourceAction::Cleanup, InfiniteSourceAction::Host(SupervisorAction::Cleanup), InfiniteSourceAction::Host(SupervisorAction::CloseMailbox), InfiniteSourceAction::Host(SupervisorAction::SettlePublications), InfiniteSourceAction::Host(SupervisorAction::Emit(InfiniteSourceEvent::TerminationSettled))],
                     }) })
                 };
             }
 
             state InfiniteSourceState::Initializing {
-                on InfiniteSourceEvent::InitializationCompleted => |_state: &InfiniteSourceState<H>, _event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: InfiniteSourceState::Initialized, actions: vec![] }) })
+                on InfiniteSourceEvent::InitializationCompleted => |state: &InfiniteSourceState<H>, event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
+                    let next_state = InfiniteSourceState::Initialized;
+                    let record = InfiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record] }) })
                 };
-                on InfiniteSourceEvent::BeginDrain => |_state: &InfiniteSourceState<H>, _event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: InfiniteSourceState::Draining, actions: vec![] }) })
+                on InfiniteSourceEvent::BeginDrain => |state: &InfiniteSourceState<H>, event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
+                    let next_state = InfiniteSourceState::Draining;
+                    let record = InfiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record] }) })
                 };
-                on InfiniteSourceEvent::Error => |_state: &InfiniteSourceState<H>, event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
+                on InfiniteSourceEvent::Error => |state: &InfiniteSourceState<H>, event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
                     let InfiniteSourceEvent::Error(cause) = event else { unreachable!() };
                     let cause = cause.clone();
+                    let next_state = InfiniteSourceState::failure(cause.clone());
+                    let record = InfiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
                     Box::pin(async move { Ok(Transition {
-                        next_state: InfiniteSourceState::failure(cause.clone()),
-                        actions: vec![InfiniteSourceAction::SendError { message: cause }, InfiniteSourceAction::Cleanup, InfiniteSourceAction::Host(SupervisorAction::Cleanup), InfiniteSourceAction::Host(SupervisorAction::CloseMailbox), InfiniteSourceAction::Host(SupervisorAction::SettlePublications), InfiniteSourceAction::Host(SupervisorAction::Emit(InfiniteSourceEvent::TerminationSettled))],
+                        next_state,
+                        actions: vec![record, InfiniteSourceAction::SendError { message: cause }, InfiniteSourceAction::Cleanup, InfiniteSourceAction::Host(SupervisorAction::Cleanup), InfiniteSourceAction::Host(SupervisorAction::CloseMailbox), InfiniteSourceAction::Host(SupervisorAction::SettlePublications), InfiniteSourceAction::Host(SupervisorAction::Emit(InfiniteSourceEvent::TerminationSettled))],
                     }) })
                 };
             }
 
             state InfiniteSourceState::Initialized {
-                on InfiniteSourceEvent::Ready => |_state: &InfiniteSourceState<H>, _event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: InfiniteSourceState::WaitingForGun, actions: vec![] }) })
+                on InfiniteSourceEvent::Ready => |state: &InfiniteSourceState<H>, event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
+                    let next_state = InfiniteSourceState::WaitingForGun;
+                    let record = InfiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record] }) })
                 };
-                on InfiniteSourceEvent::BeginDrain => |_state: &InfiniteSourceState<H>, _event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: InfiniteSourceState::Draining, actions: vec![] }) })
+                on InfiniteSourceEvent::BeginDrain => |state: &InfiniteSourceState<H>, event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
+                    let next_state = InfiniteSourceState::Draining;
+                    let record = InfiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record] }) })
                 };
-                on InfiniteSourceEvent::Error => |_state: &InfiniteSourceState<H>, event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
+                on InfiniteSourceEvent::Error => |state: &InfiniteSourceState<H>, event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
                     let InfiniteSourceEvent::Error(cause) = event else { unreachable!() };
                     let cause = cause.clone();
+                    let next_state = InfiniteSourceState::failure(cause.clone());
+                    let record = InfiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
                     Box::pin(async move { Ok(Transition {
-                        next_state: InfiniteSourceState::failure(cause.clone()),
-                        actions: vec![InfiniteSourceAction::SendError { message: cause }, InfiniteSourceAction::Cleanup, InfiniteSourceAction::Host(SupervisorAction::Cleanup), InfiniteSourceAction::Host(SupervisorAction::CloseMailbox), InfiniteSourceAction::Host(SupervisorAction::SettlePublications), InfiniteSourceAction::Host(SupervisorAction::Emit(InfiniteSourceEvent::TerminationSettled))],
+                        next_state,
+                        actions: vec![record, InfiniteSourceAction::SendError { message: cause }, InfiniteSourceAction::Cleanup, InfiniteSourceAction::Host(SupervisorAction::Cleanup), InfiniteSourceAction::Host(SupervisorAction::CloseMailbox), InfiniteSourceAction::Host(SupervisorAction::SettlePublications), InfiniteSourceAction::Host(SupervisorAction::Emit(InfiniteSourceEvent::TerminationSettled))],
                     }) })
                 };
             }
 
             state InfiniteSourceState::Starting {
-                on InfiniteSourceEvent::ActivationCompleted => |_state: &InfiniteSourceState<H>, _event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: InfiniteSourceState::Running, actions: vec![] }) })
+                on InfiniteSourceEvent::ActivationCompleted => |state: &InfiniteSourceState<H>, event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
+                    let next_state = InfiniteSourceState::Running;
+                    let record = InfiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record] }) })
                 };
-                on InfiniteSourceEvent::BeginDrain => |_state: &InfiniteSourceState<H>, _event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: InfiniteSourceState::Draining, actions: vec![] }) })
+                on InfiniteSourceEvent::BeginDrain => |state: &InfiniteSourceState<H>, event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
+                    let next_state = InfiniteSourceState::Draining;
+                    let record = InfiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record] }) })
                 };
-                on InfiniteSourceEvent::Error => |_state: &InfiniteSourceState<H>, event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
+                on InfiniteSourceEvent::Error => |state: &InfiniteSourceState<H>, event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
                     let InfiniteSourceEvent::Error(cause) = event else { unreachable!() };
                     let cause = cause.clone();
+                    let next_state = InfiniteSourceState::failure(cause.clone());
+                    let record = InfiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
                     Box::pin(async move { Ok(Transition {
-                        next_state: InfiniteSourceState::failure(cause.clone()),
-                        actions: vec![InfiniteSourceAction::SendError { message: cause }, InfiniteSourceAction::Cleanup, InfiniteSourceAction::Host(SupervisorAction::Cleanup), InfiniteSourceAction::Host(SupervisorAction::CloseMailbox), InfiniteSourceAction::Host(SupervisorAction::SettlePublications), InfiniteSourceAction::Host(SupervisorAction::Emit(InfiniteSourceEvent::TerminationSettled))],
+                        next_state,
+                        actions: vec![record, InfiniteSourceAction::SendError { message: cause }, InfiniteSourceAction::Cleanup, InfiniteSourceAction::Host(SupervisorAction::Cleanup), InfiniteSourceAction::Host(SupervisorAction::CloseMailbox), InfiniteSourceAction::Host(SupervisorAction::SettlePublications), InfiniteSourceAction::Host(SupervisorAction::Emit(InfiniteSourceEvent::TerminationSettled))],
                     }) })
                 };
             }
 
             state InfiniteSourceState::Running {
-                on InfiniteSourceEvent::ResumeLiveInput => |_state: &InfiniteSourceState<H>, _event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: InfiniteSourceState::AcquiringInput, actions: vec![] }) })
+                on InfiniteSourceEvent::ResumeLiveInput => |state: &InfiniteSourceState<H>, event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
+                    let next_state = InfiniteSourceState::AcquiringInput;
+                    let record = InfiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record] }) })
                 };
 
-                on InfiniteSourceEvent::Completed => |_state: &InfiniteSourceState<H>, _event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: InfiniteSourceState::Draining, actions: vec![] }) })
+                on InfiniteSourceEvent::Completed => |state: &InfiniteSourceState<H>, event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
+                    let next_state = InfiniteSourceState::Draining;
+                    let record = InfiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record] }) })
                 };
-                on InfiniteSourceEvent::BeginDrain => |_state: &InfiniteSourceState<H>, _event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: InfiniteSourceState::Draining, actions: vec![] }) })
+                on InfiniteSourceEvent::BeginDrain => |state: &InfiniteSourceState<H>, event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
+                    let next_state = InfiniteSourceState::Draining;
+                    let record = InfiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record] }) })
                 };
-                on InfiniteSourceEvent::Error => |_state: &InfiniteSourceState<H>, event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
+                on InfiniteSourceEvent::Error => |state: &InfiniteSourceState<H>, event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
                     let InfiniteSourceEvent::Error(cause) = event else { unreachable!() };
                     let cause = cause.clone();
+                    let next_state = InfiniteSourceState::failure(cause.clone());
+                    let record = InfiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
                     Box::pin(async move { Ok(Transition {
-                        next_state: InfiniteSourceState::failure(cause.clone()),
-                        actions: vec![InfiniteSourceAction::SendError { message: cause }, InfiniteSourceAction::Cleanup, InfiniteSourceAction::Host(SupervisorAction::Cleanup), InfiniteSourceAction::Host(SupervisorAction::CloseMailbox), InfiniteSourceAction::Host(SupervisorAction::SettlePublications), InfiniteSourceAction::Host(SupervisorAction::Emit(InfiniteSourceEvent::TerminationSettled))],
+                        next_state,
+                        actions: vec![record, InfiniteSourceAction::SendError { message: cause }, InfiniteSourceAction::Cleanup, InfiniteSourceAction::Host(SupervisorAction::Cleanup), InfiniteSourceAction::Host(SupervisorAction::CloseMailbox), InfiniteSourceAction::Host(SupervisorAction::SettlePublications), InfiniteSourceAction::Host(SupervisorAction::Emit(InfiniteSourceEvent::TerminationSettled))],
                     }) })
                 };
             }
 
             state InfiniteSourceState::Draining {
-                on InfiniteSourceEvent::Completed => |_state: &InfiniteSourceState<H>, _event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: InfiniteSourceState::Finalizing, actions: vec![InfiniteSourceAction::SendEOF, InfiniteSourceAction::WriteStageCompleted, InfiniteSourceAction::Cleanup, InfiniteSourceAction::Host(SupervisorAction::Cleanup), InfiniteSourceAction::Host(SupervisorAction::CloseMailbox), InfiniteSourceAction::Host(SupervisorAction::SettlePublications), InfiniteSourceAction::Host(SupervisorAction::Emit(InfiniteSourceEvent::FinalizationCompleted))] }) })
+                on InfiniteSourceEvent::Completed => |state: &InfiniteSourceState<H>, event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
+                    let next_state = InfiniteSourceState::Finalizing;
+                    let record = InfiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record, InfiniteSourceAction::SendEOF, InfiniteSourceAction::WriteStageCompleted, InfiniteSourceAction::Cleanup, InfiniteSourceAction::Host(SupervisorAction::Cleanup), InfiniteSourceAction::Host(SupervisorAction::CloseMailbox), InfiniteSourceAction::Host(SupervisorAction::SettlePublications), InfiniteSourceAction::Host(SupervisorAction::Emit(InfiniteSourceEvent::FinalizationCompleted))] }) })
                 };
-                on InfiniteSourceEvent::Error => |_state: &InfiniteSourceState<H>, event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
+                on InfiniteSourceEvent::Error => |state: &InfiniteSourceState<H>, event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
                     let InfiniteSourceEvent::Error(cause) = event else { unreachable!() };
                     let cause = cause.clone();
+                    let next_state = InfiniteSourceState::failure(cause.clone());
+                    let record = InfiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
                     Box::pin(async move { Ok(Transition {
-                        next_state: InfiniteSourceState::failure(cause.clone()),
-                        actions: vec![InfiniteSourceAction::SendError { message: cause }, InfiniteSourceAction::Cleanup, InfiniteSourceAction::Host(SupervisorAction::Cleanup), InfiniteSourceAction::Host(SupervisorAction::CloseMailbox), InfiniteSourceAction::Host(SupervisorAction::SettlePublications), InfiniteSourceAction::Host(SupervisorAction::Emit(InfiniteSourceEvent::TerminationSettled))],
+                        next_state,
+                        actions: vec![record, InfiniteSourceAction::SendError { message: cause }, InfiniteSourceAction::Cleanup, InfiniteSourceAction::Host(SupervisorAction::Cleanup), InfiniteSourceAction::Host(SupervisorAction::CloseMailbox), InfiniteSourceAction::Host(SupervisorAction::SettlePublications), InfiniteSourceAction::Host(SupervisorAction::Emit(InfiniteSourceEvent::TerminationSettled))],
                     }) })
                 };
             }
@@ -290,35 +326,47 @@ impl<H: UnifiedAsyncInfiniteSourceHandler + Send + Sync + 'static> Supervisor
             }
 
             state InfiniteSourceState::WaitingForGun {
-                on InfiniteSourceEvent::Start => |_state: &InfiniteSourceState<H>, _event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: InfiniteSourceState::AcquiringInput, actions: vec![] }) })
+                on InfiniteSourceEvent::Start => |state: &InfiniteSourceState<H>, event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
+                    let next_state = InfiniteSourceState::AcquiringInput;
+                    let record = InfiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record] }) })
                 };
-                on InfiniteSourceEvent::BeginDrain => |_state: &InfiniteSourceState<H>, _event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: InfiniteSourceState::Draining, actions: vec![] }) })
+                on InfiniteSourceEvent::BeginDrain => |state: &InfiniteSourceState<H>, event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
+                    let next_state = InfiniteSourceState::Draining;
+                    let record = InfiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record] }) })
                 };
-                on InfiniteSourceEvent::Error => |_state: &InfiniteSourceState<H>, event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
+                on InfiniteSourceEvent::Error => |state: &InfiniteSourceState<H>, event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
                     let InfiniteSourceEvent::Error(cause) = event else { unreachable!() };
                     let cause = cause.clone();
+                    let next_state = InfiniteSourceState::failure(cause.clone());
+                    let record = InfiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
                     Box::pin(async move { Ok(Transition {
-                        next_state: InfiniteSourceState::failure(cause.clone()),
-                        actions: vec![InfiniteSourceAction::SendError { message: cause }, InfiniteSourceAction::Cleanup, InfiniteSourceAction::Host(SupervisorAction::Cleanup), InfiniteSourceAction::Host(SupervisorAction::CloseMailbox), InfiniteSourceAction::Host(SupervisorAction::SettlePublications), InfiniteSourceAction::Host(SupervisorAction::Emit(InfiniteSourceEvent::TerminationSettled))],
+                        next_state,
+                        actions: vec![record, InfiniteSourceAction::SendError { message: cause }, InfiniteSourceAction::Cleanup, InfiniteSourceAction::Host(SupervisorAction::Cleanup), InfiniteSourceAction::Host(SupervisorAction::CloseMailbox), InfiniteSourceAction::Host(SupervisorAction::SettlePublications), InfiniteSourceAction::Host(SupervisorAction::Emit(InfiniteSourceEvent::TerminationSettled))],
                     }) })
                 };
             }
 
             state InfiniteSourceState::AcquiringInput {
-                on InfiniteSourceEvent::InputAcquired => |_state: &InfiniteSourceState<H>, _event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: InfiniteSourceState::Starting, actions: vec![InfiniteSourceAction::PublishRunning, InfiniteSourceAction::Host(SupervisorAction::Emit(InfiniteSourceEvent::ActivationCompleted))] }) })
+                on InfiniteSourceEvent::InputAcquired => |state: &InfiniteSourceState<H>, event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
+                    let next_state = InfiniteSourceState::Starting;
+                    let record = InfiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record, InfiniteSourceAction::PublishRunning, InfiniteSourceAction::Host(SupervisorAction::Emit(InfiniteSourceEvent::ActivationCompleted))] }) })
                 };
-                on InfiniteSourceEvent::BeginDrain => |_state: &InfiniteSourceState<H>, _event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: InfiniteSourceState::Draining, actions: vec![] }) })
+                on InfiniteSourceEvent::BeginDrain => |state: &InfiniteSourceState<H>, event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
+                    let next_state = InfiniteSourceState::Draining;
+                    let record = InfiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record] }) })
                 };
-                on InfiniteSourceEvent::Error => |_state: &InfiniteSourceState<H>, event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
+                on InfiniteSourceEvent::Error => |state: &InfiniteSourceState<H>, event: &InfiniteSourceEvent<H>, _ctx: &mut InfiniteSourceContext<H>| {
                     let InfiniteSourceEvent::Error(cause) = event else { unreachable!() };
                     let cause = cause.clone();
+                    let next_state = InfiniteSourceState::failure(cause.clone());
+                    let record = InfiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
                     Box::pin(async move { Ok(Transition {
-                        next_state: InfiniteSourceState::failure(cause.clone()),
-                        actions: vec![InfiniteSourceAction::SendError { message: cause }, InfiniteSourceAction::Cleanup, InfiniteSourceAction::Host(SupervisorAction::Cleanup), InfiniteSourceAction::Host(SupervisorAction::CloseMailbox), InfiniteSourceAction::Host(SupervisorAction::SettlePublications), InfiniteSourceAction::Host(SupervisorAction::Emit(InfiniteSourceEvent::TerminationSettled))],
+                        next_state,
+                        actions: vec![record, InfiniteSourceAction::SendError { message: cause }, InfiniteSourceAction::Cleanup, InfiniteSourceAction::Host(SupervisorAction::Cleanup), InfiniteSourceAction::Host(SupervisorAction::CloseMailbox), InfiniteSourceAction::Host(SupervisorAction::SettlePublications), InfiniteSourceAction::Host(SupervisorAction::Emit(InfiniteSourceEvent::TerminationSettled))],
                     }) })
                 };
             }
@@ -353,6 +401,22 @@ impl<H: UnifiedAsyncInfiniteSourceHandler + Send + Sync + 'static> Supervisor
             self.flow_context.clone(),
             descriptor,
             self.registered.clone(),
+        )
+    }
+
+    fn transition_record(
+        &self,
+        context: &Self::Context,
+        transition: obzenflow_core::event::payloads::supervisor_transition::SupervisorTransitionFact,
+    ) -> base::TransitionRecord {
+        base::record_stage_transition(
+            self.data_journal.clone(),
+            self.flow_context.clone(),
+            transition,
+            context.instrumentation.journal_capture(
+                None,
+                vec![crate::metrics::instrumentation::CaptureProjection::report()],
+            ),
         )
     }
 
@@ -604,7 +668,6 @@ impl<H: UnifiedAsyncInfiniteSourceHandler + Send + Sync + 'static> HandlerSuperv
                         error_journal: &ctx.error_journal,
                         instrumentation: &ctx.instrumentation,
                         backpressure_writer: &ctx.backpressure_writer,
-                        backpressure_pulse: &mut ctx.backpressure_pulse,
                         backpressure_stall: &mut ctx.backpressure_stall,
                         output_contract: Some(&ctx.output_contract),
                     },
@@ -665,6 +728,7 @@ impl<H: UnifiedAsyncInfiniteSourceHandler + Send + Sync + 'static> HandlerSuperv
                     self.idle_backoff.reset();
                     self.pending_idle_delay = None;
                 } else if let Some(delay) = self.pending_idle_delay.take() {
+                    let holds = self.reads.input_holds.clone();
                     tokio::select! {
                         biased;
                         maybe_event = self.external_events.recv(|event| !InfiniteSourceState::defer_external_event(state, event)) => {
@@ -676,7 +740,7 @@ impl<H: UnifiedAsyncInfiniteSourceHandler + Send + Sync + 'static> HandlerSuperv
                                 }),
                             ));
                         }
-                        _ = time::sleep(delay) => {}
+                        _ = delay.wait(holds) => {}
                     }
                     return Ok(EventLoopDirective::Continue);
                 }
@@ -915,7 +979,8 @@ impl<H: UnifiedAsyncInfiniteSourceHandler + Send + Sync + 'static> HandlerSuperv
                                     &mut ctx.pending_outputs,
                                 );
                             }
-                            self.pending_idle_delay = Some(self.idle_backoff.next_delay());
+                            self.pending_idle_delay =
+                                Some(PollDelay::Idle(self.idle_backoff.next_delay()));
                             Ok(EventLoopDirective::Continue)
                         }
                         SourcePollResult::Completed(SourcePollCompletion::Eof) => {
@@ -1004,10 +1069,11 @@ impl<H: UnifiedAsyncInfiniteSourceHandler + Send + Sync + 'static> HandlerSuperv
                                 observer_scope,
                                 &mut ctx.pending_outputs,
                             );
-                            self.pending_idle_delay =
-                                poll_error_backoff(&error, &mut self.idle_backoff).map(|delay| {
-                                    poll.retry_after.map_or(delay, |floor| delay.max(floor))
-                                });
+                            self.pending_idle_delay = poll_error_backoff(
+                                &error,
+                                &mut self.idle_backoff,
+                                poll.retry_after,
+                            );
                             Ok(EventLoopDirective::Continue)
                         }
                         SourcePollResult::Fatal(fatal) => {

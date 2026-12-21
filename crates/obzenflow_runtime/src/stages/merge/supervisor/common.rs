@@ -60,7 +60,6 @@ pub(super) async fn flush_pending_outputs(ctx: &mut MergeResources) -> Result<Fl
             pending_parent: Some(&row.parent),
             instrumentation: &ctx.instrumentation,
             backpressure_writer: &ctx.backpressure_writer,
-            backpressure_pulse: &mut ctx.backpressure_pulse,
             backpressure_stall: &mut ctx.backpressure_stall,
             output_contract: Some(&ctx.output_contract),
             pending_outputs: &mut row.outputs,

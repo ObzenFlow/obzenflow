@@ -21,7 +21,6 @@ use crate::backpressure::BackpressureWriter;
 use crate::execution::{RuntimeExecution, RuntimeMode};
 use crate::feed_plan::OutcomeContract;
 use crate::metrics::instrumentation::StageInstrumentation;
-use crate::stages::common::backpressure_activity_pulse::BackpressureActivityPulse;
 use crate::stages::common::control_strategies::JonestownSignalStrategy;
 use crate::stages::common::stage_handle::FORCE_SHUTDOWN_MESSAGE;
 use crate::stages::common::stage_lifecycle::{LifecycleExit, StageMilestone};
@@ -77,7 +76,6 @@ fn fixture() -> Fixture {
         backpressure_readers: HashMap::new(),
         output_contract: OutcomeContract::empty(),
         pending: None,
-        backpressure_pulse: BackpressureActivityPulse::new(),
         backpressure_stall: Default::default(),
         heartbeat: None,
         catch_up: context(stage_id, "trades", execution, None),
@@ -364,7 +362,6 @@ mod measurements {
             backpressure_readers: HashMap::from([(batch_id, registry.reader(batch_id, stage_id))]),
             output_contract: OutcomeContract::empty(),
             pending: None,
-            backpressure_pulse: BackpressureActivityPulse::new(),
             backpressure_stall: Default::default(),
             heartbeat: None,
             catch_up: context(stage_id, "trades", execution, None),

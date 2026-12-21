@@ -17,6 +17,9 @@ use obzenflow_core::event::observability::{HttpPullMeasurements, HttpSurfaceRout
 use obzenflow_core::event::payloads::execution_payload::{
     CircuitBreakerFact, CircuitState, ExecutionPayload, RateLimiterFact,
 };
+use obzenflow_core::event::payloads::supervisor_transition::{
+    SupervisorEventName, SupervisorStateName,
+};
 use obzenflow_core::event::provenance::{ControlAccounting, RetryAccounting, RuntimeProvenance};
 use obzenflow_core::event::status::processing_status::ErrorKind;
 use obzenflow_core::event::{SystemPayload, WriterId};
@@ -66,6 +69,44 @@ pub enum MetricsAggregatorEvent {
     TerminationSettled,
     Cancel,
     Error(String),
+}
+
+impl From<&MetricsAggregatorState> for SupervisorStateName {
+    fn from(state: &MetricsAggregatorState) -> Self {
+        match state {
+            MetricsAggregatorState::Created => Self::Created,
+            MetricsAggregatorState::Initializing => Self::Initializing,
+            MetricsAggregatorState::Starting => Self::Starting,
+            MetricsAggregatorState::Running => Self::Running,
+            MetricsAggregatorState::Exporting => Self::Exporting,
+            MetricsAggregatorState::DrainingExport => Self::DrainingExport,
+            MetricsAggregatorState::Draining => Self::Draining,
+            MetricsAggregatorState::Finalizing => Self::Finalizing,
+            MetricsAggregatorState::Failing { .. } => Self::Failing,
+            MetricsAggregatorState::Cancelling { .. } => Self::Cancelling,
+            MetricsAggregatorState::Drained { .. } => Self::Drained,
+            MetricsAggregatorState::Failed { .. } => Self::Failed,
+            MetricsAggregatorState::Cancelled { .. } => Self::Cancelled,
+        }
+    }
+}
+
+impl From<&MetricsAggregatorEvent> for SupervisorEventName {
+    fn from(event: &MetricsAggregatorEvent) -> Self {
+        match event {
+            MetricsAggregatorEvent::Initialize => Self::Initialize,
+            MetricsAggregatorEvent::InitializationCompleted => Self::InitializationCompleted,
+            MetricsAggregatorEvent::StartRunning => Self::StartRunning,
+            MetricsAggregatorEvent::ExportMetrics => Self::ExportMetrics,
+            MetricsAggregatorEvent::ExportCompleted => Self::ExportCompleted,
+            MetricsAggregatorEvent::StartDraining => Self::StartDraining,
+            MetricsAggregatorEvent::FlowTerminal => Self::FlowTerminal,
+            MetricsAggregatorEvent::FinalizationCompleted => Self::FinalizationCompleted,
+            MetricsAggregatorEvent::TerminationSettled => Self::TerminationSettled,
+            MetricsAggregatorEvent::Cancel => Self::Cancel,
+            MetricsAggregatorEvent::Error(_) => Self::Error,
+        }
+    }
 }
 
 /// Durable journal rail from which a metrics event was read. Composite
@@ -135,6 +176,8 @@ pub struct MetricsAggregatorResources {
     /// registry; each export projects composite RED metrics from them.
     #[doc(hidden)]
     pub composite_boundaries: Vec<obzenflow_core::metrics::CompositeBoundary>,
+    #[doc(hidden)]
+    pub execution: Option<crate::execution::RuntimeExecution>,
 }
 
 /// The runner can lend all processing resources to an owned operation while
@@ -248,11 +291,6 @@ pub struct MetricsStore {
 
     // Contract metrics accumulation (FLOWIP-059a)
     pub contract_metrics: ContractMetricsSnapshot,
-
-    // Edge liveness state (FLOWIP-063e).
-    //
-    // Gauge semantics: 1=Healthy, 0.5=Idle, 0.25=Suspect, 0=Stalled.
-    pub edge_liveness_state: HashMap<(StageId, StageId), obzenflow_core::event::EdgeLivenessState>,
 
     // Hosted web surface metrics (FLOWIP-093a)
     pub http_surface_metrics:
@@ -551,6 +589,10 @@ impl MetricsAggregatorContext {
             pipeline_writer: None,
             stage_metadata,
             composite_boundaries,
+            execution: inputs
+                .execution
+                .as_ref()
+                .map(|(_, execution)| execution.clone()),
         };
 
         Ok(context.into())
@@ -813,6 +855,13 @@ impl MetricsAggregatorResources {
 
         // Add stage metadata
         snapshot.stage_metadata = self.stage_metadata.clone();
+        if let Some(execution) = &self.execution {
+            snapshot.stage_heartbeat_policy = self
+                .stage_metadata
+                .keys()
+                .map(|stage_id| (*stage_id, execution.heartbeat_policy_for(*stage_id)))
+                .collect();
+        }
         snapshot.throughput = store.throughput.latest.clone();
         snapshot.observation_export_interval = Some(self.export_interval);
 
@@ -844,9 +893,6 @@ impl MetricsAggregatorResources {
                 .map(|(stage_id, nanos)| (stage_id, nanos as f64 / 1_000_000_000.0))
                 .collect();
         }
-
-        // FLOWIP-063e: Edge liveness (transition-derived gauge from system events).
-        snapshot.edge_liveness_state = store.edge_liveness_state.clone();
 
         // FLOWIP-059a: Contract metrics
         snapshot.contract_metrics = store.contract_metrics.clone();
@@ -1230,14 +1276,6 @@ impl MetricsStore {
                     }
                     ObservationRecord::SourceRemaining(remaining) => {
                         self.source_remaining.insert(stage_id, remaining.records);
-                    }
-                    ObservationRecord::EdgeLiveness {
-                        upstream,
-                        reader,
-                        state,
-                        ..
-                    } => {
-                        self.edge_liveness_state.insert((upstream, reader), state);
                     }
                     ObservationRecord::AiChunkingWork {
                         rerender_attempts_total,
@@ -1705,29 +1743,49 @@ pub fn build_metrics_aggregator_fsm() -> MetricsAggregatorFsm {
         initial: S::Created;
         unhandled => |_state: &S, _event: &E, _ctx: &mut MetricsAggregatorContext| { Box::pin(async { Ok(()) }) };
         state S::Created {
-            on E::Initialize => |_state: &S, _event: &E, _ctx: &mut MetricsAggregatorContext| { Box::pin(async { Ok(Transition { next_state: S::Initializing, actions: vec![A::Host(H::Register), A::Initialize, A::StartReaders, A::Host(H::Emit(E::InitializationCompleted))] }) }) };
+            on E::Initialize => |state: &S, event: &E, _ctx: &mut MetricsAggregatorContext| {
+                let next_state = S::Initializing;
+                let record = A::Host(H::record(state, event, &next_state));
+                Box::pin(async move { Ok(Transition { next_state, actions: vec![A::Host(H::Register), record, A::Initialize, A::StartReaders, A::Host(H::Emit(E::InitializationCompleted))] }) })
+            };
             on E::Error => metrics_failed;
             on E::Cancel => metrics_cancelled;
         }
         state S::Initializing {
-            on E::InitializationCompleted => |_state: &S, _event: &E, _ctx: &mut MetricsAggregatorContext| { Box::pin(async { Ok(Transition { next_state: S::Starting, actions: vec![A::PublishReady, A::Host(H::Emit(E::StartRunning))] }) }) };
+            on E::InitializationCompleted => |state: &S, event: &E, _ctx: &mut MetricsAggregatorContext| {
+                let next_state = S::Starting;
+                let record = A::Host(H::record(state, event, &next_state));
+                Box::pin(async move { Ok(Transition { next_state, actions: vec![record, A::PublishReady, A::Host(H::Emit(E::StartRunning))] }) })
+            };
             on E::Error => metrics_failed;
             on E::Cancel => metrics_cancelled;
         }
         state S::Starting {
-            on E::StartRunning => |_state: &S, _event: &E, _ctx: &mut MetricsAggregatorContext| { Box::pin(async { Ok(Transition { next_state: S::Running, actions: vec![] }) }) };
+            on E::StartRunning => |state: &S, event: &E, _ctx: &mut MetricsAggregatorContext| {
+                let next_state = S::Running;
+                let record = A::Host(H::record(state, event, &next_state));
+                Box::pin(async move { Ok(Transition { next_state, actions: vec![record] }) })
+            };
             on E::Error => metrics_failed;
             on E::Cancel => metrics_cancelled;
         }
         state S::Running {
             on E::ExportMetrics => |_state: &S, _event: &E, _ctx: &mut MetricsAggregatorContext| { Box::pin(async { Ok(Transition { next_state: S::Exporting, actions: vec![A::ExportMetrics] }) }) };
-            on E::StartDraining => |_state: &S, _event: &E, _ctx: &mut MetricsAggregatorContext| { Box::pin(async { Ok(Transition { next_state: S::Draining, actions: vec![A::BeginFinalRefresh] }) }) };
+            on E::StartDraining => |state: &S, event: &E, _ctx: &mut MetricsAggregatorContext| {
+                let next_state = S::Draining;
+                let record = A::Host(H::record(state, event, &next_state));
+                Box::pin(async move { Ok(Transition { next_state, actions: vec![record, A::BeginFinalRefresh] }) })
+            };
             on E::Error => metrics_failed;
             on E::Cancel => metrics_cancelled;
         }
         state S::Exporting {
             on E::ExportCompleted => |_state: &S, _event: &E, _ctx: &mut MetricsAggregatorContext| { Box::pin(async { Ok(Transition { next_state: S::Running, actions: vec![] }) }) };
-            on E::StartDraining => |_state: &S, _event: &E, _ctx: &mut MetricsAggregatorContext| { Box::pin(async { Ok(Transition { next_state: S::DrainingExport, actions: vec![] }) }) };
+            on E::StartDraining => |state: &S, event: &E, _ctx: &mut MetricsAggregatorContext| {
+                let next_state = S::DrainingExport;
+                let record = A::Host(H::record(state, event, &next_state));
+                Box::pin(async move { Ok(Transition { next_state, actions: vec![record] }) })
+            };
             on E::Error => metrics_failed;
             on E::Cancel => metrics_cancelled;
         }
@@ -1735,15 +1793,25 @@ pub fn build_metrics_aggregator_fsm() -> MetricsAggregatorFsm {
             // The active export owns its resources until completion, which
             // replaces queued actions. Start the refresh here; the action keeps
             // an existing deadline when later exports complete during draining.
-            on E::ExportCompleted => |_state: &S, _event: &E, _ctx: &mut MetricsAggregatorContext| { Box::pin(async { Ok(Transition { next_state: S::Draining, actions: vec![A::BeginFinalRefresh] }) }) };
+            on E::ExportCompleted => |state: &S, event: &E, _ctx: &mut MetricsAggregatorContext| {
+                let next_state = S::Draining;
+                let record = A::Host(H::record(state, event, &next_state));
+                Box::pin(async move { Ok(Transition { next_state, actions: vec![record, A::BeginFinalRefresh] }) })
+            };
             on E::Error => metrics_failed;
             on E::Cancel => metrics_cancelled;
         }
         state S::Draining {
-            on E::ExportMetrics => |_state: &S, _event: &E, _ctx: &mut MetricsAggregatorContext| { Box::pin(async { Ok(Transition { next_state: S::DrainingExport, actions: vec![A::ExportMetrics] }) }) };
-            on E::FlowTerminal => |_state: &S, _event: &E, ctx: &mut MetricsAggregatorContext| {
+            on E::ExportMetrics => |state: &S, event: &E, _ctx: &mut MetricsAggregatorContext| {
+                let next_state = S::DrainingExport;
+                let record = A::Host(H::record(state, event, &next_state));
+                Box::pin(async move { Ok(Transition { next_state, actions: vec![record, A::ExportMetrics] }) })
+            };
+            on E::FlowTerminal => |state: &S, event: &E, ctx: &mut MetricsAggregatorContext| {
                 let last_event_id = ctx.metrics_store.last_event_id;
-                Box::pin(async move { Ok(Transition { next_state: S::Finalizing, actions: vec![A::Host(H::CloseMailbox), A::Host(H::Cleanup), A::ExportFinalMetrics, A::PublishDrainComplete { last_event_id }, A::PublishShutdown, A::Host(H::SettlePublications), A::Host(H::Emit(E::FinalizationCompleted))] }) })
+                let next_state = S::Finalizing;
+                let record = A::Host(H::record(state, event, &next_state));
+                Box::pin(async move { Ok(Transition { next_state, actions: vec![record, A::Host(H::CloseMailbox), A::Host(H::Cleanup), A::ExportFinalMetrics, A::PublishDrainComplete { last_event_id }, A::PublishShutdown, A::Host(H::SettlePublications), A::Host(H::Emit(E::FinalizationCompleted))] }) })
             };
             on E::Error => metrics_failed;
             on E::Cancel => metrics_cancelled;
@@ -1777,19 +1845,32 @@ pub fn build_metrics_aggregator_fsm() -> MetricsAggregatorFsm {
     }
 }
 
-fn metrics_termination_actions() -> Vec<MetricsAggregatorAction> {
+fn metrics_termination_actions(
+    state: &MetricsAggregatorState,
+    event: &MetricsAggregatorEvent,
+    next_state: &MetricsAggregatorState,
+) -> Vec<MetricsAggregatorAction> {
     use crate::supervised_base::handler_supervised::SupervisorAction as H;
     use MetricsAggregatorAction as A;
-    vec![
+    use MetricsAggregatorState as S;
+    let mut actions = Vec::new();
+    if !matches!(
+        state,
+        S::Finalizing | S::Failing { .. } | S::Cancelling { .. }
+    ) {
+        actions.push(A::Host(H::record(state, event, next_state)));
+    }
+    actions.extend([
         A::Host(H::CloseMailbox),
         A::Host(H::Cleanup),
         A::PublishShutdown,
         A::Host(H::SettlePublications),
         A::Host(H::Emit(MetricsAggregatorEvent::TerminationSettled)),
-    ]
+    ]);
+    actions
 }
 fn metrics_failed<'a>(
-    _: &'a MetricsAggregatorState,
+    state: &'a MetricsAggregatorState,
     event: &'a MetricsAggregatorEvent,
     _: &'a mut MetricsAggregatorContext,
 ) -> futures::future::BoxFuture<
@@ -1799,28 +1880,33 @@ fn metrics_failed<'a>(
     let MetricsAggregatorEvent::Error(error) = event else {
         unreachable!()
     };
-    let error = error.clone();
+    let next_state = MetricsAggregatorState::Failing {
+        error: error.clone(),
+    };
+    let actions = metrics_termination_actions(state, event, &next_state);
     Box::pin(async move {
         Ok(Transition {
-            next_state: MetricsAggregatorState::Failing { error },
-            actions: metrics_termination_actions(),
+            next_state,
+            actions,
         })
     })
 }
 fn metrics_cancelled<'a>(
-    _: &'a MetricsAggregatorState,
-    _: &'a MetricsAggregatorEvent,
+    state: &'a MetricsAggregatorState,
+    event: &'a MetricsAggregatorEvent,
     _: &'a mut MetricsAggregatorContext,
 ) -> futures::future::BoxFuture<
     'a,
     Result<Transition<MetricsAggregatorState, MetricsAggregatorAction>, obzenflow_fsm::FsmError>,
 > {
+    let next_state = MetricsAggregatorState::Cancelling {
+        reason: "Metrics cancellation requested".into(),
+    };
+    let actions = metrics_termination_actions(state, event, &next_state);
     Box::pin(async move {
         Ok(Transition {
-            next_state: MetricsAggregatorState::Cancelling {
-                reason: "Metrics cancellation requested".into(),
-            },
-            actions: metrics_termination_actions(),
+            next_state,
+            actions,
         })
     })
 }
@@ -1829,6 +1915,9 @@ fn metrics_cancelled<'a>(
 mod tests {
     use super::*;
     use obzenflow_core::event::observability::{CaptureScope, ObservabilityContext};
+    use obzenflow_core::event::payloads::supervisor_transition::{
+        SupervisorEventName as V, SupervisorStateName as N,
+    };
     use obzenflow_core::FlowId;
 
     use async_trait::async_trait;
@@ -2418,6 +2507,7 @@ mod tests {
                     downstream,
                 }],
             }],
+            execution: None,
         }
         .into();
 
@@ -2438,5 +2528,210 @@ mod tests {
         assert_eq!(snapshot.composite_boundary_traffic[0].events_total, 5);
         assert_eq!(snapshot.composite_member_health.len(), 1);
         assert_eq!(snapshot.composite_member_health[0].member_errors_total, 3);
+    }
+
+    fn transition_context() -> MetricsAggregatorContext {
+        use crate::stages::source::finite::fsm::tests::TestJournal;
+        let system_id = obzenflow_core::SystemId::new();
+        let journal = || {
+            Arc::new(TestJournal::<obzenflow_core::event::SystemEvent>::new(
+                JournalOwner::system(system_id),
+            ))
+        };
+        MetricsAggregatorResources {
+            journals: super::super::builder::MetricsJournals {
+                system_id,
+                coordination: journal(),
+                export: journal(),
+            },
+            system_journal: journal(),
+            stage_data_journals: HashMap::new(),
+            stage_error_journals: HashMap::new(),
+            backpressure_registry: None,
+            include_error_journals: true,
+            metrics_exporter: Arc::new(crate::metrics::RecordingSnapshots::default()),
+            metrics_store: MetricsStore::default(),
+            export_interval: std::time::Duration::from_secs(10),
+            system_id,
+            pipeline_writer: None,
+            stage_metadata: HashMap::new(),
+            composite_boundaries: Vec::new(),
+            execution: None,
+        }
+        .into()
+    }
+
+    fn policy_snapshot(
+        execution: crate::execution::RuntimeExecution,
+        stage_id: StageId,
+    ) -> obzenflow_core::metrics::AppMetricsSnapshot {
+        let mut ctx = transition_context();
+        ctx.stage_metadata.insert(
+            stage_id,
+            StageMetadata {
+                name: "authorize_payment".to_string(),
+                stage_type: StageType::Transform,
+                reference_mode: None,
+                flow_name: "payment_gateway_resilience_demo".to_string(),
+                flow_id: None,
+            },
+        );
+        ctx.execution = Some(execution);
+        ctx.build_app_metrics_snapshot()
+    }
+
+    #[test]
+    fn heartbeat_policy_resume_crossing_exports_active() {
+        use obzenflow_core::event::context::HeartbeatExecutionPolicy;
+        use obzenflow_core::ReaderGeneration;
+        let stage_id = StageId::new();
+        let execution = crate::execution::RuntimeExecution::resume_for_test(ReaderGeneration(1));
+        let dormant = policy_snapshot(execution.clone(), stage_id);
+        execution
+            .resume_control()
+            .expect("a resume has its control")
+            .record_generation_boundary(stage_id, ReaderGeneration(1));
+
+        let crossed = policy_snapshot(execution, stage_id);
+
+        assert_eq!(
+            dormant.stage_heartbeat_policy.get(&stage_id),
+            Some(&HeartbeatExecutionPolicy::DormantUntilLive)
+        );
+        assert_eq!(
+            crossed.stage_heartbeat_policy.get(&stage_id),
+            Some(&HeartbeatExecutionPolicy::Active)
+        );
+    }
+
+    #[test]
+    fn heartbeat_policy_replay_exports_suppressed() {
+        use obzenflow_core::event::context::HeartbeatExecutionPolicy;
+        let stage_id = StageId::new();
+
+        let snapshot = policy_snapshot(
+            crate::execution::RuntimeExecution::new(crate::execution::RuntimeMode::Replay, None),
+            stage_id,
+        );
+
+        assert_eq!(
+            snapshot.stage_heartbeat_policy.get(&stage_id),
+            Some(&HeartbeatExecutionPolicy::Suppressed)
+        );
+    }
+
+    async fn run_aggregator(
+        events: Vec<MetricsAggregatorEvent>,
+    ) -> (Vec<(N, V, N)>, MetricsAggregatorState) {
+        use crate::supervised_base::handler_supervised::SupervisorAction;
+        let mut ctx = transition_context();
+        let mut machine = build_metrics_aggregator_fsm();
+        let mut facts = Vec::new();
+        for event in events {
+            let actions = machine.handle(event, &mut ctx).await.unwrap();
+            facts.extend(actions.iter().filter_map(|action| match action {
+                MetricsAggregatorAction::Host(SupervisorAction::RecordTransition(fact)) => {
+                    Some((fact.from_state, fact.event, fact.to_state))
+                }
+                _ => None,
+            }));
+        }
+        (facts, machine.state().clone())
+    }
+
+    #[tokio::test]
+    async fn metrics_transitions_write_ordered_facts() {
+        use MetricsAggregatorEvent as E;
+        let started = [
+            (N::Created, V::Initialize, N::Initializing),
+            (N::Initializing, V::InitializationCompleted, N::Starting),
+            (N::Starting, V::StartRunning, N::Running),
+        ];
+        let start = || vec![E::Initialize, E::InitializationCompleted, E::StartRunning];
+        let (drained, _) = run_aggregator(
+            [
+                start(),
+                vec![
+                    E::ExportMetrics,
+                    E::ExportCompleted,
+                    E::ExportMetrics,
+                    E::StartDraining,
+                    E::ExportCompleted,
+                    E::ExportMetrics,
+                    E::ExportCompleted,
+                    E::FlowTerminal,
+                    E::FinalizationCompleted,
+                ],
+            ]
+            .concat(),
+        )
+        .await;
+        assert_eq!(
+            drained,
+            [
+                &started[..],
+                &[
+                    (N::Exporting, V::StartDraining, N::DrainingExport),
+                    (N::DrainingExport, V::ExportCompleted, N::Draining),
+                    (N::Draining, V::ExportMetrics, N::DrainingExport),
+                    (N::DrainingExport, V::ExportCompleted, N::Draining),
+                    (N::Draining, V::FlowTerminal, N::Finalizing),
+                ],
+            ]
+            .concat()
+        );
+        let (cancelled, _) = run_aggregator(
+            [
+                start(),
+                vec![
+                    E::StartDraining,
+                    E::Cancel,
+                    E::Error("lost".into()),
+                    E::TerminationSettled,
+                ],
+            ]
+            .concat(),
+        )
+        .await;
+        assert_eq!(
+            cancelled,
+            [
+                &started[..],
+                &[
+                    (N::Running, V::StartDraining, N::Draining),
+                    (N::Draining, V::Cancel, N::Cancelling),
+                ],
+            ]
+            .concat()
+        );
+        let (failed, _) = run_aggregator(
+            [
+                start(),
+                vec![E::Error("lost".into()), E::TerminationSettled],
+            ]
+            .concat(),
+        )
+        .await;
+        assert_eq!(
+            failed,
+            [&started[..], &[(N::Running, V::Error, N::Failing)]].concat()
+        );
+    }
+
+    #[tokio::test]
+    async fn metrics_export_omits_transition_fact() {
+        use MetricsAggregatorEvent as E;
+        let (facts, state) = run_aggregator(vec![
+            E::Initialize,
+            E::InitializationCompleted,
+            E::StartRunning,
+            E::ExportMetrics,
+            E::ExportCompleted,
+        ])
+        .await;
+        assert!(!facts
+            .iter()
+            .any(|(from, _, to)| *from == N::Exporting || *to == N::Exporting));
+        assert_eq!(state, MetricsAggregatorState::Running);
     }
 }

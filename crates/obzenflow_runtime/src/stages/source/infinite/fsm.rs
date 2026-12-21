@@ -12,6 +12,9 @@ use crate::stages::common::heartbeat::HeartbeatHandle;
 use crate::stages::common::stage_handle::{
     FORCE_SHUTDOWN_MESSAGE, STOP_REASON_TIMEOUT, STOP_REASON_USER_STOP,
 };
+use obzenflow_core::event::payloads::supervisor_transition::{
+    SupervisorEventName, SupervisorStateName,
+};
 
 use crate::stages::observer::StageLifecyclePhase;
 use obzenflow_core::event::context::StageType;
@@ -31,7 +34,6 @@ use std::sync::Arc;
 use crate::backpressure::BackpressureWriter;
 use crate::feed_plan::OutcomeContract;
 use crate::metrics::instrumentation::StageInstrumentation;
-use crate::stages::common::backpressure_activity_pulse::BackpressureActivityPulse;
 use crate::stages::observer::dispatch::run_stage_lifecycle_observers;
 use crate::stages::source::strategies::{CompletionCauseSlot, CompletionContext, CompletionGate};
 
@@ -226,6 +228,48 @@ pub enum InfiniteSourceEvent<H> {
     _Phantom(std::marker::PhantomData<H>),
 }
 
+impl<H> From<&InfiniteSourceState<H>> for SupervisorStateName {
+    fn from(state: &InfiniteSourceState<H>) -> Self {
+        match state {
+            InfiniteSourceState::Created => Self::Created,
+            InfiniteSourceState::Initializing => Self::Initializing,
+            InfiniteSourceState::Starting => Self::Starting,
+            InfiniteSourceState::Finalizing => Self::Finalizing,
+            InfiniteSourceState::AcquiringInput => Self::AcquiringInput,
+            InfiniteSourceState::Failing(_) => Self::Failing,
+            InfiniteSourceState::Cancelling(_) => Self::Cancelling,
+            InfiniteSourceState::Cancelled(_) => Self::Cancelled,
+            InfiniteSourceState::Initialized => Self::Initialized,
+            InfiniteSourceState::WaitingForGun => Self::WaitingForGun,
+            InfiniteSourceState::Running => Self::Running,
+            InfiniteSourceState::Draining => Self::Draining,
+            InfiniteSourceState::Drained => Self::Drained,
+            InfiniteSourceState::Failed(_) => Self::Failed,
+            InfiniteSourceState::_Phantom(_) => unreachable!(),
+        }
+    }
+}
+
+impl<H> From<&InfiniteSourceEvent<H>> for SupervisorEventName {
+    fn from(event: &InfiniteSourceEvent<H>) -> Self {
+        match event {
+            InfiniteSourceEvent::Initialize => Self::Initialize,
+            InfiniteSourceEvent::InitializationCompleted => Self::InitializationCompleted,
+            InfiniteSourceEvent::ActivationCompleted => Self::ActivationCompleted,
+            InfiniteSourceEvent::FinalizationCompleted => Self::FinalizationCompleted,
+            InfiniteSourceEvent::TerminationSettled => Self::TerminationSettled,
+            InfiniteSourceEvent::InputAcquired => Self::InputAcquired,
+            InfiniteSourceEvent::ResumeLiveInput => Self::ResumeLiveInput,
+            InfiniteSourceEvent::Ready => Self::Ready,
+            InfiniteSourceEvent::Start => Self::Start,
+            InfiniteSourceEvent::BeginDrain => Self::BeginDrain,
+            InfiniteSourceEvent::Completed => Self::Completed,
+            InfiniteSourceEvent::Error(_) => Self::Error,
+            InfiniteSourceEvent::_Phantom(_) => unreachable!(),
+        }
+    }
+}
+
 // Manual implementations for InfiniteSourceEvent
 impl<H> Clone for InfiniteSourceEvent<H> {
     fn clone(&self) -> Self {
@@ -387,7 +431,6 @@ pub struct InfiniteSourceResources<H> {
         VecDeque<crate::stages::common::supervision::backpressure_drain::PendingOutput>,
 
     /// Backpressure activity pulse accumulator (Hz UI animation driver).
-    pub(crate) backpressure_pulse: BackpressureActivityPulse,
 
     /// Start of the current backpressure stall episode; anchored at the
     /// first credit miss, cleared on successful reserve (FLOWIP-115e).
@@ -439,7 +482,6 @@ impl<H> InfiniteSourceResources<H> {
             backpressure_writer: init.backpressure_writer,
             output_contract: init.output_contract,
             pending_outputs: VecDeque::new(),
-            backpressure_pulse: BackpressureActivityPulse::new(),
             backpressure_stall: Default::default(),
             failure_causal_event_id: None,
             heartbeat: init.heartbeat,

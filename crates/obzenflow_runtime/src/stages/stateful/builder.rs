@@ -198,8 +198,6 @@ impl<H: UnifiedStatefulHandler + Clone + std::fmt::Debug + Send + Sync + 'static
             pending_outputs: std::collections::VecDeque::new(),
             pending_transition: None,
             pending_ack_upstream: None,
-            backpressure_pulse:
-                crate::stages::common::backpressure_activity_pulse::BackpressureActivityPulse::new(),
             backpressure_stall: Default::default(),
             heartbeat,
             catch_up,

@@ -85,7 +85,6 @@ impl<E: crate::supervised_base::with_external_events::ExternalControlEvent + Sen
 use crate::backpressure::{BackpressureWriter, StallEpisode};
 use crate::feed_plan::OutcomeContract;
 use crate::metrics::instrumentation::{HeldInput, StageInstrumentation};
-use crate::stages::common::backpressure_activity_pulse::BackpressureActivityPulse;
 use crate::stages::common::handler_error::StageFatal;
 use crate::stages::common::handlers::source::traits::SourceError;
 use crate::stages::common::handlers::source::SourceContinuation;
@@ -258,15 +257,35 @@ pub(crate) fn poll_error_summary(stage_name: &str, error: &SourceError) -> Strin
 
 /// Record-local rejections advanced the reader and terminal reports end it, so
 /// neither earns an idle backoff.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PollDelay {
+    Idle(Duration),
+    Retry(Duration),
+}
+
+impl PollDelay {
+    pub(crate) async fn wait(self, holds: crate::effects::InputHolds) {
+        match self {
+            Self::Idle(delay) => tokio::time::sleep(delay).await,
+            Self::Retry(delay) => holds.wait_to_retry(delay, None).await,
+        }
+    }
+}
+
 pub(crate) fn poll_error_backoff(
     error: &SourceError,
     backoff: &mut IdleBackoff,
-) -> Option<Duration> {
+    retry_after: Option<Duration>,
+) -> Option<PollDelay> {
     if error.is_terminal() || error.kind() == SourcePollErrorKind::Validation {
         backoff.reset();
         None
     } else {
-        Some(backoff.next_delay())
+        let delay = backoff.next_delay();
+        Some(match retry_after {
+            Some(floor) => PollDelay::Retry(delay.max(floor)),
+            None => PollDelay::Idle(delay),
+        })
     }
 }
 
@@ -549,7 +568,6 @@ pub(crate) struct SourceDrain<'a> {
     pub error_journal: &'a Arc<dyn Journal<ChainEvent>>,
     pub instrumentation: &'a Arc<StageInstrumentation>,
     pub backpressure_writer: &'a BackpressureWriter,
-    pub backpressure_pulse: &'a mut BackpressureActivityPulse,
     pub backpressure_stall: &'a mut StallEpisode,
     pub output_contract: Option<&'a OutcomeContract>,
 }
@@ -572,7 +590,6 @@ where
         error_journal,
         instrumentation,
         backpressure_writer,
-        backpressure_pulse,
         backpressure_stall,
         output_contract,
     } = drain;
@@ -608,7 +625,6 @@ where
             pending_parent: None,
             instrumentation,
             backpressure_writer,
-            backpressure_pulse: &mut *backpressure_pulse,
             backpressure_stall: &mut *backpressure_stall,
             output_contract,
             pending_outputs: &mut *pending_outputs,
@@ -646,13 +662,6 @@ where
                 // The external-event arm returns early above, so this only
                 // runs on a real wait.
                 backpressure_writer.record_wait(waited);
-                crate::stages::common::supervision::backpressure_drain::emit_blocked_pulse(
-                    waited,
-                    instrumentation,
-                    backpressure_writer,
-                    backpressure_pulse,
-                )
-                .await;
                 return Ok(Some(EventLoopDirective::Continue));
             }
         }
@@ -985,8 +994,8 @@ mod tests {
 
         let event = source_poll_error_record(writer_id, &rejected);
         assert!(terminal_poll_failure("orders", &rejected, &event).is_none());
-        assert_eq!(poll_error_backoff(&rejected, &mut backoff), None);
-        assert!(poll_error_backoff(&transport, &mut backoff).is_some());
+        assert_eq!(poll_error_backoff(&rejected, &mut backoff, None), None);
+        assert!(poll_error_backoff(&transport, &mut backoff, None).is_some());
 
         let event = source_poll_error_record(writer_id, &terminal);
         let failure = terminal_poll_failure("orders", &terminal, &event).expect("terminal");
@@ -995,7 +1004,7 @@ mod tests {
             failure.message,
             "Source 'orders' cannot continue: terminal source transport error: the input is unavailable"
         );
-        assert_eq!(poll_error_backoff(&terminal, &mut backoff), None);
+        assert_eq!(poll_error_backoff(&terminal, &mut backoff, None), None);
     }
 
     #[test]
@@ -1125,7 +1134,6 @@ mod tests {
             },
         );
 
-        let mut backpressure_pulse = BackpressureActivityPulse::new();
         let mut backpressure_stall = StallEpisode::default();
 
         let (sender, mut receiver, _watcher) = ChannelBuilder::<TestEvent, ()>::new()
@@ -1144,7 +1152,6 @@ mod tests {
                     error_journal: &error_journal,
                     instrumentation: &instrumentation,
                     backpressure_writer: &writer,
-                    backpressure_pulse: &mut backpressure_pulse,
                     backpressure_stall: &mut backpressure_stall,
                     output_contract: None,
                 },
@@ -1172,7 +1179,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn async_source_blocked_wait_offers_activity_pulse_without_journal_rows() {
+    async fn credit_wait_offers_no_observation() {
         if BackpressureWriter::is_bypass_enabled() {
             return;
         }
@@ -1207,7 +1214,6 @@ mod tests {
             stage_type: StageType::FiniteSource,
         };
 
-        let mut backpressure_pulse = BackpressureActivityPulse::new();
         let mut backpressure_stall = StallEpisode::default();
 
         // Keep the sender alive and never send: recv() pends, so the biased
@@ -1232,8 +1238,16 @@ mod tests {
             },
         );
 
-        // Each call waits one control cap and requeues; after the coalescer's
-        // one-second window elapses the pulse is appended.
+        let offered_captures = |execution: &RuntimeExecution| {
+            use obzenflow_core::event::observability::ObservationSource;
+            execution
+                .observations()
+                .snapshot()
+                .into_iter()
+                .map(|packet| (packet.capture, packet.records.len()))
+                .collect::<Vec<_>>()
+        };
+        let initial = offered_captures(&execution);
         for _ in 0..6 {
             let directive = drain_pending_outputs_async(
                 SourceDrain {
@@ -1245,7 +1259,6 @@ mod tests {
                     error_journal: &error_journal,
                     instrumentation: &instrumentation,
                     backpressure_writer: &writer,
-                    backpressure_pulse: &mut backpressure_pulse,
                     backpressure_stall: &mut backpressure_stall,
                     output_contract: None,
                 },
@@ -1265,20 +1278,11 @@ mod tests {
             .read_all_unordered()
             .await
             .expect("read data journal");
-        use obzenflow_core::event::observability::{ObservationRecord, ObservationSource};
         assert!(
             appended.is_empty(),
             "waiting must not append measurement rows"
         );
-        assert!(
-            execution
-                .observations()
-                .snapshot()
-                .iter()
-                .flat_map(|packet| &packet.records)
-                .any(|record| matches!(record, ObservationRecord::BackpressureActivity { .. })),
-            "blocked wait offers a live backpressure sample"
-        );
+        assert_eq!(offered_captures(&execution), initial);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1341,7 +1345,6 @@ mod tests {
                 error_journal: &error_journal,
                 instrumentation: &instrumentation,
                 backpressure_writer: &writer,
-                backpressure_pulse: &mut BackpressureActivityPulse::new(),
                 backpressure_stall: &mut StallEpisode::default(),
                 output_contract: None,
             },
@@ -1441,7 +1444,6 @@ mod tests {
                     error_journal: &self.error_journal,
                     instrumentation: &self.instrumentation,
                     backpressure_writer: &writer,
-                    backpressure_pulse: &mut BackpressureActivityPulse::new(),
                     backpressure_stall: &mut StallEpisode::default(),
                     output_contract: None,
                 },

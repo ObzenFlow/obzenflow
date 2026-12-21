@@ -2,16 +2,15 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-use obzenflow_core::event::observability::{ObservationRecord, ObservationSource};
 use obzenflow_core::event::EdgeLivenessState;
 use obzenflow_core::StageId;
+use obzenflow_runtime::stages::LivenessSnapshots;
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
-/// The existing liveness tests observe the live view while driving the flow.
-/// Measurements have no journal history; only the test retains seen states.
 #[derive(Default)]
 pub struct LivenessTrace {
-    pub source: Arc<Mutex<Option<Arc<dyn ObservationSource>>>>,
+    pub source: Arc<Mutex<Option<LivenessSnapshots>>>,
     pub states: Vec<(StageId, StageId, EdgeLivenessState)>,
 }
 
@@ -19,21 +18,34 @@ impl LivenessTrace {
     pub fn capture(&mut self) {
         let source = self.source.lock().unwrap().clone();
         let Some(source) = source else { return };
-        for packet in source.snapshot() {
-            for record in packet.records {
-                if let ObservationRecord::EdgeLiveness {
-                    upstream,
-                    reader,
-                    state,
-                    ..
-                } = record
-                {
-                    let value = (upstream, reader, state);
-                    if !self.states.contains(&value) {
-                        self.states.push(value);
-                    }
+        source.with_read(|stages| {
+            for edge in stages.values().flat_map(|stage| &stage.edges) {
+                let last = self
+                    .states
+                    .iter()
+                    .rev()
+                    .find(|(upstream, reader, _)| {
+                        *upstream == edge.upstream && *reader == edge.reader
+                    })
+                    .map(|(_, _, state)| *state);
+                if last != Some(edge.state) {
+                    self.states.push((edge.upstream, edge.reader, edge.state));
                 }
             }
-        }
+        });
+    }
+
+    pub fn readers_healthy_again(&self) -> HashSet<StageId> {
+        self.states
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, _, state))| *state != EdgeLivenessState::Healthy)
+            .filter(|(index, (upstream, reader, _))| {
+                self.states[index + 1..]
+                    .iter()
+                    .any(|later| *later == (*upstream, *reader, EdgeLivenessState::Healthy))
+            })
+            .map(|(_, (_, reader, _))| *reader)
+            .collect()
     }
 }

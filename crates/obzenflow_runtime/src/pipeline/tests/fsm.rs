@@ -238,3 +238,160 @@ fn rebuild_unheld_omits_cancel() {
     sinks.hold(StageId::new());
     assert!(sinks.ends_run());
 }
+
+mod transitions {
+    use crate::pipeline::fsm::{
+        build_pipeline_fsm_with_initial, PipelineAction, PipelineContext, PipelineFsmEvent as E,
+        PipelineFsmState as S,
+    };
+    use crate::pipeline::tests::support::{source_sink_topology_with_source, test_context};
+    use crate::stages::common::stage_handle::{StageAck, StageError, StageFailure, StageMilestone};
+    use crate::stages::source::finite::fsm::tests::TestJournal;
+    use obzenflow_core::event::payloads::supervisor_transition::{
+        SupervisorEventName as V, SupervisorStateName as N,
+    };
+    use obzenflow_core::journal::journal_owner::JournalOwner;
+    use obzenflow_core::{StageId, SystemId};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn context() -> PipelineContext {
+        let system_id = SystemId::new();
+        test_context(
+            source_sink_topology_with_source().0,
+            system_id,
+            Arc::new(TestJournal::new(JournalOwner::system(system_id))),
+        )
+    }
+
+    fn records(actions: &[PipelineAction]) -> Vec<(N, V, N)> {
+        actions
+            .iter()
+            .filter_map(|action| match action {
+                PipelineAction::RecordTransition(fact) => {
+                    Some((fact.from_state, fact.event, fact.to_state))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn pipeline_transitions_write_ordered_facts() {
+        let mut facts = Vec::new();
+        let mut ctx = context();
+        let mut fsm = build_pipeline_fsm_with_initial(S::Created);
+        for event in [E::Bootstrap, E::RegistrationCompleted] {
+            facts.extend(records(&fsm.handle(event, &mut ctx).await.unwrap()));
+        }
+        let mut ctx = context();
+        let mut fsm = build_pipeline_fsm_with_initial(S::InitializingStages);
+        for event in [
+            E::PhaseSatisfied,
+            E::PhaseSatisfied,
+            E::ReadyPublished,
+            E::Start,
+            E::StartPublished,
+            E::PhaseSatisfied,
+            E::RunningPublished,
+            E::PhaseSatisfied,
+            E::PhaseSatisfied,
+            E::TerminalPublished,
+            E::PhaseSatisfied,
+            E::FinalizationCompleted { error: None },
+        ] {
+            facts.extend(records(&fsm.handle(event, &mut ctx).await.unwrap()));
+        }
+        assert!(matches!(fsm.state(), S::Finished { .. }));
+        assert_eq!(
+            facts,
+            [
+                (N::Created, V::Bootstrap, N::Registering),
+                (N::Registering, V::RegistrationCompleted, N::FailingChildren),
+                (
+                    N::InitializingStages,
+                    V::PhaseSatisfied,
+                    N::StartingConsumers
+                ),
+                (N::StartingConsumers, V::PhaseSatisfied, N::PublishingReady),
+                (N::PublishingReady, V::ReadyPublished, N::ReadyForRun),
+                (N::ReadyForRun, V::Start, N::PublishingStart),
+                (N::PublishingStart, V::StartPublished, N::StartingSources),
+                (N::StartingSources, V::PhaseSatisfied, N::PublishingRunning),
+                (N::PublishingRunning, V::RunningPublished, N::Running),
+                (N::Running, V::PhaseSatisfied, N::Draining),
+                (N::Draining, V::PhaseSatisfied, N::PublishingTerminal),
+                (
+                    N::PublishingTerminal,
+                    V::TerminalPublished,
+                    N::FinalizingMetrics
+                ),
+                (
+                    N::FinalizingMetrics,
+                    V::PhaseSatisfied,
+                    N::PublishingFinalMarker
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn pipeline_child_acknowledged_omits_fact() {
+        let mut ctx = context();
+        let stage_id = StageId::new();
+        ctx.outstanding_milestones.insert(stage_id.into());
+        let mut fsm = build_pipeline_fsm_with_initial(S::InitializingStages);
+        let actions = fsm
+            .handle(
+                E::ChildAcknowledged(StageAck {
+                    stage_id,
+                    milestone: StageMilestone::Initialized,
+                    snapshot: Default::default(),
+                }),
+                &mut ctx,
+            )
+            .await
+            .unwrap();
+        assert!(actions.is_empty());
+        assert_eq!(fsm.state(), &S::InitializingStages);
+    }
+
+    #[tokio::test]
+    async fn graceful_stop_draining_omits_fact() {
+        let mut ctx = context();
+        let mut fsm = build_pipeline_fsm_with_initial(S::Draining);
+        let actions = fsm
+            .handle(
+                E::GracefulStop {
+                    timeout: Duration::from_secs(5),
+                },
+                &mut ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(fsm.state(), &S::Draining);
+        assert!(matches!(
+            actions.as_slice(),
+            [PipelineAction::StopSources, PipelineAction::Publish { .. }]
+        ));
+    }
+
+    #[tokio::test]
+    async fn pipeline_late_failure_keeps_marker_last() {
+        for event in [
+            E::ChildFailed(StageFailure {
+                stage_id: StageId::new(),
+                cause: StageError::Other("late".into()),
+                snapshot: Default::default(),
+            }),
+            E::OperationalFailure {
+                message: "late".into(),
+            },
+        ] {
+            let mut ctx = context();
+            let mut fsm = build_pipeline_fsm_with_initial(S::PublishingFinalMarker);
+            assert!(fsm.handle(event, &mut ctx).await.unwrap().is_empty());
+            assert_eq!(fsm.state(), &S::PublishingFinalMarker);
+        }
+    }
+}

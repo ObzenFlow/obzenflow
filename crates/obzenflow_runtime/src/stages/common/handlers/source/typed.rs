@@ -152,7 +152,7 @@ struct DrivenReads<Output> {
     recorded: Option<crate::replay::ReplayDriver>,
     emitted: Option<ChainEvent>,
     held: Option<ChainEvent>,
-    found_at: Option<Instant>,
+    held_since: Option<Instant>,
 }
 
 impl<Output: OneFactOutcome + Send + Sync + 'static> DrivenReads<Output> {
@@ -169,7 +169,7 @@ impl<Output: OneFactOutcome + Send + Sync + 'static> DrivenReads<Output> {
             recorded: None,
             emitted: None,
             held: None,
-            found_at: None,
+            held_since: None,
         }
     }
 
@@ -238,9 +238,9 @@ impl<Output: OneFactOutcome + Send + Sync + 'static> DrivenReads<Output> {
     }
 
     async fn invocation(&mut self) -> ErasedSourceInvocation {
-        self.found_at = None;
+        self.held_since = None;
         let invocation = self.read_invocation().await;
-        invocation.with_found_at(self.found_at.take())
+        invocation.with_held_since(self.held_since.take())
     }
 
     async fn read_invocation(&mut self) -> ErasedSourceInvocation {
@@ -346,14 +346,19 @@ impl<Output: OneFactOutcome + Send + Sync + 'static> DrivenReads<Output> {
             if let Err(error) = effects.cross_to_live().await {
                 return Some(effect_end(effects, &error));
             }
-            if let Err(error) = self.read.ready().await {
+            if let Err(error) = effects
+                .input_holds()
+                .wait_for_event(self.read.ready())
+                .await
+            {
                 return Some(ErasedSourceInvocation::handler_error(error));
             }
-            self.found_at = Some(Instant::now());
+            self.held_since = Some(Instant::now());
         }
-        if let Some(at) = self.retry_at {
-            tokio::time::sleep_until(at).await;
-            self.retry_at = None;
+        let now = tokio::time::Instant::now();
+        if let Some(at) = self.retry_at.take().filter(|at| *at > now) {
+            effects.input_holds().wait_to_retry(at - now, None).await;
+            self.held_since = Some(Instant::now());
         }
         None
     }

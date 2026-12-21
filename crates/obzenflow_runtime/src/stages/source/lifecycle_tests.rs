@@ -19,6 +19,7 @@ use crate::systems::Port;
 use async_trait::async_trait;
 use futures::FutureExt;
 use obzenflow_core::event::context::StageType;
+use obzenflow_core::event::observability::StageActivity;
 use obzenflow_core::event::payloads::effect_payload::{
     EffectAttemptOrdinal, EffectOutcomePayload, EffectRecord,
 };
@@ -27,6 +28,7 @@ use obzenflow_core::event::payloads::execution_payload::{
 };
 use obzenflow_core::event::payloads::flow_control_payload::EofKind;
 use obzenflow_core::event::status::processing_status::ErrorKind;
+use obzenflow_core::event::types::DurationMs;
 use obzenflow_core::event::{
     ChainPayload, JournalRecord, SourceDiagnosticReason, StageFatalCode, StageFatalReason,
 };
@@ -1008,12 +1010,22 @@ trait LimitedInput: Send + Sync {
     ) -> Result<FiniteRead<Marker, NextLimited>, obzenflow_runtime::queries::QueryError>;
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct Limited {
     calls: Arc<std::sync::Mutex<Vec<tokio::time::Instant>>>,
+    delay: Duration,
 }
 
 const LIMITED_DELAY: Duration = Duration::from_millis(300);
+
+impl Default for Limited {
+    fn default() -> Self {
+        Self {
+            calls: Arc::default(),
+            delay: LIMITED_DELAY,
+        }
+    }
+}
 
 #[async_trait]
 impl LimitedInput for Limited {
@@ -1032,7 +1044,7 @@ impl LimitedInput for Limited {
                 SourcePollErrorKind::Transport,
                 SourceDiagnosticReason::RateLimited,
             )
-            .with_retry_after(LIMITED_DELAY)),
+            .with_retry_after(self.delay)),
             (_, 0) => Ok(FiniteRead::Batch {
                 records: vec![Marker::Row],
                 next: NextLimited(1),
@@ -1106,6 +1118,94 @@ async fn rate_limited_read_keeps_one_cursor() {
         .collect();
     assert_eq!(scheduled, [(1, 2)], "the failed attempt schedules the next");
     assert_eq!(facts(&data), 1);
+}
+
+async fn limited_source(
+    delay: Duration,
+) -> (
+    StageId,
+    crate::stages::common::heartbeat::LivenessSnapshots,
+    Journals,
+    impl SupervisorHandle<Event = finite::FiniteSourceEvent<impl UnifiedAsyncFiniteSourceHandler>>,
+) {
+    let limited = Limited {
+        delay,
+        ..Limited::default()
+    };
+    let (source, ports, declarations) =
+        admitted::<dyn UnifiedAsyncFiniteSourceHandler, _>(LimitedRows(Port::to(limited)));
+    let (stage, resources, journals) = resources_with_ports(ports, declarations).await;
+    let liveness = resources.liveness_snapshots.clone();
+    let config = finite::FiniteSourceConfig::new(stage, "input", "lifecycle");
+    let handle = finite::AsyncFiniteSourceBuilder::new(source, config, resources)
+        .build()
+        .await
+        .unwrap();
+    for event in [
+        finite::FiniteSourceEvent::Initialize,
+        finite::FiniteSourceEvent::Ready,
+        finite::FiniteSourceEvent::Start,
+    ] {
+        handle.send_event(event).await.unwrap();
+    }
+    (stage, liveness, journals, handle)
+}
+
+#[tokio::test(start_paused = true)]
+async fn source_retry_wait_reports_waiting_to_retry() {
+    let (stage, liveness, _, handle) = limited_source(Duration::from_secs(5)).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let snapshot = liveness.get(stage).expect("the heartbeat ticks");
+    assert!(
+        matches!(snapshot.activity, StageActivity::WaitingToRetry),
+        "{:?}",
+        snapshot.activity
+    );
+    assert_eq!(snapshot.handler_blocked_ms, None);
+    tokio::time::timeout(Duration::from_secs(30), handle.wait_for_completion())
+        .await
+        .expect("source terminates")
+        .expect("source completes");
+}
+
+#[tokio::test(start_paused = true)]
+async fn source_retry_after_marks_no_unit() {
+    let (stage, liveness, _, handle) = limited_source(Duration::from_secs(5)).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let snapshot = liveness.get(stage).expect("the heartbeat ticks");
+    assert!(
+        snapshot.unit_activity.is_empty(),
+        "{:?}",
+        snapshot.unit_activity
+    );
+    tokio::time::timeout(Duration::from_secs(30), handle.wait_for_completion())
+        .await
+        .expect("source terminates")
+        .expect("source completes");
+}
+
+#[tokio::test(start_paused = true)]
+async fn source_retry_wait_counts_no_duration() {
+    let (_, _, journals, handle) = limited_source(Duration::from_secs(5)).await;
+    tokio::time::timeout(Duration::from_secs(30), handle.wait_for_completion())
+        .await
+        .expect("source terminates")
+        .expect("source completes");
+    let rows = journals.data.read_all_unordered().await.unwrap();
+    let fact = rows
+        .iter()
+        .find(|row| matches!(row.payload, ChainPayload::Fact(_)))
+        .expect("the retried read records its row");
+    let duration = fact
+        .envelope
+        .observability
+        .as_ref()
+        .and_then(|packet| packet.processing_time)
+        .expect("the record ends its poll");
+    assert!(
+        duration < MetricsDuration::from_secs(5),
+        "the retry wait counts in the duration: {duration:?}"
+    );
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1544,6 +1644,89 @@ async fn held_member_past_deadline_commits_once() {
         .count();
     assert_eq!(members, 1, "the held member commits once");
     assert_eq!(facts(&rows), 1, "the held member advances to its record");
+}
+
+async fn channel_source(
+    journal: Option<Arc<TestJournal<ChainEvent>>>,
+) -> (
+    StageId,
+    crate::stages::common::heartbeat::LivenessSnapshots,
+    crate::events::SourceSender<Row>,
+    impl SupervisorHandle<Event = infinite::InfiniteSourceEvent<impl UnifiedAsyncInfiniteSourceHandler>>,
+) {
+    let (sender, receiver) = source_channel::<Row>(1);
+    let (source, ports, declarations) =
+        admitted::<dyn UnifiedAsyncInfiniteSourceHandler, _>(ChannelRows(Port::to(receiver)));
+    let (stage, mut resources, _) = resources_with_ports(ports, declarations).await;
+    if let Some(journal) = journal {
+        resources.data_journal = journal;
+    }
+    let liveness = resources.liveness_snapshots.clone();
+    let config = infinite::InfiniteSourceConfig::new(stage, "input", "lifecycle");
+    let handle = infinite::AsyncInfiniteSourceBuilder::new(source, config, resources)
+        .build()
+        .await
+        .unwrap();
+    for event in [
+        infinite::InfiniteSourceEvent::Initialize,
+        infinite::InfiniteSourceEvent::Ready,
+        infinite::InfiniteSourceEvent::Start,
+    ] {
+        handle.send_event(event).await.unwrap();
+    }
+    (stage, liveness, sender, handle)
+}
+
+#[tokio::test(start_paused = true)]
+async fn push_read_awaiting_event_reports_polling() {
+    let (stage, liveness, _sender, handle) = channel_source(None).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let snapshot = liveness.get(stage).expect("the heartbeat ticks");
+    assert!(
+        matches!(snapshot.activity, StageActivity::Polling),
+        "{:?}",
+        snapshot.activity
+    );
+    assert_eq!(snapshot.handler_blocked_ms, None);
+    handle
+        .send_event(infinite::InfiniteSourceEvent::BeginDrain)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), handle.wait_for_completion())
+        .await
+        .expect("source terminates")
+        .expect("source completes");
+}
+
+#[tokio::test(start_paused = true)]
+async fn push_read_event_arrival_starts_hold() {
+    let stage = StageId::new();
+    let journal = Arc::new(TestJournal::<ChainEvent>::new(JournalOwner::stage(stage)));
+    let (writing, release) = journal.block_matching_append(|event| {
+        event.event_type() == obzenflow_core::event::vocabulary::event::RECEIVED
+    });
+    let (stage, liveness, sender, handle) = channel_source(Some(journal)).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    sender.send(Row).await.expect("the channel has space");
+    notified(&writing).await;
+    tokio::time::sleep(Duration::from_millis(3_500)).await;
+    let snapshot = liveness.get(stage).expect("the heartbeat ticks");
+    let held = snapshot
+        .handler_blocked_ms
+        .expect("the read holds its event");
+    assert!(
+        held < DurationMs(5_000),
+        "the hold counts the wait for the event: {held:?}"
+    );
+    release.notify_one();
+    handle
+        .send_event(infinite::InfiniteSourceEvent::BeginDrain)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), handle.wait_for_completion())
+        .await
+        .expect("source terminates")
+        .expect("source completes");
 }
 
 #[tokio::test]

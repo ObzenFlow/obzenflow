@@ -13,6 +13,9 @@ use crate::stages::observer::StageLifecyclePhase;
 use obzenflow_core::event::payloads::flow_control_payload::{
     EofCause, EofKind, FlowControlPayload,
 };
+use obzenflow_core::event::payloads::supervisor_transition::{
+    SupervisorEventName, SupervisorStateName,
+};
 use obzenflow_core::event::provenance::FlowContext;
 use obzenflow_core::event::{ChainEventFactory, ChainPayload};
 use obzenflow_core::journal::Journal;
@@ -39,7 +42,6 @@ use crate::messaging::upstream_subscription::{ContractConfig, ContractsWiring, R
 use crate::messaging::UpstreamSubscription;
 use crate::metrics::instrumentation::StageInstrumentation;
 use crate::pipeline::config::CycleGuardConfig;
-use crate::stages::common::backpressure_activity_pulse::BackpressureActivityPulse;
 use crate::stages::common::control_strategies::SignalGate;
 use crate::stages::common::handlers::transform::traits::UnifiedTransformHandler;
 use crate::stages::common::heartbeat::HeartbeatHandle;
@@ -591,6 +593,51 @@ pub enum TransformEvent<H> {
     _Phantom(PhantomData<H>),
 }
 
+impl<H> From<&TransformState<H>> for SupervisorStateName {
+    fn from(state: &TransformState<H>) -> Self {
+        match state {
+            TransformState::Created => Self::Created,
+            TransformState::Initializing => Self::Initializing,
+            TransformState::Starting => Self::Starting,
+            TransformState::Finalizing => Self::Finalizing,
+            TransformState::Failing(_) => Self::Failing,
+            TransformState::Cancelling(_) => Self::Cancelling,
+            TransformState::Cancelled(_) => Self::Cancelled,
+            TransformState::Initialized => Self::Initialized,
+            TransformState::Running => Self::Running,
+            TransformState::Draining => Self::Draining,
+            TransformState::ClosingCycle => Self::ClosingCycle,
+            TransformState::Drained => Self::Drained,
+            TransformState::Holding => Self::Holding,
+            TransformState::Held => Self::Held,
+            TransformState::Failed(_) => Self::Failed,
+            TransformState::_Phantom(_) => unreachable!(),
+        }
+    }
+}
+
+impl<H> From<&TransformEvent<H>> for SupervisorEventName {
+    fn from(event: &TransformEvent<H>) -> Self {
+        match event {
+            TransformEvent::Initialize => Self::Initialize,
+            TransformEvent::InitializationCompleted => Self::InitializationCompleted,
+            TransformEvent::ActivationCompleted => Self::ActivationCompleted,
+            TransformEvent::FinalizationCompleted => Self::FinalizationCompleted,
+            TransformEvent::TerminationSettled => Self::TerminationSettled,
+            TransformEvent::Ready => Self::Ready,
+            TransformEvent::ReceivedEOF => Self::ReceivedEof,
+            TransformEvent::BeginDrain => Self::BeginDrain,
+            TransformEvent::DrainComplete => Self::DrainComplete,
+            TransformEvent::CycleDrained => Self::CycleDrained,
+            TransformEvent::CycleClosed => Self::CycleClosed,
+            TransformEvent::RecordingEnded => Self::RecordingEnded,
+            TransformEvent::HoldSettled => Self::HoldSettled,
+            TransformEvent::Error(_) => Self::Error,
+            TransformEvent::_Phantom(_) => unreachable!(),
+        }
+    }
+}
+
 // Manual implementations for TransformEvent
 impl<H> Clone for TransformEvent<H> {
     fn clone(&self) -> Self {
@@ -854,7 +901,6 @@ pub(crate) struct TransformResources<H: UnifiedTransformHandler> {
     pub(crate) pending_ack_upstream: Option<StageId>,
 
     /// Backpressure activity pulse accumulator (Hz UI animation driver).
-    pub(crate) backpressure_pulse: BackpressureActivityPulse,
 
     /// Start of the current backpressure stall episode; anchored at the
     /// first credit miss, cleared on successful reserve (FLOWIP-115e).

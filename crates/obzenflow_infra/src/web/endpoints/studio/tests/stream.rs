@@ -110,27 +110,23 @@ async fn initial_prefix_includes_every_atomic_member_and_stays_fixed_while_taili
 }
 
 #[tokio::test(start_paused = true)]
-async fn two_connections_coalesce_live_and_attached_observations_on_one_deadline_under_busy_facts()
-{
+async fn throughput_under_busy_facts_keeps_deadline() {
     use obzenflow_adapters::monitoring::MetricsReadModel;
     use obzenflow_core::event::observability::*;
     use obzenflow_core::metrics::{
         AppMetricsSnapshot, MetricsSnapshotExporter, ThroughputMeasurement,
     };
     use obzenflow_core::time::MetricsDuration;
-    use obzenflow_runtime::metrics::observations::LatestObservationMap;
 
     for interval_ms in [250, 500] {
         let system = SystemId::new();
         let stage = StageId::new();
         let journal = Arc::new(MemoryJournal::with_owner(JournalOwner::system(system)));
         let model = Arc::new(MetricsReadModel::default());
-        let observations = Arc::new(LatestObservationMap::default());
         let scope = CaptureScope {
             flow_id: FlowId::new(),
             resume_generation: Default::default(),
         };
-        observations.activate_scope(scope);
         let stamp = |sequence| CaptureStamp {
             capture_scope: scope,
             observer: system.into(),
@@ -151,18 +147,6 @@ async fn two_connections_coalesce_live_and_attached_observations_on_one_deadline
             );
             model.publish_app_snapshot(snapshot);
         };
-        let edge = |sequence| {
-            let mut packet = ObservabilityContext::new(stamp(sequence));
-            packet.records.push(ObservationRecord::EdgeLiveness {
-                upstream: stage,
-                reader: stage,
-                state: EdgeLivenessState::Healthy,
-                idle_ms: obzenflow_core::event::types::DurationMs(0),
-                last_reader_seq: None,
-                last_event_id: None,
-            });
-            packet
-        };
         publish(7);
         let (closing, receiver) = watch::channel(false);
         let endpoint = StudioUpdatesEndpoint::new(
@@ -173,7 +157,6 @@ async fn two_connections_coalesce_live_and_attached_observations_on_one_deadline
                 Default::default(),
             )
             .unwrap()
-            .with_observations(observations.clone())
             .with_throughput(model.clone()),
             None,
             receiver,
@@ -195,7 +178,6 @@ async fn two_connections_coalesce_live_and_attached_observations_on_one_deadline
             assert!(frame_payload(&initial).get("capture").is_none());
         }
         publish(8);
-        observations.offer(edge(8));
         // Leave one full reader polling interval before the observation deadline.
         tokio::time::advance(Duration::from_millis(interval_ms - 20)).await;
         let fact = append(
@@ -210,7 +192,6 @@ async fn two_connections_coalesce_live_and_attached_observations_on_one_deadline
             "live observations cannot bypass the observation deadline"
         );
         publish(9);
-        observations.offer(edge(9));
         tokio::time::advance(Duration::from_millis(20)).await;
         for client in [&mut fast, &mut slow] {
             loop {
@@ -223,28 +204,8 @@ async fn two_connections_coalesce_live_and_attached_observations_on_one_deadline
                     assert!(frame.id.is_none());
                     break;
                 }
-                if frame.event.as_deref() == Some("edge_liveness") {
-                    assert_eq!(frame_payload(&frame)["capture"]["capture_seq"], 9);
-                    assert!(frame.id.is_none());
-                }
             }
         }
-        let mut attached = SystemEvent::new(
-            system.into(),
-            SystemPayload::PipelineLifecycle(PipelineLifecycleEvent::Starting),
-        );
-        attached.envelope.observability = Some(edge(10));
-        let attached = journal.append(attached, Default::default()).await.unwrap();
-        assert_eq!(fast.next().await.unwrap().id, Some(cursor(&attached)));
-        assert!(
-            futures::poll!(fast.next()).is_pending(),
-            "journal attachments cannot bypass the same deadline"
-        );
-        tokio::time::advance(Duration::from_millis(interval_ms)).await;
-        let attached = fast.next().await.unwrap();
-        assert_eq!(attached.event.as_deref(), Some("edge_liveness"));
-        assert_eq!(frame_payload(&attached)["capture"]["capture_seq"], 10);
-        assert!(attached.id.is_none());
         // A ready prefix of records that produce no public frame must not
         // starve a due measurement or force the reader to reach physical EOF.
         for sequence in 0..128 {
@@ -289,6 +250,82 @@ async fn two_connections_coalesce_live_and_attached_observations_on_one_deadline
             Some("server_shutdown")
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn heartbeat_tick_sends_no_liveness_frame() {
+    use obzenflow_core::event::observability::{ObservationRecord, ObservationSource};
+    use obzenflow_runtime::execution::{RuntimeExecution, RuntimeMode};
+    use obzenflow_runtime::metrics::instrumentation::StageInstrumentation;
+    use obzenflow_runtime::stages::{new_liveness_snapshots, HeartbeatConfig};
+    use obzenflow_runtime::testing::{spawn_heartbeat, HeartbeatState};
+
+    let system = SystemId::new();
+    let (upstream, reader) = (StageId::new(), StageId::new());
+    let journal = Arc::new(MemoryJournal::with_owner(JournalOwner::system(system)));
+    let execution = RuntimeExecution::new(RuntimeMode::Live, None);
+    let instrumentation = Arc::new(StageInstrumentation::new());
+    instrumentation.bind_observations(FlowId::new(), reader.into(), &execution);
+    let heartbeat = spawn_heartbeat(
+        reader,
+        "reader".to_string(),
+        instrumentation,
+        new_liveness_snapshots(),
+        HeartbeatState::new(vec![upstream]),
+        HeartbeatConfig {
+            interval: Duration::from_secs(1),
+            ..HeartbeatConfig::default()
+        },
+        execution.clone(),
+    );
+    tokio::task::yield_now().await;
+    let (closing, receiver) = watch::channel(false);
+    let endpoint = StudioUpdatesEndpoint::new(
+        journal.clone(),
+        StudioProjection::new(
+            vec![],
+            ContractBoundaryAliases::default(),
+            Default::default(),
+        )
+        .unwrap()
+        .with_observations(execution.observations().clone()),
+        None,
+        receiver,
+    )
+    .with_observation_interval(Duration::from_millis(250));
+    let mut body = open(&endpoint, None).await;
+    assert_eq!(
+        body.next().await.unwrap().event.as_deref(),
+        Some("bootstrap")
+    );
+    for _ in 0..8 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+    }
+    assert!(execution
+        .observations()
+        .snapshot()
+        .iter()
+        .any(|packet| packet
+            .records
+            .iter()
+            .any(|record| matches!(record, ObservationRecord::StageHeartbeat { .. }))));
+    drop(heartbeat);
+    append(
+        journal.as_ref(),
+        system.into(),
+        SystemPayload::PipelineLifecycle(PipelineLifecycleEvent::Drained),
+    )
+    .await;
+    closing.send(true).unwrap();
+    let rest: Vec<_> = body.collect().await;
+
+    assert_eq!(
+        rest.iter()
+            .map(|frame| frame.event.as_deref())
+            .collect::<Vec<_>>(),
+        [Some("flow_lifecycle"), Some("server_shutdown")]
+    );
 }
 
 async fn append(
@@ -587,11 +624,15 @@ async fn fresh_valid_resume_and_missing_cursor_converge_on_terminal_snapshot() {
 
 #[tokio::test]
 async fn reconnect_after_fact_recovers_measurements_only_after_factual_catch_up() {
+    use obzenflow_adapters::monitoring::MetricsReadModel;
     use obzenflow_core::event::observability::*;
     use obzenflow_core::event::payloads::execution_payload::{
         CircuitBreakerFact, CircuitBreakerOpenTrigger,
     };
-    use obzenflow_runtime::metrics::observations::LatestObservationMap;
+    use obzenflow_core::metrics::{
+        AppMetricsSnapshot, MetricsSnapshotExporter, ThroughputMeasurement,
+    };
+    use obzenflow_core::time::MetricsDuration;
 
     let system = SystemId::new();
     let stage = StageId::new();
@@ -608,29 +649,25 @@ async fn reconnect_after_fact_recovers_measurements_only_after_factual_catch_up(
         flow_id: FlowId::new(),
         resume_generation: Default::default(),
     };
-    let source = Arc::new(LatestObservationMap::default());
-    source.activate_scope(scope);
-    let sample = |seq| {
-        let mut packet = ObservabilityContext::new(CaptureStamp {
-            capture_scope: scope,
-            observer: stage.into(),
-            capture_seq: CaptureSeq(seq),
-            capture_reason: CaptureReason::Periodic,
-            observed_at_ms: seq,
-        });
-        packet
-            .records
-            .push(ObservationRecord::BackpressureActivity {
-                window_ms: 1_000,
-                delayed_events: seq,
-                delay_ms_total: seq,
-                delay_ms_max: 1,
-                min_credit: Some(0),
-                limiting_downstream_stage_id: None,
-            });
-        packet
-    };
-    let mut opened = ChainEventFactory::execution_event(
+    let model = Arc::new(MetricsReadModel::default());
+    let mut throughput = AppMetricsSnapshot::default();
+    throughput.throughput.stages.insert(
+        stage,
+        ThroughputMeasurement {
+            capture: CaptureStamp {
+                capture_scope: scope,
+                observer: system.into(),
+                capture_seq: CaptureSeq(11),
+                capture_reason: CaptureReason::Periodic,
+                observed_at_ms: 11,
+            },
+            event_delta: 21,
+            elapsed: MetricsDuration::from_millis(500),
+            events_per_second: 42.0,
+        },
+    );
+    model.publish_app_snapshot(throughput);
+    let opened = ChainEventFactory::execution_event(
         stage.into(),
         ExecutionPayload::CircuitBreaker(CircuitBreakerFact::Opened {
             unit: "worker".into(),
@@ -646,12 +683,10 @@ async fn reconnect_after_fact_recovers_measurements_only_after_factual_catch_up(
         }),
     )
     .with_flow_context(FlowContext::new("worker", stage));
-    opened.envelope.observability = Some(sample(3));
     let opened = stage_journal
         .append(opened, Default::default())
         .await
         .unwrap();
-    source.offer(sample(11));
     let (closing, receiver) = watch::channel(false);
     let endpoint = StudioUpdatesEndpoint::new(
         journal.clone(),
@@ -661,7 +696,7 @@ async fn reconnect_after_fact_recovers_measurements_only_after_factual_catch_up(
             Default::default(),
         )
         .unwrap()
-        .with_observations(source),
+        .with_throughput(model),
         Some(RuntimeInstanceId::new()),
         receiver,
     )
@@ -694,7 +729,7 @@ async fn reconnect_after_fact_recovers_measurements_only_after_factual_catch_up(
         .unwrap();
     let measurement_index = resumed
         .iter()
-        .position(|frame| frame_payload(frame).get("capture").is_some())
+        .position(|frame| frame.event.as_deref() == Some("throughput_update"))
         .unwrap();
     assert!(
         terminal_index < measurement_index,
@@ -702,11 +737,10 @@ async fn reconnect_after_fact_recovers_measurements_only_after_factual_catch_up(
     );
     let measurement = &resumed[measurement_index];
     assert!(measurement.id.is_none());
-    let body = frame_payload(measurement);
-    assert_eq!(body["capture"]["capture_seq"], 11);
-    assert_eq!(body["timestamp_ms"], 11);
-    assert!(body.get("revision").is_none() && body.get("origin").is_none());
-    assert!(body.get("state").is_none() && body.get("state_to").is_none());
+    assert_eq!(
+        frame_payload(measurement)["stages"][0]["measurement"]["capture"]["capture_seq"],
+        11
+    );
     assert_eq!(
         resumed.last().unwrap().event.as_deref(),
         Some("server_shutdown")
@@ -2332,4 +2366,71 @@ async fn ready_records_are_delivered_before_a_later_pending_read_settles() {
     drop(body);
     probe.dropped.notified().await;
     reader_dropped.notified().await;
+}
+
+async fn reproduced_fact_frames(reproduced: ReproducedTransition) -> Vec<SseFrame> {
+    use obzenflow_core::event::payloads::execution_payload::{
+        CircuitBreakerFact, CircuitBreakerOpenTrigger,
+    };
+    let system = SystemId::new();
+    let stage = StageId::new();
+    let journals = TestJournals::new(system, &[stage]);
+    append_stage(
+        journals.stage(stage),
+        stage,
+        ExecutionPayload::StageLifecycle(StageLifecycleFact::Running { stage_id: stage }),
+    )
+    .await;
+    let cursor = journals.checkpoint().await;
+    let recorded = StageId::new();
+    let mut event = ChainEventFactory::execution_event(
+        recorded.into(),
+        ExecutionPayload::CircuitBreaker(CircuitBreakerFact::Opened {
+            unit: stage.to_string().into(),
+            surface: obzenflow_core::metrics::ControlSurface::SourcePoll,
+            cooldown_ms: 5_000,
+            error_rate: 1.0,
+            failure_count: 3,
+            trigger: CircuitBreakerOpenTrigger::ConsecutiveFailures,
+            observed_calls: 3,
+            slow_call_rate: None,
+            slow_call_count: None,
+            last_error: None,
+        }),
+    )
+    .with_flow_context(FlowContext::new(stage.to_string(), stage));
+    event.replay_context = Some(obzenflow_core::event::provenance::ReplayContext {
+        original_event_id: event.id,
+        original_flow_id: "recorded".into(),
+        original_stage_id: recorded,
+    });
+    journals
+        .stage(stage)
+        .append(event, Default::default())
+        .await
+        .unwrap();
+    append(
+        journals.system.as_ref(),
+        system.into(),
+        SystemPayload::PipelineLifecycle(PipelineLifecycleEvent::Drained),
+    )
+    .await;
+    let (endpoint, closing) = endpoint(journals, vec![]);
+    let endpoint = endpoint.with_reproduced_transition(reproduced);
+    collect_closing(&endpoint, closing, Some(&cursor)).await
+}
+
+#[tokio::test]
+async fn reproduced_fact_keep_run_sends_frame() {
+    let body = reproduced_fact_frames(ReproducedTransition::Keep).await;
+    let facts = frames(&body, "middleware_lifecycle");
+    assert_eq!(facts.len(), 1);
+    assert_eq!(frame_payload(facts[0])["state_to"], "open");
+}
+
+#[tokio::test]
+async fn reproduced_fact_skip_run_skipped() {
+    let body = reproduced_fact_frames(ReproducedTransition::Skip).await;
+    assert_eq!(frames(&body, "flow_lifecycle").len(), 1);
+    assert!(frames(&body, "middleware_lifecycle").is_empty());
 }

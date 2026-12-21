@@ -845,6 +845,12 @@ impl OutputCommitter<'_> {
             }
         }
 
+        if let (ChainPayload::Execution(ExecutionPayload::Recovery(_)), Some(surface)) =
+            (&event.payload, self.recovery_unit)
+        {
+            event.recovery_unit = Some(surface.clone());
+        }
+
         if let Some(instrumentation) = self.instrumentation {
             let mut snapshot = instrumentation.capture_accounting();
             self.project_committed_output(&mut snapshot, &event, options);

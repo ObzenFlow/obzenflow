@@ -78,7 +78,7 @@ async fn liveness_emits_stalled_transition_without_aborting_pipeline() {
     let liveness_source = liveness.source.clone();
 
     let hook = Box::new(move |handle: &Arc<FlowHandle>| {
-        *liveness_source.lock().unwrap() = Some(handle.observations());
+        *liveness_source.lock().unwrap() = handle.liveness_snapshots();
         let stage_journals = handle
             .stage_journals()
             .into_iter()
@@ -162,10 +162,7 @@ async fn liveness_emits_stalled_transition_without_aborting_pipeline() {
         .states
         .iter()
         .any(|(_, _, state)| *state == EdgeLivenessState::Stalled);
-    let saw_recovered = liveness
-        .states
-        .iter()
-        .any(|(_, _, state)| *state == EdgeLivenessState::Recovered);
+    let recovered = !liveness.readers_healthy_again().is_empty();
     let mut contracts = 0;
     for envelope in envelopes {
         if let ChainPayload::Execution(ExecutionPayload::ContractStatus { pass, .. }) =
@@ -188,8 +185,8 @@ async fn liveness_emits_stalled_transition_without_aborting_pipeline() {
         "expected EdgeLiveness Stalled during 130s handler call"
     );
     assert!(
-        saw_recovered,
-        "expected EdgeLiveness Recovered after handler returned and progress resumed"
+        recovered,
+        "expected an edge to show healthy again after handler returned and progress resumed"
     );
 }
 

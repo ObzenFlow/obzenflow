@@ -14,6 +14,9 @@ use obzenflow_core::event::context::StageType;
 use obzenflow_core::event::payloads::flow_control_payload::{
     EofCause, EofKind, FlowControlPayload,
 };
+use obzenflow_core::event::payloads::supervisor_transition::{
+    SupervisorEventName, SupervisorStateName,
+};
 use obzenflow_core::event::provenance::FlowContext;
 use obzenflow_core::event::{ChainEventFactory, ChainPayload};
 use obzenflow_core::journal::Journal;
@@ -35,7 +38,6 @@ use crate::messaging::upstream_subscription::{
 };
 use crate::messaging::UpstreamSubscription;
 use crate::metrics::instrumentation::StageInstrumentation;
-use crate::stages::common::backpressure_activity_pulse::BackpressureActivityPulse;
 use crate::stages::common::control_strategies::SignalGate;
 use crate::stages::common::handlers::UnifiedStatefulHandler;
 use crate::stages::common::heartbeat::HeartbeatHandle;
@@ -272,6 +274,62 @@ pub enum StatefulEvent<H> {
 
     #[doc(hidden)]
     _Phantom(PhantomData<H>),
+}
+
+impl<H> From<&StatefulState<H>> for SupervisorStateName {
+    fn from(state: &StatefulState<H>) -> Self {
+        match state {
+            StatefulState::Created => Self::Created,
+            StatefulState::Initializing => Self::Initializing,
+            StatefulState::Starting => Self::Starting,
+            StatefulState::Finalizing => Self::Finalizing,
+            StatefulState::ValidatingTerminal => Self::ValidatingTerminal,
+            StatefulState::ForwardingTerminal => Self::ForwardingTerminal,
+            StatefulState::ProducingFinalOutput => Self::ProducingFinalOutput,
+            StatefulState::DrainingFinalOutput => Self::DrainingFinalOutput,
+            StatefulState::Failing(_) => Self::Failing,
+            StatefulState::Cancelling(_) => Self::Cancelling,
+            StatefulState::Cancelled(_) => Self::Cancelled,
+            StatefulState::Initialized => Self::Initialized,
+            StatefulState::Accumulating => Self::Accumulating,
+            StatefulState::Emitting => Self::Emitting,
+            StatefulState::EmittingDuringDrain => Self::EmittingDuringDrain,
+            StatefulState::Draining => Self::Draining,
+            StatefulState::Drained => Self::Drained,
+            StatefulState::Holding => Self::Holding,
+            StatefulState::Held => Self::Held,
+            StatefulState::Failed(_) => Self::Failed,
+            StatefulState::_Phantom(_) => unreachable!(),
+        }
+    }
+}
+
+impl<H> From<&StatefulEvent<H>> for SupervisorEventName {
+    fn from(event: &StatefulEvent<H>) -> Self {
+        match event {
+            StatefulEvent::Initialize => Self::Initialize,
+            StatefulEvent::InitializationCompleted => Self::InitializationCompleted,
+            StatefulEvent::DrainInputsCompleted => Self::DrainInputsCompleted,
+            StatefulEvent::TerminalValidated => Self::TerminalValidated,
+            StatefulEvent::TerminalForwarded => Self::TerminalForwarded,
+            StatefulEvent::FinalOutputsPrepared => Self::FinalOutputsPrepared,
+            StatefulEvent::FinalOutputPending => Self::FinalOutputPending,
+            StatefulEvent::ActivationCompleted => Self::ActivationCompleted,
+            StatefulEvent::FinalizationCompleted => Self::FinalizationCompleted,
+            StatefulEvent::TerminationSettled => Self::TerminationSettled,
+            StatefulEvent::Ready => Self::Ready,
+            StatefulEvent::ReceivedData => Self::ReceivedData,
+            StatefulEvent::ShouldEmit => Self::ShouldEmit,
+            StatefulEvent::EmitComplete => Self::EmitComplete,
+            StatefulEvent::ReceivedEOF => Self::ReceivedEof,
+            StatefulEvent::BeginDrain => Self::BeginDrain,
+            StatefulEvent::DrainComplete => Self::DrainComplete,
+            StatefulEvent::RecordingEnded => Self::RecordingEnded,
+            StatefulEvent::HoldSettled => Self::HoldSettled,
+            StatefulEvent::Error(_) => Self::Error,
+            StatefulEvent::_Phantom(_) => unreachable!(),
+        }
+    }
 }
 
 // Manual implementations for StatefulEvent
@@ -638,7 +696,6 @@ pub struct StatefulResources<H: UnifiedStatefulHandler> {
     pub(crate) pending_ack_upstream: Option<StageId>,
 
     /// Backpressure activity pulse accumulator (Hz UI animation driver).
-    pub(crate) backpressure_pulse: BackpressureActivityPulse,
 
     /// Start of the current backpressure stall episode; anchored at the
     /// first credit miss, cleared on successful reserve (FLOWIP-115e).

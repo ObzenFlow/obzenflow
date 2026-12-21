@@ -32,6 +32,10 @@
           "event_time": 1789660964219,
           "status": "Success"
         },
+        "recovery_unit": {
+          "surface": "effect",
+          "effect_type": "payments.authorize"
+        },
         "composite_activations": []
       },
       "journal": {

@@ -244,8 +244,6 @@ impl<H: UnifiedJoinHandler + Clone + std::fmt::Debug + Send + Sync + 'static> Su
             pending_outputs: std::collections::VecDeque::new(),
             pending_parent: None,
             pending_subscription_ack: None,
-            backpressure_pulse:
-                crate::stages::common::backpressure_activity_pulse::BackpressureActivityPulse::new(),
             backpressure_stall: Default::default(),
             heartbeat,
             recorded,

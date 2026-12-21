@@ -488,7 +488,6 @@ mod tests {
     use obzenflow_core::event::ChainEventFactory;
     use obzenflow_core::metrics::WorkStatus;
     use obzenflow_core::{JournalRecord, JournalWriterId, ReaderGeneration, StageId};
-    use std::sync::mpsc;
     use std::time::Duration;
 
     fn packet(
@@ -803,70 +802,6 @@ mod tests {
         drop(held);
         assert!(observations.snapshot().is_empty());
         assert_eq!(observations.latest.dropped.load(Ordering::Relaxed), 1);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn heartbeat_refreshes_an_edge_after_a_dropped_transition() {
-        use crate::stages::common::heartbeat::{
-            spawn_heartbeat, HeartbeatConfig, HeartbeatProcessingGuard, HeartbeatState,
-            LivenessSnapshots,
-        };
-
-        let execution = RuntimeExecution::new(RuntimeMode::Live, None);
-        let observations = execution.observations();
-        let stage = StageId::new();
-        let idle = StageId::new();
-        let active = StageId::new();
-        let instrumentation = Arc::new(StageInstrumentation::new());
-        instrumentation.bind_observations(FlowId::new(), stage.into(), &execution);
-        let snapshots = LivenessSnapshots::new();
-        let state = HeartbeatState::new(vec![idle, active]);
-        let event = obzenflow_core::EventId::new();
-        state.record_data_read(active, event);
-        let _processing = HeartbeatProcessingGuard::new(state.clone(), Some(active), event);
-        let heartbeat = spawn_heartbeat(
-            stage,
-            "join".into(),
-            instrumentation,
-            snapshots.clone(),
-            state,
-            HeartbeatConfig::default(),
-            execution.clone(),
-        );
-        tokio::task::yield_now().await;
-        let (held_tx, held_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-        let holder = std::thread::spawn({
-            let observations = Arc::clone(observations);
-            move || {
-                let _held = observations.latest.view.lock().unwrap();
-                held_tx.send(()).unwrap();
-                release_rx.recv().unwrap();
-            }
-        });
-        held_rx.recv().unwrap();
-        tokio::time::advance(Duration::from_secs(8)).await;
-        tokio::task::yield_now().await;
-        let snapshot = snapshots
-            .get(stage)
-            .expect("sampler ran while the handoff was locked");
-        assert_eq!(snapshot.edges[0].state, EdgeLivenessState::Idle);
-        assert_eq!(snapshot.edges[1].state, EdgeLivenessState::Healthy);
-        assert!(observations.latest.dropped.load(Ordering::Relaxed) > 0);
-        release_tx.send(()).unwrap();
-        holder.join().unwrap();
-        assert!(!observations.snapshot().iter().any(|packet| {
-            packet.records.iter().any(|record|
-            matches!(record, ObservationRecord::EdgeLiveness { upstream, .. } if *upstream == idle)
-        )
-        }));
-        tokio::time::advance(Duration::from_secs(2)).await;
-        tokio::task::yield_now().await;
-        heartbeat.cancel();
-        assert!(observations.snapshot().iter().any(|packet| packet.records.iter().any(|record|
-            matches!(record, ObservationRecord::EdgeLiveness { upstream, reader, state: EdgeLivenessState::Idle, .. }
-                if *upstream == idle && *reader == stage)
-        )), "a dropped transition must not hide an unchanged edge state forever");
     }
 
     #[test]

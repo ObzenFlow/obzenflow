@@ -32,10 +32,10 @@ use obzenflow_core::event::observability::{ObservabilityContext, ObservationSour
 use obzenflow_core::event::{PipelineLifecycleEvent, SystemPayload};
 use obzenflow_core::journal::read::RunRecordData;
 use obzenflow_core::metrics::ControlUnit;
-use obzenflow_core::{web::SseFrame, EventId};
+use obzenflow_core::{web::SseFrame, EventId, StageId, StageKey};
 use obzenflow_runtime::metrics::observations::LatestObservationMap;
 use stages::StageLifecycleView;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Default)]
@@ -54,8 +54,6 @@ pub struct StudioProjection {
     aliases: ContractBoundaryAliases,
     flow_state: ObservedFlowState,
     pipeline_facts: Vec<obzenflow_core::event::journal_record::SystemJournalRecord>,
-    /// Latest values already projected into this connection's SSE frames.
-    emitted_observations: LatestObservationMap,
     live_measurements: Option<Arc<dyn ObservationSource>>,
     /// Latest values seen, with intermediate captures overwritten per key.
     latest_observations: LatestObservationMap,
@@ -73,7 +71,6 @@ impl Clone for StudioProjection {
             aliases: self.aliases.clone(),
             flow_state: self.flow_state,
             pipeline_facts: self.pipeline_facts.clone(),
-            emitted_observations: self.emitted_observations.retained_copy(),
             live_measurements: self.live_measurements.clone(),
             latest_observations: self.latest_observations.retained_copy(),
             throughput: self.throughput.clone(),
@@ -98,7 +95,6 @@ impl StudioProjection {
             aliases,
             flow_state: ObservedFlowState::Inactive,
             pipeline_facts: Vec::new(),
-            emitted_observations: Default::default(),
             live_measurements: None,
             latest_observations: Default::default(),
             throughput: None,
@@ -110,9 +106,6 @@ impl StudioProjection {
     /// Apply a past journal entry without producing messages.
     pub fn rebuild(&mut self, envelope: &RunRecordData) {
         self.observe(envelope);
-        if let Some(packet) = record_observability(envelope) {
-            self.project_retained_measurements(packet.clone());
-        }
     }
 
     /// Apply a journal entry and return its messages. Only middleware snapshots
@@ -123,9 +116,6 @@ impl StudioProjection {
         frames.extend(facts::frame(envelope, &self.middleware, &self.aliases));
         let composite = self.observe(envelope);
         frames.extend(composite.as_ref().and_then(composite_status_frame));
-        if let Some(packet) = record_observability(envelope) {
-            frames.extend(self.project_retained_measurements(packet.clone()));
-        }
         if matches!(
             envelope,
             RunRecordData::System(record) if matches!(&record.payload, SystemPayload::PipelineLifecycle(PipelineLifecycleEvent::Running { .. }))
@@ -136,10 +126,14 @@ impl StudioProjection {
     }
 
     pub fn with_observations(mut self, source: Arc<dyn ObservationSource>) -> Self {
-        if let Some(scope) = source.active_scope() {
-            self.emitted_observations.activate_scope(scope);
-        }
         self.live_measurements = Some(source);
+        self
+    }
+
+    /// `with_member_units` sets the unit of each member stage of a composite. A retry frame from a
+    /// member stage holds that unit, and a retry frame from another stage holds the stage name.
+    pub fn with_member_units(mut self, member_units: HashMap<StageId, StageKey>) -> Self {
+        self.middleware.set_member_units(member_units);
         self
     }
 
@@ -186,7 +180,6 @@ impl StudioProjection {
     pub fn current_measurements(&mut self) -> Vec<SseFrame> {
         if let Some(source) = self.live_measurements.clone() {
             if let Some(scope) = source.active_scope() {
-                self.emitted_observations.activate_scope(scope);
                 self.latest_observations.activate_scope(scope);
             }
             for packet in source.snapshot() {
@@ -195,12 +188,7 @@ impl StudioProjection {
                 }
             }
         }
-        let mut frames: Vec<_> = self
-            .latest_observations
-            .snapshot()
-            .into_iter()
-            .flat_map(|packet| self.project_retained_measurements(packet))
-            .collect();
+        let mut frames = Vec::new();
         if let Some(source) = &self.throughput {
             let latest = source.throughput();
             if latest != self.last_throughput {
@@ -233,56 +221,6 @@ impl StudioProjection {
                 .max()
                 .unwrap_or(0);
             frames.extend(self.middleware_snapshot(timestamp));
-        }
-        frames
-    }
-
-    pub fn project_measurements(&mut self, packet: ObservabilityContext) -> Vec<SseFrame> {
-        self.measurement_frames(self.emitted_observations.select(packet).unwrap_or_default())
-    }
-
-    fn project_retained_measurements(&mut self, packet: ObservabilityContext) -> Vec<SseFrame> {
-        self.measurement_frames(
-            self.emitted_observations
-                .select_recorded(packet)
-                .unwrap_or_default(),
-        )
-    }
-
-    fn measurement_frames(&mut self, selected: Vec<ObservabilityContext>) -> Vec<SseFrame> {
-        use obzenflow_core::event::observability::ObservationRecord;
-        let mut frames = Vec::new();
-        for selected in selected {
-            frames.extend(self.middleware.measurements(&selected));
-            for record in &selected.records {
-                if let ObservationRecord::EdgeLiveness {
-                    upstream,
-                    reader,
-                    state,
-                    idle_ms,
-                    last_reader_seq,
-                    last_event_id,
-                } = record
-                {
-                    frames.push(
-                        StudioMessage::EdgeLiveness {
-                            upstream_stage_id: *upstream,
-                            reader_stage_id: *reader,
-                            state: *state,
-                            idle_ms: *idle_ms,
-                            last_reader_seq: *last_reader_seq,
-                            last_event_id: *last_event_id,
-                            at: messages::Observation {
-                                commitment: None,
-                                timestamp_ms: selected.capture.observed_at_ms,
-                                vector_clock: None,
-                                capture: Some(selected.capture),
-                            },
-                        }
-                        .frame(None),
-                    );
-                }
-            }
         }
         frames
     }

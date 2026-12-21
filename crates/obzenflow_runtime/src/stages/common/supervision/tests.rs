@@ -17,7 +17,6 @@ use crate::messaging::upstream_subscription::EofOutcome;
 use crate::metrics::instrumentation::StageInstrumentation;
 use crate::pipeline::config::CycleGuardConfig;
 use crate::pipeline::MaxIterations;
-use crate::stages::common::backpressure_activity_pulse::BackpressureActivityPulse;
 use crate::stages::common::control_strategies::{ProcessingContext, SignalDecision, SignalGate};
 use crate::stages::common::cycle_guard::CycleGuard;
 use crate::supervised_base::publication;
@@ -1039,7 +1038,6 @@ async fn fan_out_trickle_acks_never_reset_the_stall_deadline() {
     let data_journal: Arc<dyn Journal<ChainEvent>> =
         Arc::new(NoopJournal::new(JournalOwner::stage(t)));
     let instrumentation = Arc::new(StageInstrumentation::new());
-    let mut pulse = BackpressureActivityPulse::new();
     let mut stall = StallEpisode::default();
     let mut pending_outputs = VecDeque::new();
     let output_contract = output_contract_for_event_type("x");
@@ -1077,7 +1075,6 @@ async fn fan_out_trickle_acks_never_reset_the_stall_deadline() {
             pending_parent: None,
             instrumentation: &instrumentation,
             backpressure_writer: &writer,
-            backpressure_pulse: &mut pulse,
             backpressure_stall: &mut stall,
             output_contract: Some(&output_contract),
             pending_outputs: &mut pending_outputs,
@@ -1463,7 +1460,6 @@ async fn cancelled_pending_output_retains_commit_accounting_and_reservation() {
                         pending_parent: None,
                         instrumentation: &stage_instrumentation,
                         backpressure_writer: &stage_writer,
-                        backpressure_pulse: &mut BackpressureActivityPulse::new(),
                         backpressure_stall: &mut StallEpisode::default(),
                         output_contract: Some(&output_contract_for_event_type("x")),
                         pending_outputs: &mut VecDeque::new(),
@@ -1554,7 +1550,6 @@ async fn drain_one_pending_reserves_before_journal_append_and_records_output_for
     ));
 
     let instrumentation = Arc::new(StageInstrumentation::new());
-    let mut pulse = BackpressureActivityPulse::new();
     let mut stall = StallEpisode::default();
     let mut pending_outputs = VecDeque::new();
     let output_contract = output_contract_for_event_type("x");
@@ -1580,7 +1575,6 @@ async fn drain_one_pending_reserves_before_journal_append_and_records_output_for
         pending_parent: None,
         instrumentation: &instrumentation,
         backpressure_writer: &writer,
-        backpressure_pulse: &mut pulse,
         backpressure_stall: &mut stall,
         output_contract: Some(&output_contract),
         pending_outputs: &mut pending_outputs,
@@ -1616,7 +1610,6 @@ async fn drain_one_pending_accepts_semantic_event_for_versioned_output_contract(
     ));
 
     let instrumentation = Arc::new(StageInstrumentation::new());
-    let mut pulse = BackpressureActivityPulse::new();
     let mut stall = StallEpisode::default();
     let mut pending_outputs = VecDeque::new();
     let output_contract = output_contract_for_event_type("semantic.test");
@@ -1642,7 +1635,6 @@ async fn drain_one_pending_accepts_semantic_event_for_versioned_output_contract(
         pending_parent: None,
         instrumentation: &instrumentation,
         backpressure_writer: &writer,
-        backpressure_pulse: &mut pulse,
         backpressure_stall: &mut stall,
         output_contract: Some(&output_contract),
         pending_outputs: &mut pending_outputs,
@@ -1675,7 +1667,6 @@ async fn drain_one_pending_rejects_undeclared_data_output() {
         Arc::new(NoopJournal::new(JournalOwner::stage(stage_id)));
 
     let instrumentation = Arc::new(StageInstrumentation::new());
-    let mut pulse = BackpressureActivityPulse::new();
     let mut stall = StallEpisode::default();
     let mut pending_outputs = VecDeque::new();
     let output_contract = output_contract_for_event_type("declared");
@@ -1701,7 +1692,6 @@ async fn drain_one_pending_rejects_undeclared_data_output() {
         pending_parent: None,
         instrumentation: &instrumentation,
         backpressure_writer: &writer,
-        backpressure_pulse: &mut pulse,
         backpressure_stall: &mut stall,
         output_contract: Some(&output_contract),
         pending_outputs: &mut pending_outputs,
@@ -1741,7 +1731,6 @@ async fn drain_one_pending_does_not_reserve_for_non_data() {
     ));
 
     let instrumentation = Arc::new(StageInstrumentation::new());
-    let mut pulse = BackpressureActivityPulse::new();
     let mut stall = StallEpisode::default();
     let mut pending_outputs = VecDeque::new();
 
@@ -1761,7 +1750,6 @@ async fn drain_one_pending_does_not_reserve_for_non_data() {
         pending_parent: None,
         instrumentation: &instrumentation,
         backpressure_writer: &writer,
-        backpressure_pulse: &mut pulse,
         backpressure_stall: &mut stall,
         output_contract: None,
         pending_outputs: &mut pending_outputs,
@@ -1813,7 +1801,6 @@ async fn drain_one_pending_seals_a_local_terminal_at_the_committed_data_frontier
         WriterId::from(stage_id),
         obzenflow_core::event::payloads::flow_control_payload::EofKind::Poison,
     );
-    let mut pulse = BackpressureActivityPulse::new();
     let mut stall = StallEpisode::default();
     let mut pending_outputs = VecDeque::new();
     let outcome = drain_one_pending(DrainRequest {
@@ -1830,7 +1817,6 @@ async fn drain_one_pending_seals_a_local_terminal_at_the_committed_data_frontier
         pending_parent: None,
         instrumentation: &instrumentation,
         backpressure_writer: &writer,
-        backpressure_pulse: &mut pulse,
         backpressure_stall: &mut stall,
         output_contract: None,
         pending_outputs: &mut pending_outputs,
@@ -1908,8 +1894,6 @@ async fn drain_one_pending_rejects_conflicting_terminal_frontier_evidence() {
     {
         *writer_seq = Some(obzenflow_core::event::types::SeqNo(99));
     }
-
-    let mut pulse = BackpressureActivityPulse::new();
     let mut stall = StallEpisode::default();
     let mut pending_outputs = VecDeque::new();
     let error = drain_one_pending(DrainRequest {
@@ -1926,7 +1910,6 @@ async fn drain_one_pending_rejects_conflicting_terminal_frontier_evidence() {
         pending_parent: None,
         instrumentation: &instrumentation,
         backpressure_writer: &writer,
-        backpressure_pulse: &mut pulse,
         backpressure_stall: &mut stall,
         output_contract: None,
         pending_outputs: &mut pending_outputs,
@@ -1973,7 +1956,6 @@ async fn drain_one_pending_rejects_conflicting_terminal_frontier_evidence() {
         pending_parent: None,
         instrumentation: &instrumentation,
         backpressure_writer: &writer,
-        backpressure_pulse: &mut pulse,
         backpressure_stall: &mut stall,
         output_contract: None,
         pending_outputs: &mut pending_outputs,
@@ -2011,7 +1993,6 @@ async fn drain_one_pending_requeues_and_returns_backed_off_when_reserve_fails() 
         Arc::new(NoopJournal::new(JournalOwner::stage(stage_id)));
 
     let instrumentation = Arc::new(StageInstrumentation::new());
-    let mut pulse = BackpressureActivityPulse::new();
     let mut stall = StallEpisode::default();
     let mut pending_outputs = VecDeque::new();
 
@@ -2037,7 +2018,6 @@ async fn drain_one_pending_requeues_and_returns_backed_off_when_reserve_fails() 
         pending_parent: None,
         instrumentation: &instrumentation,
         backpressure_writer: &writer,
-        backpressure_pulse: &mut pulse,
         backpressure_stall: &mut stall,
         output_contract: None,
         pending_outputs: &mut pending_outputs,
@@ -2097,7 +2077,6 @@ async fn reconstruction_scoped_drain_commits_at_zero_credit(scope: MiddlewareExe
     ));
     let data_journal: Arc<dyn Journal<ChainEvent>> = checking.clone();
     let instrumentation = Arc::new(StageInstrumentation::new());
-    let mut pulse = BackpressureActivityPulse::new();
     let mut stall = StallEpisode::default();
     let mut pending_outputs = VecDeque::new();
     let output_contract = output_contract_for_event_type("x");
@@ -2121,7 +2100,6 @@ async fn reconstruction_scoped_drain_commits_at_zero_credit(scope: MiddlewareExe
         pending_parent: None,
         instrumentation: &instrumentation,
         backpressure_writer: &writer,
-        backpressure_pulse: &mut pulse,
         backpressure_stall: &mut stall,
         output_contract: Some(&output_contract),
         pending_outputs: &mut pending_outputs,
@@ -2192,7 +2170,6 @@ async fn reconstruction_scoped_drain_commits_at_zero_credit(scope: MiddlewareExe
         pending_parent: None,
         instrumentation: &instrumentation,
         backpressure_writer: &writer,
-        backpressure_pulse: &mut pulse,
         backpressure_stall: &mut stall,
         output_contract: Some(&output_contract),
         pending_outputs: &mut pending_outputs,
@@ -2250,7 +2227,6 @@ async fn resume_handoff_first_live_output_gates_on_catch_up_backlog() {
     let data_journal: Arc<dyn Journal<ChainEvent>> =
         Arc::new(NoopJournal::new(JournalOwner::stage(s)));
     let instrumentation = Arc::new(StageInstrumentation::new());
-    let mut pulse = BackpressureActivityPulse::new();
     let mut stall = StallEpisode::default();
     let mut pending_outputs = VecDeque::new();
     let output_contract = output_contract_for_event_type("x");
@@ -2277,7 +2253,6 @@ async fn resume_handoff_first_live_output_gates_on_catch_up_backlog() {
             pending_parent: None,
             instrumentation: &instrumentation,
             backpressure_writer: &writer,
-            backpressure_pulse: &mut pulse,
             backpressure_stall: &mut stall,
             output_contract: Some(&output_contract),
             pending_outputs: &mut pending_outputs,
@@ -2318,7 +2293,6 @@ async fn resume_handoff_first_live_output_gates_on_catch_up_backlog() {
         pending_parent: None,
         instrumentation: &instrumentation,
         backpressure_writer: &writer,
-        backpressure_pulse: &mut pulse,
         backpressure_stall: &mut stall,
         output_contract: Some(&output_contract),
         pending_outputs: &mut pending_outputs,
@@ -2343,7 +2317,6 @@ struct RecordedBacklogHandoff {
     flow_context: obzenflow_core::event::provenance::FlowContext,
     data_journal: Arc<dyn Journal<ChainEvent>>,
     instrumentation: Arc<StageInstrumentation>,
-    pulse: BackpressureActivityPulse,
     stall: StallEpisode,
     pending_outputs: VecDeque<PendingOutput>,
     output_contract: OutcomeContract,
@@ -2376,7 +2349,6 @@ impl RecordedBacklogHandoff {
             ),
             data_journal: Arc::new(NoopJournal::new(JournalOwner::stage(stage))),
             instrumentation: Arc::new(StageInstrumentation::new()),
-            pulse: BackpressureActivityPulse::new(),
             stall: StallEpisode::default(),
             pending_outputs: VecDeque::new(),
             output_contract: output_contract_for_event_type("x"),
@@ -2418,7 +2390,6 @@ impl RecordedBacklogHandoff {
             pending_parent: None,
             instrumentation: &self.instrumentation,
             backpressure_writer: &self.writer,
-            backpressure_pulse: &mut self.pulse,
             backpressure_stall: &mut self.stall,
             output_contract: Some(&self.output_contract),
             pending_outputs: &mut self.pending_outputs,

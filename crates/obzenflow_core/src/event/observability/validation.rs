@@ -85,10 +85,8 @@ impl ObservabilityContext {
                 ObservationRecord::Llm { .. }
                 | ObservationRecord::HttpPull(_)
                 | ObservationRecord::SourceRemaining(_)
-                | ObservationRecord::BackpressureActivity { .. }
                 | ObservationRecord::AiChunkingWork { .. }
                 | ObservationRecord::StageHeartbeat { .. }
-                | ObservationRecord::EdgeLiveness { .. }
                 | ObservationRecord::HttpSurface { .. } => true,
             };
             if !valid {

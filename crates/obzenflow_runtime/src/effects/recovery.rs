@@ -4,11 +4,11 @@
 
 use super::*;
 use crate::backpressure::BackpressureReader;
-use crate::stages::common::heartbeat::{PolicyWait, PolicyWaitGuard};
+use crate::stages::common::heartbeat::{CallGuard, PolicyWait, PolicyWaitGuard, UnitActivityGuard};
 use crate::stages::common::supervision::backpressure_drain::CONTROL_RESPONSIVENESS_CAP;
 use obzenflow_core::event::CausalFrontier;
-use obzenflow_core::metrics::ControlSurface;
-use obzenflow_core::MiddlewareExecutionScope;
+use obzenflow_core::metrics::{ControlSurface, UnitActivity};
+use obzenflow_core::{MiddlewareExecutionScope, StageKey};
 use std::sync::atomic::AtomicU32;
 use tokio::time::Instant;
 
@@ -33,23 +33,100 @@ impl InputHolds {
         }
     }
 
-    /// `InputHolds::wait_for_limiter` waits for the permit of a rate limiter.
-    /// The stage shows `waiting_for_limiter` until the permit arrives.
-    pub async fn wait_for_limiter<F: std::future::Future>(&self, permit: F) -> F::Output {
-        let _waiting = self
-            .heartbeat
-            .clone()
-            .map(|state| PolicyWaitGuard::new(state, PolicyWait::Limiter));
-        permit.await
+    /// `InputHolds::wait_for_limiter` waits for `permit` with the stage in `waiting_for_limiter`.
+    /// It marks the wait for `unit` on `surface` only if `permit` is not ready at the first poll.
+    pub async fn wait_for_limiter<F: std::future::Future>(
+        &self,
+        unit: &StageKey,
+        surface: &ControlSurface,
+        permit: F,
+    ) -> F::Output {
+        let Some(state) = self.heartbeat.as_ref() else {
+            return permit.await;
+        };
+        let _waiting = PolicyWaitGuard::new(state.clone(), PolicyWait::Limiter);
+        let mut permit = std::pin::pin!(permit);
+        let mut unit_wait = None;
+        std::future::poll_fn(|cx| {
+            let poll = std::future::Future::poll(permit.as_mut(), cx);
+            if poll.is_pending() && unit_wait.is_none() {
+                unit_wait = Some(UnitActivityGuard::new(
+                    state.clone(),
+                    unit,
+                    surface,
+                    UnitActivity::WaitingForLimiter,
+                ));
+            }
+            poll
+        })
+        .await
     }
 
-    /// Wait for `delay`, renewing every hold at the control cadence. Renewals
-    /// stop when the wait ends or is dropped.
-    pub async fn wait_to_retry(&self, delay: Duration) {
+    /// `InputHolds::mark_probe` marks a probe of the breaker of `unit` on `surface` until the
+    /// returned guard drops.
+    pub fn mark_probe(
+        &self,
+        unit: &StageKey,
+        surface: &ControlSurface,
+    ) -> Option<UnitActivityGuard> {
+        self.mark_unit(unit, surface, UnitActivity::ProbeInProgress)
+    }
+
+    pub(crate) fn mark_call(&self) -> Option<CallGuard> {
+        self.heartbeat.clone().map(CallGuard::new)
+    }
+
+    pub(crate) async fn wait_for_event<F: std::future::Future>(&self, event: F) -> F::Output {
+        let Some(state) = self.heartbeat.as_ref() else {
+            return event.await;
+        };
+        state.mark_polling();
+        let arrived = event.await;
+        state.mark_source_poll();
+        arrived
+    }
+
+    /// `InputHolds::wait_to_retry` waits for `delay` with the stage in `waiting_to_retry`, and
+    /// renews every hold at the control cadence. It marks the wait for `unit` if `unit` is `Some`.
+    pub async fn wait_to_retry(&self, delay: Duration, unit: Option<(&StageKey, &ControlSurface)>) {
         let _waiting = self
             .heartbeat
             .clone()
             .map(|state| PolicyWaitGuard::new(state, PolicyWait::Retry));
+        let _unit_wait = unit.and_then(|(unit, surface)| {
+            self.mark_unit(unit, surface, UnitActivity::WaitingToRetry)
+        });
+        self.renew_for(delay).await;
+    }
+
+    /// `InputHolds::wait_for_breaker` waits for `delay` with the stage in `waiting_to_retry`, and
+    /// renews every hold at the control cadence. It marks a breaker wait for `unit` on `surface`.
+    pub async fn wait_for_breaker(
+        &self,
+        unit: &StageKey,
+        surface: &ControlSurface,
+        delay: Duration,
+    ) {
+        let _waiting = self
+            .heartbeat
+            .clone()
+            .map(|state| PolicyWaitGuard::new(state, PolicyWait::Retry));
+        let _unit_wait = self.mark_unit(unit, surface, UnitActivity::WaitingForBreaker);
+        self.renew_for(delay).await;
+    }
+
+    fn mark_unit(
+        &self,
+        unit: &StageKey,
+        surface: &ControlSurface,
+        activity: UnitActivity,
+    ) -> Option<UnitActivityGuard> {
+        self.heartbeat
+            .clone()
+            .map(|state| UnitActivityGuard::new(state, unit, surface, activity))
+    }
+
+    async fn renew_for(&self, delay: Duration) {
         let deadline = Instant::now().checked_add(delay);
         let mut renewal = Instant::now();
         loop {

@@ -828,9 +828,11 @@ impl CircuitBreakerMiddleware {
             stats.requests_processed += 1;
         }
         self.requests_total.fetch_add(1, Ordering::Relaxed);
-        if let Ok(stats) = self.stats.try_lock() {
-            self.offer_measurements(&stats, CaptureReason::Record);
-        }
+        let stats = self
+            .stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.offer_measurements(&stats, CaptureReason::Record);
     }
 
     /// Attempt an atomic state transition. Returns `true` if this call won
@@ -1287,12 +1289,10 @@ impl CircuitBreakerMiddleware {
     }
 
     fn observe_call(&self, ctx: &mut MiddlewareContext) {
-        let mut stats = match self.stats.try_lock() {
-            Ok(stats) => stats,
-            Err(_) => {
-                return;
-            }
-        };
+        let mut stats = self
+            .stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.offer_measurements(&stats, CaptureReason::Record);
 
         let should_emit = stats.last_summary.elapsed() >= Duration::from_secs(10)
@@ -2057,6 +2057,37 @@ mod tests {
                 measured.requests_total
             ),
             (Some(CaptureReason::Final), 1)
+        );
+    }
+
+    #[test]
+    fn settle_contended_lock_offers_requests_total() {
+        let breaker = CircuitBreakerMiddleware::new(2);
+        let records = UnitRecords::new();
+        let stage_id = StageId::new();
+        breaker.install_observation_recorder(records.recorder(stage_id));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let contending = {
+            let stats = breaker.stats.clone();
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    drop(stats.lock().unwrap());
+                }
+            })
+        };
+
+        for _ in 0..1_000 {
+            breaker.settle_cancelled_in_flight();
+        }
+        stop.store(true, Ordering::Relaxed);
+        contending.join().unwrap();
+
+        assert_eq!(
+            records
+                .breaker(stage_id)
+                .map(|reading| reading.requests_total),
+            Some(1_000)
         );
     }
 

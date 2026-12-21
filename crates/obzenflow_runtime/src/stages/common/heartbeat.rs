@@ -6,10 +6,12 @@ use crate::execution::{HeartbeatExecutionPolicy, RuntimeExecution};
 use crate::metrics::instrumentation::StageInstrumentation;
 use obzenflow_core::event::observability::{
     EdgeLivenessState, ObservationRecord, StageActivity, StageActivityKind, StageActivitySeconds,
+    StageLivenessState,
 };
 use obzenflow_core::event::types::{DurationMs, SeqNo};
 use obzenflow_core::event::EventId;
-use obzenflow_core::StageId;
+use obzenflow_core::metrics::{ControlSurface, ControlUnit, UnitActivity};
+use obzenflow_core::{StageId, StageKey};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
@@ -23,6 +25,7 @@ const HANDLER_ACTIVITY_WAITING_QUIET: u8 = 2;
 const HANDLER_ACTIVITY_WAITING_TO_RETRY: u8 = 3;
 const HANDLER_ACTIVITY_WAITING_FOR_LIMITER: u8 = 4;
 const HANDLER_ACTIVITY_BACKPRESSURED: u8 = 5;
+const HANDLER_ACTIVITY_CALLING: u8 = 6;
 
 const STAGE_MODE_RUNNING: u8 = 0;
 const STAGE_MODE_DRAINING: u8 = 1;
@@ -86,6 +89,8 @@ pub struct HeartbeatState {
     processing_upstream: Mutex<Option<StageId>>,
     waiting_on_quiet_upstream: Mutex<Option<StageId>>,
     waits: [Mutex<PolicyWaits>; 3],
+    calls: Mutex<OpenCalls>,
+    units: Mutex<Vec<UnitMark>>,
     clock: Mutex<ActivityClock>,
     last_consumed_event_id: Mutex<Option<EventId>>,
     last_output_event_id: Mutex<Option<EventId>>,
@@ -100,11 +105,25 @@ struct PolicyWaits {
     prior_activity: u8,
 }
 
+#[derive(Debug, Default)]
+struct OpenCalls {
+    open: usize,
+    prior_activity: u8,
+}
+
+#[derive(Debug)]
+struct UnitMark {
+    unit: StageKey,
+    surface: ControlSurface,
+    activity: UnitActivity,
+    open: usize,
+}
+
 #[derive(Debug)]
 struct ActivityClock {
     kind: StageActivityKind,
     since: Instant,
-    totals: [Duration; 8],
+    totals: [Duration; 9],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,10 +170,12 @@ impl HeartbeatState {
             processing_upstream: Mutex::new(None),
             waiting_on_quiet_upstream: Mutex::new(None),
             waits: Default::default(),
+            calls: Mutex::default(),
+            units: Mutex::default(),
             clock: Mutex::new(ActivityClock {
                 kind: StageActivityKind::Polling,
                 since: Instant::now(),
-                totals: [Duration::ZERO; 8],
+                totals: [Duration::ZERO; 9],
             }),
             last_consumed_event_id: Mutex::new(None),
             last_output_event_id: Mutex::new(None),
@@ -250,6 +271,10 @@ impl HeartbeatState {
             return;
         }
         let started_at = waits.started_at.take();
+        let mut entered_at = self
+            .handler_entered_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let restored = self
             .handler_activity
             .compare_exchange(
@@ -260,16 +285,95 @@ impl HeartbeatState {
             )
             .is_ok();
         self.account();
-        if !restored || waits.prior_activity != HANDLER_ACTIVITY_PROCESSING {
+        if !restored
+            || !matches!(
+                waits.prior_activity,
+                HANDLER_ACTIVITY_PROCESSING | HANDLER_ACTIVITY_CALLING
+            )
+        {
             return;
         }
-        let mut entered_at = self
-            .handler_entered_at
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
         if let (Some(entered_at), Some(started_at)) = (entered_at.as_mut(), started_at) {
             *entered_at += started_at.elapsed();
         }
+    }
+
+    fn begin_call(&self) {
+        let mut calls = self.calls.lock().unwrap_or_else(PoisonError::into_inner);
+        calls.open = calls.open.saturating_add(1);
+        if calls.open == 1 {
+            calls.prior_activity = self
+                .handler_activity
+                .swap(HANDLER_ACTIVITY_CALLING, Ordering::AcqRel);
+            self.account();
+        }
+    }
+
+    fn end_call(&self) {
+        let mut calls = self.calls.lock().unwrap_or_else(PoisonError::into_inner);
+        calls.open = calls.open.saturating_sub(1);
+        if calls.open > 0 {
+            return;
+        }
+        if self
+            .handler_activity
+            .compare_exchange(
+                HANDLER_ACTIVITY_CALLING,
+                calls.prior_activity,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.account();
+        }
+    }
+
+    fn begin_unit_activity(
+        &self,
+        unit: &StageKey,
+        surface: &ControlSurface,
+        activity: UnitActivity,
+    ) -> usize {
+        let mut units = self.units.lock().unwrap_or_else(PoisonError::into_inner);
+        let index = match units.iter().position(|mark| {
+            mark.activity == activity && mark.surface == *surface && mark.unit == *unit
+        }) {
+            Some(index) => index,
+            None => {
+                units.push(UnitMark {
+                    unit: unit.clone(),
+                    surface: surface.clone(),
+                    activity,
+                    open: 0,
+                });
+                units.len() - 1
+            }
+        };
+        units[index].open = units[index].open.saturating_add(1);
+        index
+    }
+
+    fn end_unit_activity(&self, index: usize) {
+        let mut units = self.units.lock().unwrap_or_else(PoisonError::into_inner);
+        units[index].open = units[index].open.saturating_sub(1);
+    }
+
+    fn unit_activity(
+        &self,
+        stage_id: StageId,
+        stage_name: &str,
+    ) -> HashMap<(ControlUnit, UnitActivity), bool> {
+        self.units
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|mark| {
+                let unit =
+                    ControlUnit::of_fact(stage_id, Some(stage_name), &mark.unit, &mark.surface);
+                ((unit, mark.activity), mark.open > 0)
+            })
+            .collect()
     }
 
     pub fn mark_draining(&self) {
@@ -286,6 +390,7 @@ impl HeartbeatState {
     fn kind_now(&self) -> StageActivityKind {
         match self.handler_activity.load(Ordering::Acquire) {
             HANDLER_ACTIVITY_PROCESSING => StageActivityKind::Processing,
+            HANDLER_ACTIVITY_CALLING => StageActivityKind::Calling,
             HANDLER_ACTIVITY_WAITING_TO_RETRY => StageActivityKind::WaitingToRetry,
             HANDLER_ACTIVITY_WAITING_FOR_LIMITER => StageActivityKind::WaitingForLimiter,
             HANDLER_ACTIVITY_BACKPRESSURED => StageActivityKind::Backpressured,
@@ -366,7 +471,10 @@ impl HeartbeatState {
     }
 
     fn handler_blocked_ms(&self) -> Option<DurationMs> {
-        if self.handler_activity.load(Ordering::Acquire) != HANDLER_ACTIVITY_PROCESSING {
+        if !matches!(
+            self.handler_activity.load(Ordering::Acquire),
+            HANDLER_ACTIVITY_PROCESSING | HANDLER_ACTIVITY_CALLING
+        ) {
             return None;
         }
 
@@ -387,16 +495,22 @@ impl HeartbeatState {
     fn current_activity(&self) -> StageActivity {
         match self.kind_now() {
             StageActivityKind::Polling => StageActivity::Polling,
-            StageActivityKind::Processing => {
+            kind @ (StageActivityKind::Processing | StageActivityKind::Calling) => {
                 let event_id = self
                     .processing_event_id
                     .lock()
                     .expect("processing_event_id lock")
                     .unwrap_or_default();
                 let elapsed_ms = self.handler_blocked_ms().unwrap_or(DurationMs(0));
-                StageActivity::Processing {
-                    event_id,
-                    elapsed_ms,
+                match kind {
+                    StageActivityKind::Calling => StageActivity::Calling {
+                        event_id,
+                        elapsed_ms,
+                    },
+                    _ => StageActivity::Processing {
+                        event_id,
+                        elapsed_ms,
+                    },
                 }
             }
             StageActivityKind::WaitingOnQuietInput => StageActivity::WaitingOnQuietInput {
@@ -466,6 +580,56 @@ impl Drop for HeartbeatProcessingGuard {
     }
 }
 
+pub(crate) struct CallGuard {
+    state: Arc<HeartbeatState>,
+}
+
+impl CallGuard {
+    pub(crate) fn new(state: Arc<HeartbeatState>) -> Self {
+        state.begin_call();
+        Self { state }
+    }
+}
+
+impl Drop for CallGuard {
+    fn drop(&mut self) {
+        self.state.end_call();
+    }
+}
+
+/// `UnitActivityGuard` holds the mark of a wait or a probe of a protected unit on the heartbeat
+/// of the stage that calls the unit. The mark ends when the guard drops.
+pub struct UnitActivityGuard {
+    state: Arc<HeartbeatState>,
+    index: usize,
+}
+
+impl UnitActivityGuard {
+    pub(crate) fn new(
+        state: Arc<HeartbeatState>,
+        unit: &StageKey,
+        surface: &ControlSurface,
+        activity: UnitActivity,
+    ) -> Self {
+        let index = state.begin_unit_activity(unit, surface, activity);
+        Self { state, index }
+    }
+}
+
+impl Drop for UnitActivityGuard {
+    fn drop(&mut self) {
+        self.state.end_unit_activity(self.index);
+    }
+}
+
+impl std::fmt::Debug for UnitActivityGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UnitActivityGuard")
+            .field("index", &self.index)
+            .finish_non_exhaustive()
+    }
+}
+
 pub(crate) struct PolicyWaitGuard {
     state: Arc<HeartbeatState>,
     wait: PolicyWait,
@@ -502,13 +666,21 @@ pub struct StageLivenessSnapshot {
     pub activity: StageActivity,
     pub activity_seconds: StageActivitySeconds,
     pub handler_blocked_ms: Option<DurationMs>,
+    pub liveness_state: StageLivenessState,
+    pub unit_activity: HashMap<(ControlUnit, UnitActivity), bool>,
     pub edges: Vec<EdgeLivenessSnapshot>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FinishedHeartbeat {
+    pub activity_seconds: StageActivitySeconds,
+    pub heartbeat_seq: Option<SeqNo>,
 }
 
 #[derive(Clone, Debug)]
 pub struct LivenessSnapshots {
     inner: Arc<RwLock<HashMap<StageId, StageLivenessSnapshot>>>,
-    finished: Arc<RwLock<HashMap<StageId, StageActivitySeconds>>>,
+    finished: Arc<RwLock<HashMap<StageId, FinishedHeartbeat>>>,
 }
 
 impl Default for LivenessSnapshots {
@@ -537,12 +709,19 @@ impl LivenessSnapshots {
             .finished
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        self.inner
+        let last = self
+            .inner
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&stage_id);
-        if let Some(seconds) = seconds {
-            finished.insert(stage_id, seconds);
+        if let Some(activity_seconds) = seconds {
+            finished.insert(
+                stage_id,
+                FinishedHeartbeat {
+                    activity_seconds,
+                    heartbeat_seq: last.map(|snapshot| snapshot.heartbeat_seq),
+                },
+            );
         }
     }
 
@@ -556,14 +735,26 @@ impl LivenessSnapshots {
         f(&guard)
     }
 
-    /// `LivenessSnapshots::with_finished` reads the last activity seconds of each stage whose
-    /// heartbeat stopped while its heartbeat policy was `Active`.
-    pub fn with_finished<R>(
-        &self,
-        f: impl FnOnce(&HashMap<StageId, StageActivitySeconds>) -> R,
-    ) -> R {
+    /// `LivenessSnapshots::with_finished` calls `f` with the activity seconds and the last tick
+    /// number of each stage whose heartbeat stopped while its policy was `Active`.
+    pub fn with_finished<R>(&self, f: impl FnOnce(&HashMap<StageId, FinishedHeartbeat>) -> R) -> R {
         let guard = self.finished.read().expect("finished activity lock");
         f(&guard)
+    }
+}
+
+fn stage_liveness_state(
+    handler_blocked_ms: Option<DurationMs>,
+    config: &HeartbeatConfig,
+) -> StageLivenessState {
+    match handler_blocked_ms.map(|held| u128::from(held.0)) {
+        Some(held) if held >= config.handler_stall_threshold.as_millis() => {
+            StageLivenessState::Stalled
+        }
+        Some(held) if held >= config.handler_warn_threshold.as_millis() => {
+            StageLivenessState::Suspect
+        }
+        _ => StageLivenessState::Healthy,
     }
 }
 
@@ -651,7 +842,6 @@ pub fn spawn_heartbeat(
             return;
         };
         let mut heartbeat_seq = SeqNo(0);
-        let mut previous_states = vec![EdgeLivenessState::Healthy; state_for_task.edges.len()];
 
         loop {
             tokio::select! {
@@ -671,19 +861,11 @@ pub fn spawn_heartbeat(
                     let handler_blocked_ms = state_for_task.handler_blocked_ms();
                     let processing_upstream = state_for_task.processing_upstream();
 
-                    let stable_state_for_tick = match handler_blocked_ms {
-                        None => None,
-                        Some(ms) => {
-                            let warn_ms = config.handler_warn_threshold.as_millis() as u64;
-                            let stall_ms = config.handler_stall_threshold.as_millis() as u64;
-                            if ms.0 >= stall_ms {
-                                Some(EdgeLivenessState::Stalled)
-                            } else if ms.0 >= warn_ms {
-                                Some(EdgeLivenessState::Suspect)
-                            } else {
-                                None
-                            }
-                        }
+                    let liveness_state = stage_liveness_state(handler_blocked_ms, &config);
+                    let stable_state_for_tick = match liveness_state {
+                        StageLivenessState::Healthy => None,
+                        StageLivenessState::Suspect => Some(EdgeLivenessState::Suspect),
+                        StageLivenessState::Stalled => Some(EdgeLivenessState::Stalled),
                     };
 
                     // Update the in-memory registry on every tick.
@@ -729,7 +911,9 @@ pub fn spawn_heartbeat(
                         activity,
                         activity_seconds: state_for_task.activity_seconds(),
                         handler_blocked_ms,
-                        edges: edges_snapshot.clone(),
+                        liveness_state,
+                        unit_activity: state_for_task.unit_activity(stage_id, &stage_name),
+                        edges: edges_snapshot,
                     });
 
                     // A busy or poisoned lock leaves this optional identity unavailable.
@@ -747,27 +931,6 @@ pub fn spawn_heartbeat(
                         last_consumed_event_id,
                         last_output_event_id,
                     });
-                    for (index, edge) in edges_snapshot.iter().enumerate() {
-                        // The optional handoff can drop any sample. Refresh
-                        // current state on every tick so a lost transition
-                        // cannot leave the latest view permanently stale.
-                        let observed_state = if edge.state == EdgeLivenessState::Healthy
-                            && previous_states[index] != EdgeLivenessState::Healthy
-                        {
-                            EdgeLivenessState::Recovered
-                        } else {
-                            edge.state
-                        };
-                        previous_states[index] = edge.state;
-                        instrumentation.observe(ObservationRecord::EdgeLiveness {
-                            upstream: edge.upstream,
-                            reader: stage_id,
-                            state: observed_state,
-                            idle_ms: edge.idle_ms,
-                            last_reader_seq: Some(edge.last_reader_seq),
-                            last_event_id: edge.last_event_id,
-                        });
-                    }
                 }
                 changed = cancel_rx.changed() => {
                     if changed.is_err() {
@@ -838,6 +1001,8 @@ mod tests {
                         activity: StageActivity::Polling,
                         activity_seconds: StageActivitySeconds::default(),
                         handler_blocked_ms: None,
+                        liveness_state: StageLivenessState::Healthy,
+                        unit_activity: HashMap::new(),
                         edges: Vec::new(),
                     },
                 );
@@ -1200,7 +1365,8 @@ mod tests {
             HeartbeatProcessingGuard::new(state.clone(), Some(upstream), EventId::new());
         tokio::time::advance(Duration::from_secs(5)).await;
         let holds = crate::effects::InputHolds::new(Vec::new(), Some(state.clone()));
-        let wait = tokio::spawn(async move { holds.wait_to_retry(Duration::from_secs(60)).await });
+        let wait =
+            tokio::spawn(async move { holds.wait_to_retry(Duration::from_secs(60), None).await });
         tokio::task::yield_now().await;
 
         assert!(matches!(
@@ -1247,7 +1413,8 @@ mod tests {
         state.record_data_read(upstream, event_id);
         let _processing = HeartbeatProcessingGuard::new(state.clone(), Some(upstream), event_id);
         let holds = crate::effects::InputHolds::new(Vec::new(), Some(state.clone()));
-        let wait = tokio::spawn(async move { holds.wait_to_retry(Duration::from_secs(150)).await });
+        let wait =
+            tokio::spawn(async move { holds.wait_to_retry(Duration::from_secs(150), None).await });
 
         for _ in 0..140 {
             tokio::time::advance(Duration::from_secs(1)).await;
@@ -1273,7 +1440,11 @@ mod tests {
         let holds = crate::effects::InputHolds::new(Vec::new(), Some(state.clone()));
         let wait = tokio::spawn(async move {
             holds
-                .wait_for_limiter(tokio::time::sleep(Duration::from_secs(3)))
+                .wait_for_limiter(
+                    &"limited".into(),
+                    &ControlSurface::SourcePoll,
+                    tokio::time::sleep(Duration::from_secs(3)),
+                )
                 .await
         });
         tokio::task::yield_now().await;
@@ -1291,6 +1462,114 @@ mod tests {
             state.current_activity(),
             StageActivity::Processing {
                 elapsed_ms: DurationMs(1_000),
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn call_ended_counts_calling_seconds() {
+        let state = HeartbeatState::new(Vec::new());
+        let _processing = HeartbeatProcessingGuard::new(state.clone(), None, EventId::new());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        {
+            let _calling = CallGuard::new(state.clone());
+            tokio::time::advance(Duration::from_secs(3)).await;
+        }
+        tokio::time::advance(Duration::from_secs(1)).await;
+
+        let seconds = state.activity_seconds();
+        assert_eq!(seconds.get(StageActivityKind::Calling), 3.0);
+        assert_eq!(seconds.get(StageActivityKind::Processing), 2.0);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn call_dropped_restores_processing() {
+        let state = HeartbeatState::new(Vec::new());
+        let _processing = HeartbeatProcessingGuard::new(state.clone(), None, EventId::new());
+        let holds = crate::effects::InputHolds::new(Vec::new(), Some(state.clone()));
+        let call = tokio::spawn(async move {
+            crate::effects::RepeatableEffectOperation::new(std::future::pending)
+                .with_input_holds(holds)
+                .execute()
+                .await
+        });
+        tokio::task::yield_now().await;
+        assert!(matches!(
+            state.current_activity(),
+            StageActivity::Calling { .. }
+        ));
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        call.abort();
+        assert!(call.await.expect_err("the call is dropped").is_cancelled());
+        assert!(matches!(
+            state.current_activity(),
+            StageActivity::Processing {
+                elapsed_ms: DurationMs(2_000),
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn call_hold_past_warn_returns_suspect() {
+        let upstream = StageId::new();
+        let stage_id = StageId::new();
+        let state = HeartbeatState::new(vec![upstream]);
+        let snapshots = new_liveness_snapshots();
+        let handle = spawn_heartbeat(
+            stage_id,
+            "calling_stage".to_string(),
+            Arc::new(StageInstrumentation::new()),
+            snapshots.clone(),
+            state.clone(),
+            HeartbeatConfig {
+                interval: Duration::from_secs(1),
+                handler_warn_threshold: Duration::from_secs(30),
+                handler_stall_threshold: Duration::from_secs(120),
+                idle_threshold: Duration::from_secs(6),
+                enabled: true,
+            },
+            live_execution(),
+        );
+        tokio::task::yield_now().await;
+        let event_id = EventId::new();
+        state.record_data_read(upstream, event_id);
+        let _processing = HeartbeatProcessingGuard::new(state.clone(), Some(upstream), event_id);
+        let _calling = CallGuard::new(state.clone());
+
+        for _ in 0..31 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            tokio::task::yield_now().await;
+        }
+
+        let snapshot = snapshots.get(stage_id).expect("liveness snapshot");
+        assert!(matches!(snapshot.activity, StageActivity::Calling { .. }));
+        assert_eq!(snapshot.liveness_state, StageLivenessState::Suspect);
+        assert!(snapshot
+            .edges
+            .iter()
+            .all(|edge| edge.state == EdgeLivenessState::Suspect));
+        handle.cancel();
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn credit_wait_during_call_moves_hold() {
+        let state = HeartbeatState::new(Vec::new());
+        let _processing = HeartbeatProcessingGuard::new(state.clone(), None, EventId::new());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let _calling = CallGuard::new(state.clone());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        {
+            let _credit = PolicyWaitGuard::new(state.clone(), PolicyWait::Credit);
+            tokio::time::advance(Duration::from_secs(10)).await;
+        }
+
+        assert!(matches!(
+            state.current_activity(),
+            StageActivity::Calling {
+                elapsed_ms: DurationMs(3_000),
                 ..
             }
         ));
@@ -1329,7 +1608,389 @@ mod tests {
         let kept = snapshots
             .with_finished(|finished| finished.get(&stage_id).copied())
             .expect("the ended stage keeps its activity seconds");
-        assert_eq!(kept.get(StageActivityKind::Processing), 2.0);
+        assert_eq!(
+            kept.activity_seconds.get(StageActivityKind::Processing),
+            2.0
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn edge_after_stall_reports_healthy() {
+        let upstream = StageId::new();
+        let stage_id = StageId::new();
+        let state = HeartbeatState::new(vec![upstream]);
+        let snapshots = new_liveness_snapshots();
+        let handle = spawn_heartbeat(
+            stage_id,
+            "reader".to_string(),
+            Arc::new(StageInstrumentation::new()),
+            snapshots.clone(),
+            state.clone(),
+            HeartbeatConfig {
+                interval: Duration::from_secs(1),
+                handler_warn_threshold: Duration::from_secs(30),
+                handler_stall_threshold: Duration::from_secs(120),
+                idle_threshold: Duration::from_secs(6),
+                enabled: true,
+            },
+            live_execution(),
+        );
+        tokio::task::yield_now().await;
+        let event_id = EventId::new();
+        state.record_data_read(upstream, event_id);
+        let processing = HeartbeatProcessingGuard::new(state.clone(), Some(upstream), event_id);
+        let edge_state = || snapshots.get(stage_id).expect("liveness snapshot").edges[0].state;
+        let mut states = Vec::new();
+        for _ in 0..125 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            tokio::task::yield_now().await;
+            states.push(edge_state());
+        }
+        drop(processing);
+        state.record_data_read(upstream, EventId::new());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        states.push(edge_state());
+        states.dedup();
+
+        assert_eq!(
+            states,
+            [
+                EdgeLivenessState::Healthy,
+                EdgeLivenessState::Suspect,
+                EdgeLivenessState::Stalled,
+                EdgeLivenessState::Healthy,
+            ]
+        );
+        handle.cancel();
+    }
+
+    fn ticking_heartbeat(
+        stage_id: StageId,
+        snapshots: &LivenessSnapshots,
+    ) -> (Arc<HeartbeatState>, HeartbeatHandle) {
+        ticking_heartbeat_in(stage_id, snapshots, live_execution())
+    }
+
+    fn ticking_heartbeat_in(
+        stage_id: StageId,
+        snapshots: &LivenessSnapshots,
+        execution: RuntimeExecution,
+    ) -> (Arc<HeartbeatState>, HeartbeatHandle) {
+        let state = HeartbeatState::new(Vec::new());
+        let handle = spawn_heartbeat(
+            stage_id,
+            "source".to_string(),
+            Arc::new(StageInstrumentation::new()),
+            snapshots.clone(),
+            state.clone(),
+            HeartbeatConfig {
+                interval: Duration::from_secs(1),
+                handler_warn_threshold: Duration::from_secs(30),
+                handler_stall_threshold: Duration::from_secs(120),
+                idle_threshold: Duration::from_secs(6),
+                enabled: true,
+            },
+            execution,
+        );
+        (state, handle)
+    }
+
+    async fn ticks(count: u32) {
+        for _ in 0..count {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn source_hold_past_warn_returns_suspect() {
+        let stage_id = StageId::new();
+        let snapshots = new_liveness_snapshots();
+        let (state, handle) = ticking_heartbeat(stage_id, &snapshots);
+        tokio::task::yield_now().await;
+        let _poll = HeartbeatProcessingGuard::source_poll(state);
+
+        ticks(31).await;
+
+        let snapshot = snapshots.get(stage_id).expect("liveness snapshot");
+        assert_eq!(snapshot.liveness_state, StageLivenessState::Suspect);
+        handle.cancel();
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn source_hold_past_stall_returns_stalled() {
+        let stage_id = StageId::new();
+        let snapshots = new_liveness_snapshots();
+        let (state, handle) = ticking_heartbeat(stage_id, &snapshots);
+        tokio::task::yield_now().await;
+        let _poll = HeartbeatProcessingGuard::source_poll(state);
+
+        ticks(121).await;
+
+        let snapshot = snapshots.get(stage_id).expect("liveness snapshot");
+        assert_eq!(snapshot.liveness_state, StageLivenessState::Stalled);
+        handle.cancel();
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn heartbeat_ended_keeps_tick_count() {
+        let stage_id = StageId::new();
+        let snapshots = new_liveness_snapshots();
+        let (_state, handle) = ticking_heartbeat(stage_id, &snapshots);
+        tokio::task::yield_now().await;
+        ticks(3).await;
+
+        drop(handle);
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+        }
+
+        let kept = snapshots
+            .with_finished(|finished| finished.get(&stage_id).copied())
+            .expect("the ended stage keeps its heartbeat");
+        assert_eq!(kept.heartbeat_seq, Some(SeqNo(3)));
+    }
+
+    fn effect_surface(effect_type: &str) -> ControlSurface {
+        ControlSurface::of_call(
+            StageType::Transform,
+            &obzenflow_core::event::EffectType::new(effect_type),
+        )
+    }
+
+    fn unit_reading(
+        snapshots: &LivenessSnapshots,
+        stage_id: StageId,
+        surface: &ControlSurface,
+        activity: UnitActivity,
+    ) -> Option<bool> {
+        let unit = ControlUnit::of_fact(stage_id, Some("source"), &"source".into(), surface);
+        snapshots
+            .get(stage_id)?
+            .unit_activity
+            .get(&(unit, activity))
+            .copied()
+    }
+
+    async fn ticking_holds(
+        stage_id: StageId,
+        snapshots: &LivenessSnapshots,
+    ) -> (crate::effects::InputHolds, HeartbeatHandle) {
+        let (state, handle) = ticking_heartbeat(stage_id, snapshots);
+        tokio::task::yield_now().await;
+        (
+            crate::effects::InputHolds::new(Vec::new(), Some(state)),
+            handle,
+        )
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn limiter_wait_across_tick_returns_waiting() {
+        let stage_id = StageId::new();
+        let snapshots = new_liveness_snapshots();
+        let (holds, handle) = ticking_holds(stage_id, &snapshots).await;
+        let wait = tokio::spawn(async move {
+            let permit = tokio::time::sleep(Duration::from_secs(5));
+            holds
+                .wait_for_limiter(&"source".into(), &ControlSurface::SourcePoll, permit)
+                .await
+        });
+        tokio::task::yield_now().await;
+
+        ticks(2).await;
+
+        assert_eq!(
+            unit_reading(
+                &snapshots,
+                stage_id,
+                &ControlSurface::SourcePoll,
+                UnitActivity::WaitingForLimiter
+            ),
+            Some(true)
+        );
+        wait.abort();
+        handle.cancel();
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn short_wait_between_ticks_published() {
+        let stage_id = StageId::new();
+        let snapshots = new_liveness_snapshots();
+        let (state, handle) = ticking_heartbeat(stage_id, &snapshots);
+        tokio::task::yield_now().await;
+        let _poll = HeartbeatProcessingGuard::source_poll(state.clone());
+        tokio::time::advance(Duration::from_millis(200)).await;
+        let limiter = PolicyWaitGuard::new(state.clone(), PolicyWait::Limiter);
+        tokio::time::advance(Duration::from_millis(500)).await;
+        drop(limiter);
+
+        tokio::time::advance(Duration::from_millis(300)).await;
+        tokio::task::yield_now().await;
+
+        let snapshot = snapshots.get(stage_id).expect("liveness snapshot");
+        assert!(!matches!(
+            snapshot.activity,
+            StageActivity::WaitingForLimiter
+        ));
+        assert_eq!(
+            snapshot
+                .activity_seconds
+                .get(StageActivityKind::WaitingForLimiter),
+            0.5
+        );
+        handle.cancel();
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn limiter_ready_permit_skips_mark() {
+        let stage_id = StageId::new();
+        let snapshots = new_liveness_snapshots();
+        let (holds, handle) = ticking_holds(stage_id, &snapshots).await;
+        holds
+            .wait_for_limiter(
+                &"source".into(),
+                &ControlSurface::SourcePoll,
+                std::future::ready(()),
+            )
+            .await;
+
+        ticks(1).await;
+
+        let snapshot = snapshots.get(stage_id).expect("liveness snapshot");
+        assert!(
+            snapshot.unit_activity.is_empty(),
+            "{:?}",
+            snapshot.unit_activity
+        );
+        handle.cancel();
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn probe_mark_after_drop_returns_zero() {
+        let stage_id = StageId::new();
+        let snapshots = new_liveness_snapshots();
+        let (holds, handle) = ticking_holds(stage_id, &snapshots).await;
+        drop(holds.mark_probe(&"source".into(), &ControlSurface::SourcePoll));
+
+        ticks(1).await;
+
+        assert_eq!(
+            unit_reading(
+                &snapshots,
+                stage_id,
+                &ControlSurface::SourcePoll,
+                UnitActivity::ProbeInProgress
+            ),
+            Some(false)
+        );
+        handle.cancel();
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn other_unit_during_wait_returns_zero() {
+        let stage_id = StageId::new();
+        let snapshots = new_liveness_snapshots();
+        let (holds, handle) = ticking_holds(stage_id, &snapshots).await;
+        let email = holds.clone();
+        let sms = tokio::spawn(async move {
+            let permit = tokio::time::sleep(Duration::from_secs(10));
+            holds
+                .wait_for_limiter(&"source".into(), &effect_surface("notify.sms"), permit)
+                .await
+        });
+        let email = tokio::spawn(async move {
+            let permit = tokio::time::sleep(Duration::from_millis(500));
+            email
+                .wait_for_limiter(&"source".into(), &effect_surface("notify.email"), permit)
+                .await
+        });
+        tokio::task::yield_now().await;
+
+        ticks(2).await;
+
+        assert_eq!(
+            unit_reading(
+                &snapshots,
+                stage_id,
+                &effect_surface("notify.email"),
+                UnitActivity::WaitingForLimiter
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            unit_reading(
+                &snapshots,
+                stage_id,
+                &effect_surface("notify.sms"),
+                UnitActivity::WaitingForLimiter
+            ),
+            Some(true)
+        );
+        email.await.expect("the email wait ends");
+        sms.abort();
+        handle.cancel();
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn unit_activity_ended_heartbeat_removed() {
+        let stage_id = StageId::new();
+        let snapshots = new_liveness_snapshots();
+        let (holds, handle) = ticking_holds(stage_id, &snapshots).await;
+        let _probe = holds.mark_probe(&"source".into(), &ControlSurface::SourcePoll);
+        ticks(1).await;
+        assert!(snapshots.get(stage_id).is_some());
+
+        drop(handle);
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+        }
+
+        assert!(snapshots.get(stage_id).is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn unit_activity_suppressed_heartbeat_omitted() {
+        let stage_id = StageId::new();
+        let snapshots = new_liveness_snapshots();
+        let replay = RuntimeExecution::new(RuntimeMode::Replay, None);
+        let (state, handle) = ticking_heartbeat_in(stage_id, &snapshots, replay);
+        tokio::task::yield_now().await;
+        let holds = crate::effects::InputHolds::new(Vec::new(), Some(state));
+        let _probe = holds.mark_probe(&"source".into(), &ControlSurface::SourcePoll);
+
+        ticks(3).await;
+
+        assert!(snapshots.get(stage_id).is_none());
+        handle.cancel();
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn stage_breaker_wait_reports_waiting_to_retry() {
+        let stage_id = StageId::new();
+        let snapshots = new_liveness_snapshots();
+        let (holds, handle) = ticking_holds(stage_id, &snapshots).await;
+        let wait = tokio::spawn(async move {
+            holds
+                .wait_for_breaker(
+                    &"source".into(),
+                    &ControlSurface::SourcePoll,
+                    Duration::from_secs(10),
+                )
+                .await
+        });
+        tokio::task::yield_now().await;
+
+        ticks(2).await;
+
+        let snapshot = snapshots.get(stage_id).expect("liveness snapshot");
+        assert!(
+            matches!(snapshot.activity, StageActivity::WaitingToRetry),
+            "{:?}",
+            snapshot.activity
+        );
+        wait.abort();
+        handle.cancel();
     }
 
     fn ended_heartbeat_seconds(
@@ -1433,6 +2094,31 @@ mod tests {
         let seconds = state.activity_seconds();
         assert_eq!(seconds.get(StageActivityKind::Backpressured), 2.0);
         assert_eq!(seconds.get(StageActivityKind::Polling), 1.0);
+    }
+
+    #[test]
+    fn end_wait_concurrent_tick_excludes_wait() {
+        let state = HeartbeatState::new(Vec::new());
+        let _poll = HeartbeatProcessingGuard::source_poll(state.clone());
+        let retry = PolicyWaitGuard::new(state.clone(), PolicyWait::Retry);
+        std::thread::sleep(Duration::from_millis(50));
+        let tick = state
+            .handler_entered_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let ending = std::thread::spawn(move || drop(retry));
+        while state.waits[PolicyWait::Retry.index()].try_lock().is_ok() {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        let activity = state.handler_activity.load(Ordering::Acquire);
+        drop(tick);
+        ending.join().expect("the wait ends");
+        assert_eq!(activity, HANDLER_ACTIVITY_WAITING_TO_RETRY);
+        let held = state
+            .handler_blocked_ms()
+            .expect("the poll holds its input");
+        assert!(held < DurationMs(50), "{held:?}");
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]

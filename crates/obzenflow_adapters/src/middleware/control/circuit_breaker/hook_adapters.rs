@@ -22,6 +22,7 @@ use obzenflow_core::event::observability::ObservationRecorder;
 use obzenflow_core::event::payloads::execution_payload::{
     CircuitBreakerRejectionReason, SourcePollErrorKind,
 };
+use obzenflow_runtime::effects::UnitActivityGuard;
 use obzenflow_runtime::stages::source::strategies::{
     CompletionContext, CompletionDecision, CompletionGate,
 };
@@ -34,6 +35,7 @@ pub(super) struct SourceProbeGuard {
     probe_in_flight: Arc<AtomicU32>,
     source_pending_probe: Arc<Mutex<Option<u64>>>,
     generation: u64,
+    probe: Option<UnitActivityGuard>,
     released: bool,
 }
 
@@ -47,8 +49,14 @@ impl SourceProbeGuard {
             probe_in_flight,
             source_pending_probe,
             generation,
+            probe: None,
             released: false,
         }
+    }
+
+    fn with_probe(mut self, probe: Option<UnitActivityGuard>) -> Self {
+        self.probe = probe;
+        self
     }
 }
 
@@ -115,12 +123,28 @@ impl SourcePolicy for CircuitBreakerSourcePolicy {
                     if let Some(event) = event {
                         ctx.write_control_event(*event);
                     }
+                    let holds = ctx.middleware_context_mut().input_holds();
                     return SourceAdmission::Admit(guard.map(|guard| {
-                        Box::new(guard) as Box<dyn crate::middleware::SourceAdmissionGuard>
+                        let probe = holds.and_then(|holds| {
+                            holds.mark_probe(self.breaker.unit(), self.breaker.surface())
+                        });
+                        Box::new(guard.with_probe(probe))
+                            as Box<dyn crate::middleware::SourceAdmissionGuard>
                     }));
                 }
                 SourceAdmit::Pause(delay) => {
-                    tokio::time::sleep(delay).await;
+                    match ctx.middleware_context_mut().input_holds().cloned() {
+                        Some(holds) => {
+                            holds
+                                .wait_for_breaker(
+                                    self.breaker.unit(),
+                                    self.breaker.surface(),
+                                    delay,
+                                )
+                                .await
+                        }
+                        None => tokio::time::sleep(delay).await,
+                    }
                 }
             }
         }
@@ -284,9 +308,12 @@ impl CircuitBreakerMiddleware {
                     ctx.write_control_event(event);
                 }
                 if let Some((generation, guard)) = probe {
+                    let probe = ctx
+                        .input_holds()
+                        .and_then(|holds| holds.mark_probe(&self.unit, &self.surface));
                     ctx.insert::<CircuitBreakerIsProbe>(true);
                     ctx.insert::<CircuitBreakerProbeGeneration>(generation);
-                    ctx.insert::<CircuitBreakerProbeSlot>(guard);
+                    ctx.insert::<CircuitBreakerProbeSlot>(guard.with_probe(probe));
                 }
                 PolicyAdmission::Admit
             }

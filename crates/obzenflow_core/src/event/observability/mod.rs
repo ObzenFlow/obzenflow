@@ -147,14 +147,6 @@ pub enum ObservationRecord {
         events_in_window: u64,
         window_size_ms: u64,
     },
-    BackpressureActivity {
-        window_ms: u64,
-        delayed_events: u64,
-        delay_ms_total: u64,
-        delay_ms_max: u64,
-        min_credit: Option<u64>,
-        limiting_downstream_stage_id: Option<StageId>,
-    },
     ResourceUsage {
         cpu_percent: f64,
         memory_bytes: u64,
@@ -173,14 +165,6 @@ pub enum ObservationRecord {
         handler_blocked_ms: Option<DurationMs>,
         last_consumed_event_id: Option<EventId>,
         last_output_event_id: Option<EventId>,
-    },
-    EdgeLiveness {
-        upstream: StageId,
-        reader: StageId,
-        state: EdgeLivenessState,
-        idle_ms: DurationMs,
-        last_reader_seq: Option<super::types::SeqNo>,
-        last_event_id: Option<EventId>,
     },
     HttpSurface {
         snapshot: self::http::HttpSurfaceMetricsSnapshot,
@@ -219,6 +203,12 @@ pub enum StageActivity {
         event_id: EventId,
         elapsed_ms: DurationMs,
     },
+    /// `Calling` is the activity of a stage while its handler waits for the reply of a bound
+    /// system to a call. The handler holds its input during the call.
+    Calling {
+        event_id: EventId,
+        elapsed_ms: DurationMs,
+    },
     /// The canonical deterministic merge is waiting on a quiet input
     /// (FLOWIP-095d). This is idle-by-rule, never hung: an ordered fan-in
     /// delivers nothing while any non-exhausted input has no head. `upstream`
@@ -244,6 +234,7 @@ impl StageActivity {
         match self {
             Self::Polling => StageActivityKind::Polling,
             Self::Processing { .. } => StageActivityKind::Processing,
+            Self::Calling { .. } => StageActivityKind::Calling,
             Self::WaitingOnQuietInput { .. } => StageActivityKind::WaitingOnQuietInput,
             Self::WaitingToRetry => StageActivityKind::WaitingToRetry,
             Self::WaitingForLimiter => StageActivityKind::WaitingForLimiter,
@@ -268,10 +259,11 @@ pub enum StageActivityKind {
     WaitingToRetry,
     WaitingForLimiter,
     Backpressured,
+    Calling,
 }
 
 impl StageActivityKind {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Polling,
         Self::Processing,
         Self::Draining,
@@ -280,6 +272,7 @@ impl StageActivityKind {
         Self::WaitingToRetry,
         Self::WaitingForLimiter,
         Self::Backpressured,
+        Self::Calling,
     ];
 
     pub fn code(self) -> u8 {
@@ -292,6 +285,7 @@ impl StageActivityKind {
             Self::WaitingToRetry => 5,
             Self::WaitingForLimiter => 6,
             Self::Backpressured => 7,
+            Self::Calling => 8,
         }
     }
 
@@ -305,6 +299,7 @@ impl StageActivityKind {
             Self::WaitingToRetry => "waiting_to_retry",
             Self::WaitingForLimiter => "waiting_for_limiter",
             Self::Backpressured => "backpressured",
+            Self::Calling => "calling",
         }
     }
 }
@@ -313,7 +308,7 @@ impl StageActivityKind {
 /// since it started.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct StageActivitySeconds {
-    seconds: [f64; 8],
+    seconds: [f64; 9],
 }
 
 impl StageActivitySeconds {
@@ -334,6 +329,18 @@ impl StageActivitySeconds {
     }
 }
 
+/// `StageLivenessState` is the liveness of a stage at a heartbeat tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageLivenessState {
+    /// `Healthy` is the state when the handler holds no input longer than the warning threshold.
+    Healthy,
+    /// `Suspect` is the state when the handler holds one input longer than the warning threshold.
+    Suspect,
+    /// `Stalled` is the state when the handler holds one input longer than the stall threshold.
+    Stalled,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EdgeLivenessState {
@@ -341,12 +348,11 @@ pub enum EdgeLivenessState {
     Healthy,
     /// Edge is idle: no data observed recently, but the stage is alive.
     Idle,
-    /// Edge is suspect: no data and no heartbeat response within the warning threshold.
+    /// `Suspect` is the state when the handler of the reader holds one input longer than the
+    /// warning threshold.
     Suspect,
     /// Edge appears stalled: handler may be hung or upstream may be down.
     Stalled,
-    /// Edge has recovered from a previous non-healthy state.
-    Recovered,
 }
 
 /// Offering a sample has no journal, acknowledgement, or publication capability.

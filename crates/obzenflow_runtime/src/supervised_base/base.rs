@@ -7,6 +7,7 @@
 use obzenflow_core::event::payloads::supervisor_descriptor::{
     SupervisionMode, SupervisorDescriptor, SupervisorKind,
 };
+use obzenflow_core::event::payloads::supervisor_transition::SupervisorTransitionFact;
 use obzenflow_core::event::{SystemEvent, SystemPayload, WriterId};
 use obzenflow_fsm::{EventVariant, FsmAction, FsmContext, StateMachine, StateVariant};
 
@@ -70,9 +71,18 @@ pub trait Supervisor {
         context: &Self::Context,
         descriptor: SupervisorDescriptor,
     ) -> Registration;
+
+    fn transition_record(
+        &self,
+        context: &Self::Context,
+        transition: SupervisorTransitionFact,
+    ) -> TransitionRecord;
 }
 
 pub(crate) type Registration =
+    futures::future::BoxFuture<'static, Result<(), Box<dyn std::error::Error + Send + Sync>>>;
+
+pub(crate) type TransitionRecord =
     futures::future::BoxFuture<'static, Result<(), Box<dyn std::error::Error + Send + Sync>>>;
 
 pub(crate) fn register<S: Supervisor>(
@@ -151,6 +161,51 @@ pub(crate) fn register_system(
         super::publication::append(
             &journal,
             SystemEvent::new(writer, SystemPayload::SupervisorRegistered { descriptor }),
+            Default::default(),
+        )
+        .await?;
+        Ok(())
+    })
+}
+
+pub(crate) fn record_stage_transition(
+    journal: std::sync::Arc<dyn obzenflow_core::Journal<obzenflow_core::ChainEvent>>,
+    context: obzenflow_core::event::provenance::FlowContext,
+    transition: SupervisorTransitionFact,
+    capture: obzenflow_core::journal::JournalCapture<obzenflow_core::ChainEvent>,
+) -> TransitionRecord {
+    use obzenflow_core::event::payloads::execution_payload::ExecutionPayload;
+    use obzenflow_core::event::ChainEventFactory;
+    use obzenflow_core::journal::AppendOptions;
+    Box::pin(async move {
+        let event = ChainEventFactory::execution_event(
+            context.stage_id.into(),
+            ExecutionPayload::SupervisorTransition(transition),
+        )
+        .with_flow_context(context);
+        super::publication::append(
+            &journal,
+            event,
+            AppendOptions::default().with_capture(capture),
+        )
+        .await?;
+        Ok(())
+    })
+}
+
+pub(crate) fn record_system_transition(
+    journal: std::sync::Arc<dyn obzenflow_core::Journal<SystemEvent>>,
+    writer: WriterId,
+    kind: SupervisorKind,
+    transition: SupervisorTransitionFact,
+) -> TransitionRecord {
+    Box::pin(async move {
+        super::publication::append(
+            &journal,
+            SystemEvent::new(
+                writer,
+                SystemPayload::SupervisorTransition { kind, transition },
+            ),
             Default::default(),
         )
         .await?;

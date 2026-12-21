@@ -228,6 +228,14 @@ async fn mode_fact_committed_sets_mode_gauge() {
 }
 
 #[tokio::test]
+async fn snapshot_clock_past_transition_returns_state() {
+    metrics_backends(
+        obzenflow_runtime::testing::metrics::snapshot_clock_past_transition_returns_state,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn mode_fact_reproduced_resume_skipped() {
     metrics_backends(obzenflow_runtime::testing::metrics::mode_fact_reproduced_resume_skipped)
         .await;

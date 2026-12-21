@@ -26,6 +26,7 @@ fn empty_extras() -> FlowHandleExtras {
         },
         ingress_evidence: None,
         source_phases: None,
+        reproduced_transition: Default::default(),
         observations: Arc::new(ObservationRegistry::default()),
         host_observations: Arc::new(NoObservations),
         stage_cleanup: Vec::new(),

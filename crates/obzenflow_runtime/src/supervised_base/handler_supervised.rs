@@ -13,6 +13,9 @@ use crate::stages::common::stage_handle::StageError;
 use crate::stages::common::stage_lifecycle::LifecyclePhase;
 use futures::future::BoxFuture;
 use obzenflow_core::event::payloads::supervisor_descriptor::SupervisionMode;
+use obzenflow_core::event::payloads::supervisor_transition::{
+    SupervisorEventName, SupervisorStateName, SupervisorTransitionFact,
+};
 use obzenflow_core::event::provenance::ExecutionAccounting;
 use obzenflow_core::event::WriterId;
 use obzenflow_fsm::{FsmAction, FsmError};
@@ -25,10 +28,25 @@ use tokio::task::JoinHandle;
 #[derive(Clone, Debug)]
 pub enum SupervisorAction<E> {
     Register,
+    RecordTransition(SupervisorTransitionFact),
     CloseMailbox,
     Cleanup,
     SettlePublications,
     Emit(E),
+}
+
+impl<E> SupervisorAction<E> {
+    pub(crate) fn record<S>(from: &S, event: &E, to: &S) -> Self
+    where
+        for<'a> SupervisorStateName: From<&'a S>,
+        for<'a> SupervisorEventName: From<&'a E>,
+    {
+        Self::RecordTransition(SupervisorTransitionFact {
+            from_state: from.into(),
+            event: event.into(),
+            to_state: to.into(),
+        })
+    }
 }
 
 /// An operation owns everything it needs until it returns resources to its
@@ -147,10 +165,9 @@ pub trait HandlerSupervised: Supervisor + Sync {
 /// Extension trait to add run functionality to any HandlerSupervised type
 #[async_trait::async_trait]
 pub trait HandlerSupervisedExt: HandlerSupervised {
-    /// Execute the action plan returned by the FSM. A state change or a new nonempty plan replaces
-    /// unstarted actions; an already-started operation remains owned until its
-    /// completion has restored its resources. The FSM can therefore expose a
-    /// failure immediately while the previous operation is still settling.
+    /// `HandlerSupervisedExt::run` runs the action plans of the FSM. On a new state or a plan that
+    /// is not empty, it removes each queued action except a transition record, and queues the plan.
+    /// It keeps an operation that started until the operation returns its resources.
     async fn run(
         mut self,
         initial_state: Self::State,
@@ -242,6 +259,10 @@ pub trait HandlerSupervisedExt: HandlerSupervised {
                         )));
                         continue;
                     }
+                    Some(SupervisorAction::RecordTransition(transition)) => {
+                        operation = Some(owned_unit(self.transition_record(&context, transition)));
+                        continue;
+                    }
                     Some(SupervisorAction::CloseMailbox) => {
                         operation = Some(owned_unit(self.close_mailbox(&state)));
                         continue;
@@ -309,7 +330,13 @@ pub trait HandlerSupervisedExt: HandlerSupervised {
                 failure,
             );
             if state != previous_state || !selected.is_empty() {
-                actions = selected.into();
+                actions.retain(|action| {
+                    matches!(
+                        self.supervisor_action(action),
+                        Some(SupervisorAction::RecordTransition(_))
+                    )
+                });
+                actions.extend(selected);
             }
         }
     }

@@ -59,12 +59,15 @@ impl Supervisor for MergeSupervisor {
             initial: initial_state;
 
             state MergeState::Created {
-                on MergeEvent::Initialize => |_, _, _| {
+                on MergeEvent::Initialize => |state, event, _| {
+                    let next_state = MergeState::Initializing;
+                    let record = MergeAction::Host(SupervisorAction::record(state, event, &next_state));
                     Box::pin(async move {
                         Ok(Transition {
-                            next_state: MergeState::Initializing,
+                            next_state,
                             actions: vec![
                                 MergeAction::Host(SupervisorAction::Register),
+                                record,
                                 MergeAction::AllocateResources,
                                 MergeAction::Host(SupervisorAction::Emit(
                                     MergeEvent::InitializationCompleted,
@@ -74,38 +77,43 @@ impl Supervisor for MergeSupervisor {
                     })
                 };
 
-                on MergeEvent::Error => |_, event, ctx| {
+                on MergeEvent::Error => |state, event, ctx| {
                     Box::pin(async move {
                         let MergeEvent::Error(cause) = event else { unreachable!() };
-                        Ok(ctx.fail(cause.clone()))
+                        Ok(ctx.fail(state, event, cause.clone()))
                     })
                 };
             }
 
             state MergeState::Initializing {
-                on MergeEvent::InitializationCompleted => |_, _, _| {
+                on MergeEvent::InitializationCompleted => |state, event, _| {
+                    let next_state = MergeState::Initialized;
+                    let record = MergeAction::Host(SupervisorAction::record(state, event, &next_state));
                     Box::pin(async move {
                         Ok(Transition {
-                            next_state: MergeState::Initialized,
-                            actions: Vec::new(),
+                            next_state,
+                            actions: vec![record],
                         })
                     })
                 };
 
-                on MergeEvent::Error => |_, event, ctx| {
+                on MergeEvent::Error => |state, event, ctx| {
                     Box::pin(async move {
                         let MergeEvent::Error(cause) = event else { unreachable!() };
-                        Ok(ctx.fail(cause.clone()))
+                        Ok(ctx.fail(state, event, cause.clone()))
                     })
                 };
             }
 
             state MergeState::Initialized {
-                on MergeEvent::Ready => |_, _, _| {
+                on MergeEvent::Ready => |state, event, _| {
+                    let next_state = MergeState::Starting;
+                    let record = MergeAction::Host(SupervisorAction::record(state, event, &next_state));
                     Box::pin(async move {
                         Ok(Transition {
-                            next_state: MergeState::Starting,
+                            next_state,
                             actions: vec![
+                                record,
                                 MergeAction::PublishRunning,
                                 MergeAction::Host(SupervisorAction::Emit(
                                     MergeEvent::ActivationCompleted,
@@ -115,28 +123,30 @@ impl Supervisor for MergeSupervisor {
                     })
                 };
 
-                on MergeEvent::Error => |_, event, ctx| {
+                on MergeEvent::Error => |state, event, ctx| {
                     Box::pin(async move {
                         let MergeEvent::Error(cause) = event else { unreachable!() };
-                        Ok(ctx.fail(cause.clone()))
+                        Ok(ctx.fail(state, event, cause.clone()))
                     })
                 };
             }
 
             state MergeState::Starting {
-                on MergeEvent::ActivationCompleted => |_, _, _| {
+                on MergeEvent::ActivationCompleted => |state, event, _| {
+                    let next_state = MergeState::FirstPhase(MergeInputs::default());
+                    let record = MergeAction::Host(SupervisorAction::record(state, event, &next_state));
                     Box::pin(async move {
                         Ok(Transition {
-                            next_state: MergeState::FirstPhase(MergeInputs::default()),
-                            actions: Vec::new(),
+                            next_state,
+                            actions: vec![record],
                         })
                     })
                 };
 
-                on MergeEvent::Error => |_, event, ctx| {
+                on MergeEvent::Error => |state, event, ctx| {
                     Box::pin(async move {
                         let MergeEvent::Error(cause) = event else { unreachable!() };
-                        Ok(ctx.fail(cause.clone()))
+                        Ok(ctx.fail(state, event, cause.clone()))
                     })
                 };
             }
@@ -148,7 +158,7 @@ impl Supervisor for MergeSupervisor {
                         let (inputs, actions) =
                             match ctx.cross(state, read.generation, read.frontier) {
                                 Ok(crossed) => crossed,
-                                Err(cause) => return Ok(ctx.fail(cause)),
+                                Err(cause) => return Ok(ctx.fail(state, event, cause)),
                             };
                         Ok(Transition {
                             next_state: MergeState::FirstPhase(inputs),
@@ -163,7 +173,7 @@ impl Supervisor for MergeSupervisor {
                         let (inputs, mut actions) =
                             match ctx.cross(state, eof.frontier.highest(), eof.frontier) {
                                 Ok(crossed) => crossed,
-                                Err(cause) => return Ok(ctx.fail(cause)),
+                                Err(cause) => return Ok(ctx.fail(state, event, cause)),
                             };
                         actions.push(MergeAction::ForwardControl(eof.envelope.clone()));
                         let inputs = inputs.with_worst_of(eof);
@@ -175,7 +185,9 @@ impl Supervisor for MergeSupervisor {
                                 strategy = ?ctx.strategy(),
                                 "Merge first phase completed; reading held producers"
                             );
-                            MergeState::LastPhase(inputs)
+                            let next_state = MergeState::LastPhase(inputs);
+                            actions.insert(0, MergeAction::Host(SupervisorAction::record(state, event, &next_state)));
+                            next_state
                         } else {
                             tracing::info!(
                                 stage_name = %ctx.stage_name(),
@@ -183,20 +195,22 @@ impl Supervisor for MergeSupervisor {
                                 "Merge first phase left open; draining without held producers"
                             );
                             actions.push(MergeAction::ReleaseInputs);
-                            MergeState::Draining(MergeDrain {
+                            let next_state = MergeState::Draining(MergeDrain {
                                 worst_eof: inputs.worst_eof,
                                 worst_cause: inputs.worst_cause,
                                 eof_clock: eof.clock(),
-                            })
+                            });
+                            actions.insert(0, MergeAction::Host(SupervisorAction::record(state, event, &next_state)));
+                            next_state
                         };
                         Ok(Transition { next_state, actions })
                     })
                 };
 
-                on MergeEvent::Error => |_, event, ctx| {
+                on MergeEvent::Error => |state, event, ctx| {
                     Box::pin(async move {
                         let MergeEvent::Error(cause) = event else { unreachable!() };
-                        Ok(ctx.fail(cause.clone()))
+                        Ok(ctx.fail(state, event, cause.clone()))
                     })
                 };
             }
@@ -208,7 +222,7 @@ impl Supervisor for MergeSupervisor {
                         let (inputs, actions) =
                             match ctx.cross(state, read.generation, read.frontier) {
                                 Ok(crossed) => crossed,
-                                Err(cause) => return Ok(ctx.fail(cause)),
+                                Err(cause) => return Ok(ctx.fail(state, event, cause)),
                             };
                         Ok(Transition {
                             next_state: MergeState::LastPhase(inputs),
@@ -223,17 +237,19 @@ impl Supervisor for MergeSupervisor {
                         let (inputs, mut actions) =
                             match ctx.cross(state, eof.frontier.highest(), eof.frontier) {
                                 Ok(crossed) => crossed,
-                                Err(cause) => return Ok(ctx.fail(cause)),
+                                Err(cause) => return Ok(ctx.fail(state, event, cause)),
                             };
                         actions.push(MergeAction::ForwardControl(eof.envelope.clone()));
                         let inputs = inputs.with_worst_of(eof);
                         let next_state = if eof.ends_reads {
                             actions.push(MergeAction::ReleaseInputs);
-                            MergeState::Draining(MergeDrain {
+                            let next_state = MergeState::Draining(MergeDrain {
                                 worst_eof: inputs.worst_eof,
                                 worst_cause: inputs.worst_cause,
                                 eof_clock: eof.clock(),
-                            })
+                            });
+                            actions.insert(0, MergeAction::Host(SupervisorAction::record(state, event, &next_state)));
+                            next_state
                         } else {
                             MergeState::LastPhase(inputs)
                         };
@@ -241,21 +257,24 @@ impl Supervisor for MergeSupervisor {
                     })
                 };
 
-                on MergeEvent::Error => |_, event, ctx| {
+                on MergeEvent::Error => |state, event, ctx| {
                     Box::pin(async move {
                         let MergeEvent::Error(cause) = event else { unreachable!() };
-                        Ok(ctx.fail(cause.clone()))
+                        Ok(ctx.fail(state, event, cause.clone()))
                     })
                 };
             }
 
             state MergeState::Draining {
-                on MergeEvent::DrainComplete => |state, _, _| {
+                on MergeEvent::DrainComplete => |state, event, _| {
                     Box::pin(async move {
                         let MergeState::Draining(drain) = state else { unreachable!() };
+                        let next_state = MergeState::Finalizing;
+                        let record = MergeAction::Host(SupervisorAction::record(state, event, &next_state));
                         Ok(Transition {
-                            next_state: MergeState::Finalizing,
+                            next_state,
                             actions: vec![
+                                record,
                                 MergeAction::AuthorEof {
                                     kind: drain.worst_eof.unwrap_or(EofKind::Natural),
                                     cause: drain.worst_cause.unwrap_or_default(),
@@ -273,10 +292,10 @@ impl Supervisor for MergeSupervisor {
                     })
                 };
 
-                on MergeEvent::Error => |_, event, ctx| {
+                on MergeEvent::Error => |state, event, ctx| {
                     Box::pin(async move {
                         let MergeEvent::Error(cause) = event else { unreachable!() };
-                        Ok(ctx.fail(cause.clone()))
+                        Ok(ctx.fail(state, event, cause.clone()))
                     })
                 };
             }
@@ -291,10 +310,10 @@ impl Supervisor for MergeSupervisor {
                     })
                 };
 
-                on MergeEvent::Error => |_, event, ctx| {
+                on MergeEvent::Error => |state, event, ctx| {
                     Box::pin(async move {
                         let MergeEvent::Error(cause) = event else { unreachable!() };
-                        Ok(ctx.fail(cause.clone()))
+                        Ok(ctx.fail(state, event, cause.clone()))
                     })
                 };
             }
@@ -371,6 +390,30 @@ impl Supervisor for MergeSupervisor {
             context.data_journal.clone(),
             context.flow_context(),
             descriptor,
+        )
+    }
+
+    fn transition_record(
+        &self,
+        context: &Self::Context,
+        transition: obzenflow_core::event::payloads::supervisor_transition::SupervisorTransitionFact,
+    ) -> base::TransitionRecord {
+        let Some(resources) = context.resources.as_ref() else {
+            return Box::pin(async {
+                Err(std::io::Error::other(
+                    "transition record resources belong to a pending operation",
+                )
+                .into())
+            });
+        };
+        base::record_stage_transition(
+            resources.data_journal.clone(),
+            resources.flow_context(),
+            transition,
+            context.instrumentation.journal_capture(
+                None,
+                vec![crate::metrics::instrumentation::CaptureProjection::report()],
+            ),
         )
     }
 

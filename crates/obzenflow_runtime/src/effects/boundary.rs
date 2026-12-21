@@ -3,6 +3,7 @@
 // https://obzenflow.dev
 
 use super::*;
+use crate::stages::common::heartbeat::CallGuard;
 use obzenflow_core::event::observability::ObservationRecorder;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -133,12 +134,21 @@ impl PhysicalCallReceipt {
 }
 
 /// Runtime-owned lifecycle mutator paired with [`PhysicalCallReceipt`].
-#[derive(Clone)]
 pub(crate) struct PhysicalCallLifecycle {
     receipt: PhysicalCallReceipt,
+    holds: InputHolds,
+    calling: Mutex<Option<CallGuard>>,
 }
 
 impl PhysicalCallLifecycle {
+    fn new(receipt: PhysicalCallReceipt, holds: InputHolds) -> Self {
+        Self {
+            receipt,
+            holds,
+            calling: Mutex::new(None),
+        }
+    }
+
     pub(crate) fn mark_started(&self) {
         let mut state = self
             .receipt
@@ -147,6 +157,10 @@ impl PhysicalCallLifecycle {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if matches!(*state, PhysicalCallState::Prepared) {
             *state = PhysicalCallState::Started { at: Instant::now() };
+            *self
+                .calling
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = self.holds.mark_call();
         }
     }
 
@@ -163,6 +177,10 @@ impl PhysicalCallLifecycle {
             outcome,
             dependency_elapsed: at.elapsed(),
         };
+        self.calling
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
     }
 }
 
@@ -287,9 +305,7 @@ impl RepeatableEffectOperation {
     /// ```
     pub fn prepare(&mut self) -> PreparedRepeatableEffectCall<'_> {
         let receipt = PhysicalCallReceipt::new();
-        let lifecycle = PhysicalCallLifecycle {
-            receipt: receipt.clone(),
-        };
+        let lifecycle = PhysicalCallLifecycle::new(receipt.clone(), self.input_holds.clone());
         PreparedRepeatableEffectCall {
             call: (self.call)(lifecycle),
             receipt,
@@ -404,12 +420,12 @@ impl SingleUseEffectOperation {
     /// Prepare the sole physical call without polling it.
     pub fn prepare(self) -> PreparedSingleUseEffectCall {
         let Self {
-            call, provenance, ..
+            call,
+            provenance,
+            input_holds,
         } = self;
         let receipt = PhysicalCallReceipt::new();
-        let lifecycle = PhysicalCallLifecycle {
-            receipt: receipt.clone(),
-        };
+        let lifecycle = PhysicalCallLifecycle::new(receipt.clone(), input_holds);
         PreparedSingleUseEffectCall {
             call: call(lifecycle),
             provenance,
@@ -686,9 +702,8 @@ impl AffineEffectOperation {
 
     pub fn prepare(mut self) -> PreparedAffineEffectCall {
         let receipt = PhysicalCallReceipt::new();
-        let lifecycle = PhysicalCallLifecycle {
-            receipt: receipt.clone(),
-        };
+        let lifecycle =
+            PhysicalCallLifecycle::new(receipt.clone(), self.recovery.input_holds.clone());
         let prior = self.highest_prior_attempt;
         PreparedAffineEffectCall {
             future: (self.call.execute)(prior, lifecycle),

@@ -88,6 +88,7 @@ fn make_empty_context(
         system_id,
         stage_metadata: single_stage_metadata(stage_id),
         composite_boundaries: Vec::new(),
+        execution: None,
     }
     .into()
 }

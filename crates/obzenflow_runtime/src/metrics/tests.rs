@@ -16,6 +16,9 @@ use crate::supervised_base::{
 use async_trait::async_trait;
 use obzenflow_core::event::context::StageType;
 use obzenflow_core::event::observability::ObservationSource;
+use obzenflow_core::event::payloads::supervisor_transition::{
+    SupervisorEventName as V, SupervisorStateName as N, SupervisorTransitionFact as Fact,
+};
 use obzenflow_core::event::payloads::system_payload::{
     MetricsCoordinationEvent as MetricsFact, SystemPayload as SystemFact,
 };
@@ -1060,6 +1063,7 @@ pub async fn metrics_exports_settle_accepted_requests_in_their_own_journal(
         .unwrap();
     assert_eq!(exports.0.lock().unwrap().len(), 1);
     assert_eq!(journals.export.committed_position().await.unwrap(), 0);
+    let started = journals.coordination.committed_position().await.unwrap();
     gate.release.notify_one();
     wait_for_exports(journals.export.as_ref(), 1).await;
     for volume in [1, 100, 1000] {
@@ -1075,7 +1079,7 @@ pub async fn metrics_exports_settle_accepted_requests_in_their_own_journal(
         );
         assert_eq!(
             journals.coordination.committed_position().await.unwrap(),
-            2,
+            started,
             "accepted exports never extend coordination history"
         );
     }
@@ -1095,18 +1099,37 @@ pub async fn metrics_exports_settle_accepted_requests_in_their_own_journal(
         2,
         "the final export records its snapshot"
     );
-    assert_eq!(journals.coordination.committed_position().await.unwrap(), 4);
-    let end = journals
-        .coordination
-        .read_last_n(1)
-        .await
-        .unwrap()
-        .pop()
-        .unwrap();
-    assert!(matches!(
-        &end.payload,
-        SystemFact::MetricsCoordination(MetricsFact::Shutdown)
-    ));
+    let rows = journals.coordination.read_all_unordered().await.unwrap();
+    let drained: Vec<_> = rows[started as usize..]
+        .iter()
+        .map(|row| &row.payload)
+        .collect();
+    assert!(
+        matches!(
+            drained.as_slice(),
+            [
+                SystemFact::SupervisorTransition {
+                    transition: Fact {
+                        from_state: N::Running,
+                        event: V::StartDraining,
+                        to_state: N::Draining,
+                    },
+                    ..
+                },
+                SystemFact::SupervisorTransition {
+                    transition: Fact {
+                        from_state: N::Draining,
+                        event: V::FlowTerminal,
+                        to_state: N::Finalizing,
+                    },
+                    ..
+                },
+                SystemFact::MetricsCoordination(MetricsFact::Drained),
+                SystemFact::MetricsCoordination(MetricsFact::Shutdown),
+            ]
+        ),
+        "{drained:?}"
+    );
 }
 
 pub async fn metrics_drain_during_export_settles_before_final_refresh(
@@ -1141,15 +1164,44 @@ pub async fn metrics_drain_during_export_settles_before_final_refresh(
     assert_eq!(journals.export.committed_position().await.unwrap(), 2);
     let rows = journals.coordination.read_all_unordered().await.unwrap();
     let payloads: Vec<_> = rows.iter().map(|row| &row.payload).collect();
-    assert!(matches!(
-        payloads.as_slice(),
+    let transitions: Vec<(N, V, N)> = payloads
+        .iter()
+        .filter_map(|payload| match payload {
+            SystemFact::SupervisorTransition { transition, .. } => {
+                Some((transition.from_state, transition.event, transition.to_state))
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        matches!(
+            payloads.as_slice(),
+            [
+                SystemFact::SupervisorRegistered { .. },
+                SystemFact::SupervisorTransition { .. },
+                SystemFact::SupervisorTransition { .. },
+                SystemFact::MetricsCoordination(MetricsFact::Ready),
+                SystemFact::SupervisorTransition { .. },
+                SystemFact::SupervisorTransition { .. },
+                SystemFact::SupervisorTransition { .. },
+                SystemFact::SupervisorTransition { .. },
+                SystemFact::MetricsCoordination(MetricsFact::Drained),
+                SystemFact::MetricsCoordination(MetricsFact::Shutdown),
+            ]
+        ),
+        "{payloads:?}"
+    );
+    assert_eq!(
+        transitions,
         [
-            SystemFact::SupervisorRegistered { .. },
-            SystemFact::MetricsCoordination(MetricsFact::Ready),
-            SystemFact::MetricsCoordination(MetricsFact::Drained),
-            SystemFact::MetricsCoordination(MetricsFact::Shutdown),
+            (N::Created, V::Initialize, N::Initializing),
+            (N::Initializing, V::InitializationCompleted, N::Starting),
+            (N::Starting, V::StartRunning, N::Running),
+            (N::Exporting, V::StartDraining, N::DrainingExport),
+            (N::DrainingExport, V::ExportCompleted, N::Draining),
+            (N::Draining, V::FlowTerminal, N::Finalizing),
         ]
-    ));
+    );
 }
 
 pub async fn metrics_folds_check_eligibility_before_causal_incorporation(
@@ -1664,6 +1716,58 @@ pub async fn mode_fact_committed_sets_mode_gauge(mut factory: Box<dyn FlowJourna
     assert_eq!(
         snapshot.rate_limiter_mode.get(&unit).copied(),
         Some(RateLimiterMode::Limiting)
+    );
+}
+
+pub async fn snapshot_clock_past_transition_returns_state(
+    mut factory: Box<dyn FlowJournalFactory>,
+) {
+    use obzenflow_core::event::payloads::execution_payload::{CircuitState, RateLimiterMode};
+    use obzenflow_core::metrics::ControlSurface;
+    let stage = StageId::new();
+    let breaker = ControlSurface::of_call(StageType::Transform, &"payment.authorize".into());
+    let limiter = ControlSurface::of_call(StageType::Transform, &"payment.capture".into());
+    let journal = stage_journal(&mut *factory, stage, "authorize_payment");
+    let mut transitions = Vec::new();
+    for (payload, event_time) in [
+        (opened_fact("authorize_payment", breaker.clone()), 10),
+        (mode_fact("authorize_payment", limiter.clone()), 11),
+    ] {
+        let record = journal
+            .append(
+                committed(stage, "authorize_payment", payload, event_time),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        transitions.push(record.local_sequence());
+    }
+    journal
+        .append(fact(stage, stage.into(), 1, 0), Default::default())
+        .await
+        .unwrap();
+    let breaker = stage_unit(stage, breaker);
+    let limiter = stage_unit(stage, limiter);
+    let (mut ctx, exports) = control_context(
+        &mut *factory,
+        vec![(stage, "authorize_payment", journal)],
+        ReproducedTransition::Skip,
+        super::control_fold::SeededUnits {
+            breakers: [breaker.clone()].into(),
+            limiters: [limiter.clone()].into(),
+            ..Default::default()
+        },
+    )
+    .await;
+    let snapshot = published(&mut ctx, &exports).await;
+    let clock = snapshot.stage_vector_clocks[&stage];
+    assert!(transitions.iter().all(|position| clock > *position));
+    assert_eq!(
+        (
+            snapshot.circuit_breaker_state.get(&breaker).copied(),
+            snapshot.rate_limiter_mode.get(&limiter).copied(),
+        ),
+        (Some(CircuitState::Open), Some(RateLimiterMode::Limiting))
     );
 }
 

@@ -195,9 +195,57 @@ impl Supervisor for PipelineSupervisor {
         )
     }
 
+    fn transition_record(
+        &self,
+        context: &Self::Context,
+        transition: obzenflow_core::event::payloads::supervisor_transition::SupervisorTransitionFact,
+    ) -> base::TransitionRecord {
+        base::record_system_transition(
+            context.system_journal.clone(),
+            self.system_id.into(),
+            self.supervisor_kind(),
+            transition,
+        )
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
+}
+
+async fn admit(
+    ctx: &mut PipelineContext,
+    append: futures::future::BoxFuture<'static, Result<(), BoxError>>,
+    completed: E,
+) -> Result<(), FsmError> {
+    let receipt = match ctx.resources.publications.enqueue(append) {
+        Ok(receipt) => receipt,
+        Err(error) => {
+            ctx.resources
+                .publications
+                .relinquish_cancelled_admission(error.as_ref())
+                .await;
+            let message = error.to_string();
+            ctx.resources.retain_failure(error);
+            return Err(FsmError::HandlerError(message));
+        }
+    };
+    ctx.resources
+        .publication_results
+        .get_mut()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(
+            async move {
+                match receipt.await {
+                    Ok(()) => completed,
+                    Err(error) => E::OperationalFailure {
+                        message: error.to_string(),
+                    },
+                }
+            }
+            .boxed(),
+        );
+    Ok(())
 }
 
 #[async_trait::async_trait]
@@ -220,39 +268,17 @@ impl SelfSupervised for PipelineSupervisor {
         action: PipelineAction,
         ctx: &mut PipelineContext,
     ) -> Result<ActionExecution<PipelineContext, E>, FsmError> {
-        if matches!(action, PipelineAction::Register) {
-            let registration =
-                base::register(self, ctx, self.writer_id(), SupervisionMode::SelfSupervised);
-            // Admit registration before any later pipeline publication. Its
-            // receipt gates startup, while child cancellation and deadlines
-            // remain independent of the blocked journal operation.
-            let receipt = match ctx.resources.publications.enqueue(registration) {
-                Ok(receipt) => receipt,
-                Err(error) => {
-                    ctx.resources
-                        .publications
-                        .relinquish_cancelled_admission(error.as_ref())
-                        .await;
-                    return Err(FsmError::HandlerError(error.to_string()));
-                }
-            };
-            ctx.resources
-                .publication_results
-                .get_mut()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(
-                    async move {
-                        match receipt.await {
-                            Ok(()) => E::RegistrationCompleted,
-                            Err(error) => E::OperationalFailure {
-                                message: error.to_string(),
-                            },
-                        }
-                    }
-                    .boxed(),
-                );
-        } else {
-            action.execute(ctx).await?;
+        match action {
+            PipelineAction::Register => {
+                let registration =
+                    base::register(self, ctx, self.writer_id(), SupervisionMode::SelfSupervised);
+                admit(ctx, registration, E::RegistrationCompleted).await?;
+            }
+            PipelineAction::RecordTransition(transition) => {
+                let record = self.transition_record(ctx, transition);
+                admit(ctx, record, E::ObservationEnded).await?;
+            }
+            action => action.execute(ctx).await?,
         }
         Ok(ActionExecution::Completed)
     }

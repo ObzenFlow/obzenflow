@@ -156,7 +156,7 @@ async fn liveness_join_keeps_active_edge_healthy_while_other_edge_idles() {
     let join_release = Arc::new(Mutex::new(join_release));
 
     let hook = Box::new(move |handle: &Arc<FlowHandle>| {
-        *liveness_source.lock().unwrap() = Some(handle.observations());
+        *liveness_source.lock().unwrap() = handle.liveness_snapshots();
         let stage_journals = handle
             .stage_journals()
             .into_iter()

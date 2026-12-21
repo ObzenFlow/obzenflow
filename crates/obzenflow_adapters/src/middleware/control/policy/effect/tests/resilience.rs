@@ -101,6 +101,51 @@ async fn breaker_free_retry_has_independent_budget_admission_and_evidence() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn repeatable_attempt_inside_call_counts_admission() {
+    let factory = EffectPlanFactory::with_breaker(
+        crate::middleware::control::circuit_breaker().consecutive_failures(5),
+    )
+    .retry(
+        crate::middleware::control::retry()
+            .fixed_delay(Duration::from_millis(7))
+            .max_attempts(3),
+    )
+    .rate_limit_each_attempt(crate::middleware::control::rate_limit(1_000.0))
+    .build()
+    .expect("complete resilience aggregate");
+    let (attachment, records, stage_id) = materialized_resilience(factory);
+    let boundary = boundary_with_chain(vec![attachment]);
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let report = boundary
+        .around_repeatable_effect(
+            &identity_at(111),
+            &data_event(),
+            scripted_operation(calls.clone(), |call| {
+                if call < 3 {
+                    Err(EffectError::Timeout("retryable dependency".into()))
+                } else {
+                    Ok(Vec::new())
+                }
+            }),
+        )
+        .await;
+
+    assert!(matches!(
+        report.outcome,
+        EffectBoundaryOutcome::Executed(Ok(_))
+    ));
+    let requests = records
+        .breaker(stage_id)
+        .expect("the breaker offers its measurements")
+        .requests_total;
+    assert_eq!(
+        (effect_limiter_events(&records, stage_id), requests),
+        (3, 3)
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn limiter_only_records_each_physical_call_without_retrying_or_breaker_health() {
     use crate::middleware::control::{compose_effect_controls, rate_limit};
     use crate::middleware::MiddlewareAttachmentSite;

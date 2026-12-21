@@ -53,6 +53,7 @@ fn chain_record(payload: ChainPayload, event_type: &str) -> JournalRecord<ChainP
         cycle_depth: None,
         cycle_scc_id: None,
         effect_provenance: None,
+        recovery_unit: None,
         runtime: Some(runtime),
         composite_activations: vec![CompositeActivationContext::new(
             CompositeId::new("digest"),

@@ -30,7 +30,8 @@ use obzenflow_core::event::{
 };
 #[cfg(feature = "test-support")]
 use obzenflow_core::event::{EffectFailureCode, EffectFailureSource};
-use obzenflow_core::{ChainEvent, MiddlewareExecutionScope};
+use obzenflow_core::metrics::ControlSurface;
+use obzenflow_core::{ChainEvent, MiddlewareExecutionScope, StageKey};
 #[cfg(test)]
 use obzenflow_runtime::effects::EffectCursor;
 use obzenflow_runtime::effects::{
@@ -665,6 +666,8 @@ impl MiddlewareFactory for EffectPlanFactory {
             MiddlewareSurfaceAttachmentKind::Effect(EffectPolicyAttachment::effect_resilience(
                 Arc::new(EffectResilienceMiddleware {
                     writer_id: obzenflow_core::WriterId::from(context.config.stage_id),
+                    unit: context.unit_name(),
+                    surface: context.control_surface(),
                     breaker,
                     retry,
                     limiter,
@@ -716,6 +719,8 @@ impl MiddlewareFactory for EffectPlanFactory {
 
 pub(in crate::middleware::control) struct EffectResilienceMiddleware {
     writer_id: obzenflow_core::WriterId,
+    unit: StageKey,
+    surface: ControlSurface,
     breaker: Option<Arc<CircuitBreakerMiddleware>>,
     retry: Option<Retry>,
     limiter: Option<Arc<RateLimiterMiddleware>>,
@@ -1345,7 +1350,10 @@ impl EffectResilienceMiddleware {
                 return progress_failed(recovery, None);
             }
             let backoff_started = Instant::now();
-            scope.holds.wait_to_retry(delay).await;
+            scope
+                .holds
+                .wait_to_retry(delay, Some((&self.unit, &self.surface)))
+                .await;
             recovery.record_backoff(backoff_started.elapsed());
             if !recovery.later_attempt_may_start() {
                 return self.retry_exhausted(
@@ -1466,7 +1474,7 @@ impl EffectResilienceMiddleware {
             }
             let waited = Instant::now();
             tokio::select! {
-                () = scope.holds.wait_to_retry(delay) => {}
+                () = scope.holds.wait_for_breaker(&self.unit, &self.surface, delay) => {}
                 () = changed => {}
             }
             recovery.record_backoff(waited.elapsed());

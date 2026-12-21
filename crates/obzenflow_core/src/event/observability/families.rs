@@ -6,7 +6,6 @@
 //! indexing use.
 use super::*;
 use crate::metrics::ControlSurface;
-use crate::StageId;
 use std::borrow::Cow;
 
 const MAX_PACKET_FAMILIES: usize = 128;
@@ -34,7 +33,6 @@ impl ObservationFamily {
 pub enum ObservationSubject {
     None,
     Unit(ControlSurface),
-    Edge { upstream: StageId, reader: StageId },
 }
 
 fn record_family(record: &ObservationRecord) -> ObservationFamily {
@@ -49,12 +47,6 @@ fn record_family(record: &ObservationRecord) -> ObservationFamily {
         | ObservationRecord::RateLimiterUtilisation { surface, .. } => {
             ObservationSubject::Unit(surface.clone())
         }
-        ObservationRecord::EdgeLiveness {
-            upstream, reader, ..
-        } => ObservationSubject::Edge {
-            upstream: *upstream,
-            reader: *reader,
-        },
         _ => ObservationSubject::None,
     };
     ObservationFamily {
@@ -190,7 +182,7 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn family_keys_separate_effects_edges_and_variants_but_not_measurement_values() {
+    fn family_key_measurement_value_ignored() {
         let mut keys = HashSet::new();
         for surface in [
             ControlSurface::SourcePoll,
@@ -223,22 +215,6 @@ mod tests {
                 }))
             );
         }
-        let upstream = StageId::new();
-        let reader = StageId::new();
-        for (upstream, reader) in [
-            (upstream, reader),
-            (upstream, StageId::new()),
-            (StageId::new(), reader),
-        ] {
-            assert!(keys.insert(record_family(&ObservationRecord::EdgeLiveness {
-                upstream,
-                reader,
-                state: EdgeLivenessState::Healthy,
-                idle_ms: DurationMs(0),
-                last_reader_seq: None,
-                last_event_id: None,
-            })));
-        }
-        assert_eq!(keys.len(), 9);
+        assert_eq!(keys.len(), 6);
     }
 }

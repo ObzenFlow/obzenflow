@@ -296,6 +296,14 @@ where
         self.inner.registration(context, descriptor)
     }
 
+    fn transition_record(
+        &self,
+        context: &Self::Context,
+        transition: obzenflow_core::event::payloads::supervisor_transition::SupervisorTransitionFact,
+    ) -> crate::supervised_base::base::TransitionRecord {
+        self.inner.transition_record(context, transition)
+    }
+
     fn name(&self) -> &str {
         self.inner.name()
     }
@@ -507,6 +515,14 @@ where
         descriptor: obzenflow_core::event::payloads::supervisor_descriptor::SupervisorDescriptor,
     ) -> crate::supervised_base::base::Registration {
         self.inner.registration(context, descriptor)
+    }
+
+    fn transition_record(
+        &self,
+        context: &Self::Context,
+        transition: obzenflow_core::event::payloads::supervisor_transition::SupervisorTransitionFact,
+    ) -> crate::supervised_base::base::TransitionRecord {
+        self.inner.transition_record(context, transition)
     }
 
     fn name(&self) -> &str {

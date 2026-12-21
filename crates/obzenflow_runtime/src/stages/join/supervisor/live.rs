@@ -1239,7 +1239,6 @@ async fn write_outputs_and_ack<H: UnifiedJoinHandler>(
             pending_parent,
             instrumentation: &ctx.instrumentation,
             backpressure_writer: &ctx.backpressure_writer,
-            backpressure_pulse: &mut ctx.backpressure_pulse,
             backpressure_stall: &mut ctx.backpressure_stall,
             output_contract: Some(&ctx.output_contract),
             pending_outputs: &mut outputs,

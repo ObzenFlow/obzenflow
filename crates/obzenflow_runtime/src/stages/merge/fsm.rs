@@ -7,6 +7,9 @@
 //! a `then_live` merge's batch producers before its live ones, and a `concat`
 //! merge's first producer before its other one.
 
+use obzenflow_core::event::payloads::supervisor_transition::{
+    SupervisorEventName, SupervisorStateName,
+};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
@@ -28,7 +31,6 @@ use crate::messaging::upstream_subscription::{
 };
 use crate::messaging::{DeliveredRecord, UpstreamSubscription};
 use crate::metrics::instrumentation::StageInstrumentation;
-use crate::stages::common::backpressure_activity_pulse::BackpressureActivityPulse;
 use crate::stages::common::control_strategies::{ProcessingContext, SignalGate};
 use crate::stages::common::heartbeat::HeartbeatHandle;
 use crate::stages::common::supervision::backpressure_drain::PendingOutput;
@@ -184,6 +186,43 @@ pub enum MergeEvent {
     Error(String),
 }
 
+impl From<&MergeState> for SupervisorStateName {
+    fn from(state: &MergeState) -> Self {
+        match state {
+            MergeState::Created => Self::Created,
+            MergeState::Initializing => Self::Initializing,
+            MergeState::Initialized => Self::Initialized,
+            MergeState::Starting => Self::Starting,
+            MergeState::FirstPhase(_) => Self::FirstPhase,
+            MergeState::LastPhase(_) => Self::LastPhase,
+            MergeState::Draining(_) => Self::Draining,
+            MergeState::Finalizing => Self::Finalizing,
+            MergeState::Drained => Self::Drained,
+            MergeState::Failing(_) => Self::Failing,
+            MergeState::Failed(_) => Self::Failed,
+            MergeState::Cancelling(_) => Self::Cancelling,
+            MergeState::Cancelled(_) => Self::Cancelled,
+        }
+    }
+}
+
+impl From<&MergeEvent> for SupervisorEventName {
+    fn from(event: &MergeEvent) -> Self {
+        match event {
+            MergeEvent::Initialize => Self::Initialize,
+            MergeEvent::InitializationCompleted => Self::InitializationCompleted,
+            MergeEvent::Ready => Self::Ready,
+            MergeEvent::ActivationCompleted => Self::ActivationCompleted,
+            MergeEvent::WatermarkRead(_) => Self::WatermarkRead,
+            MergeEvent::EofRead(_) => Self::EofRead,
+            MergeEvent::DrainComplete => Self::DrainComplete,
+            MergeEvent::FinalizationCompleted => Self::FinalizationCompleted,
+            MergeEvent::TerminationSettled => Self::TerminationSettled,
+            MergeEvent::Error(_) => Self::Error,
+        }
+    }
+}
+
 impl crate::supervised_base::with_external_events::ExternalControlEvent for MergeEvent {
     fn discard_details(
         &self,
@@ -254,7 +293,6 @@ pub(crate) struct MergeResources {
     pub(crate) backpressure_readers: HashMap<StageId, BackpressureReader>,
     pub(crate) output_contract: OutcomeContract,
     pub(crate) pending: Option<PendingRow>,
-    pub(crate) backpressure_pulse: BackpressureActivityPulse,
     pub(crate) backpressure_stall: StallEpisode,
     pub(crate) heartbeat: Option<HeartbeatHandle>,
 
@@ -335,16 +373,34 @@ impl MergeContext {
         ))
     }
 
-    pub(crate) fn fail(&self, cause: String) -> Transition<MergeState, MergeAction> {
+    pub(crate) fn fail(
+        &self,
+        state: &MergeState,
+        event: &MergeEvent,
+        cause: String,
+    ) -> Transition<MergeState, MergeAction> {
+        let next_state = MergeState::failure(cause.clone());
+        let mut actions = Vec::new();
+        if !matches!(
+            state,
+            MergeState::Finalizing | MergeState::Failing(_) | MergeState::Cancelling(_)
+        ) {
+            actions.push(MergeAction::Host(SupervisorAction::record(
+                state,
+                event,
+                &next_state,
+            )));
+        }
+        actions.extend([
+            MergeAction::SendFailure { message: cause },
+            MergeAction::Cleanup,
+            MergeAction::Host(SupervisorAction::CloseMailbox),
+            MergeAction::Host(SupervisorAction::SettlePublications),
+            MergeAction::Host(SupervisorAction::Emit(MergeEvent::TerminationSettled)),
+        ]);
         Transition {
-            next_state: MergeState::failure(cause.clone()),
-            actions: vec![
-                MergeAction::SendFailure { message: cause },
-                MergeAction::Cleanup,
-                MergeAction::Host(SupervisorAction::CloseMailbox),
-                MergeAction::Host(SupervisorAction::SettlePublications),
-                MergeAction::Host(SupervisorAction::Emit(MergeEvent::TerminationSettled)),
-            ],
+            next_state,
+            actions,
         }
     }
 }

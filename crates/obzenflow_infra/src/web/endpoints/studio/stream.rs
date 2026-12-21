@@ -14,6 +14,7 @@ use obzenflow_core::event::{ChainEvent, JournalEvent, SystemEvent};
 use obzenflow_core::journal::read::RunRecordData;
 use obzenflow_core::journal::{JournalError, JournalReader};
 use obzenflow_core::{web::SseFrame, JournalId, JournalOwner, JournalRecord, WriterId};
+use obzenflow_runtime::execution::ReproducedTransition;
 use std::collections::BTreeMap;
 use std::task::{Context, Poll};
 use std::{
@@ -262,6 +263,7 @@ struct Connection {
     projection: StudioProjection,
     runtime_instance_id: Option<RuntimeInstanceId>,
     closing: watch::Receiver<bool>,
+    reproduced: ReproducedTransition,
     checkpoint: BTreeMap<JournalId, u64>,
     applied: BTreeMap<JournalId, u64>,
     closing_reconciled: bool,
@@ -276,15 +278,13 @@ struct Connection {
 }
 
 pub(super) fn connection(
-    stage_journals: Vec<Arc<dyn Journal<ChainEvent>>>,
-    system_journals: Vec<Arc<dyn Journal<SystemEvent>>>,
-    projection: StudioProjection,
-    runtime_instance_id: Option<RuntimeInstanceId>,
-    closing: watch::Receiver<bool>,
+    endpoint: &StudioUpdatesEndpoint,
     cursor: Option<&str>,
-    observation_interval: Duration,
 ) -> impl Stream<Item = SseFrame> + Send + 'static {
-    let readers = LiveReaders::new(stage_journals, system_journals);
+    let readers = LiveReaders::new(
+        endpoint.stage_journals.clone(),
+        endpoint.system_journals.clone(),
+    );
     let mut pending = VecDeque::new();
     let mut checkpoint = BTreeMap::new();
     let phase = match cursor {
@@ -312,9 +312,10 @@ pub(super) fn connection(
     let state = Connection {
         readers,
         phase,
-        projection,
-        runtime_instance_id,
-        closing,
+        projection: endpoint.projection.clone(),
+        runtime_instance_id: endpoint.runtime_instance_id.clone(),
+        closing: endpoint.closing.clone(),
+        reproduced: endpoint.reproduced,
         checkpoint,
         applied: BTreeMap::new(),
         closing_reconciled: false,
@@ -323,7 +324,7 @@ pub(super) fn connection(
         initial_complete: false,
         opened_at: Instant::now(),
         records_scanned: 0,
-        observation_interval,
+        observation_interval: endpoint.observation_interval,
         next_observation: None,
         read_since_observation: false,
     };
@@ -433,17 +434,18 @@ impl Connection {
                     self.applied.insert(journal, position);
                     let known = self.checkpoint.entry(journal).or_default();
                     *known = (*known).max(position);
-                    let owned = match &envelope {
+                    let admitted = match &envelope {
                         RunRecordData::Chain(record) => owner.is_some_and(|owner| {
-                            *record.writer_id() == owner
-                                && owner.as_stage()
-                                    == Some(&record.envelope.provenance.event.flow_context.stage_id)
+                            owner.as_stage()
+                                == Some(&record.envelope.provenance.event.flow_context.stage_id)
+                                && (*record.writer_id() == owner
+                                    || self.reproduced == ReproducedTransition::Keep)
                         }),
                         RunRecordData::System(record) => {
                             owner.is_some_and(|owner| *record.writer_id() == owner)
                         }
                     };
-                    if !owned {
+                    if !admitted {
                         continue;
                     }
                     let frames = match &self.phase {

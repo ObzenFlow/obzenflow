@@ -2060,7 +2060,8 @@ impl EffectsCore {
             // Unguarded path: execute directly and record the outcome.
             let mut effect_ctx = binding_context;
             self.committed_query_waits = committed_waits;
-            return match Self::execute_into_success(effect, &mut effect_ctx).await {
+            let holds = self.input_holds();
+            return match Self::execute_into_success(effect, &mut effect_ctx, &holds).await {
                 Ok((output, success)) => {
                     self.append_success(
                         cursor,
@@ -2273,14 +2274,16 @@ impl EffectsCore {
     async fn execute_into_success<E>(
         effect: E,
         effect_ctx: &mut EffectContext,
+        holds: &InputHolds,
     ) -> Result<(E::Outcome, PreparedEffectSuccess), Box<(EffectError, EffectObservation)>>
     where
         E: Effect,
     {
-        let output = effect
-            .execute(effect_ctx)
-            .await
-            .map_err(|error| Box::new((error, EffectObservation::returned_failure())))?;
+        let output = {
+            let _calling = holds.mark_call();
+            effect.execute(effect_ctx).await
+        }
+        .map_err(|error| Box::new((error, EffectObservation::returned_failure())))?;
         let success = E::OutcomeSemantics::prepare_success(&output)
             .map_err(|error| Box::new((error, EffectObservation::OutcomePreparationFailed {})))?;
         Ok((output, success))
@@ -3271,7 +3274,10 @@ impl EffectsCore {
             // source of truth, so a live run decodes the same journaled outcome a replay
             // would, and a port that commits one outcome but returns another cannot make
             // live output diverge from replay output (FLOWIP-120a).
-            let port_result = effect.execute(&mut effect_ctx).await.map(|_| ());
+            let port_result = {
+                let _calling = self.input_holds().mark_call();
+                effect.execute(&mut effect_ctx).await.map(|_| ())
+            };
             let outcome = commit_observer.settled_outcome();
             let result = self.settle_transactional::<E>(output_ordinal, port_result, outcome);
             self.observe_effect_result(E::EFFECT_TYPE, &result);

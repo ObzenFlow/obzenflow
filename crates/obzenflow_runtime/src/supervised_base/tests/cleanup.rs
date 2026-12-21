@@ -186,6 +186,21 @@ impl Supervisor for CleanupSupervisor {
             descriptor,
         )
     }
+
+    fn transition_record(
+        &self,
+        context: &Context,
+        transition: obzenflow_core::event::payloads::supervisor_transition::SupervisorTransitionFact,
+    ) -> crate::supervised_base::base::TransitionRecord {
+        let journal: Arc<dyn obzenflow_core::Journal<obzenflow_core::ChainEvent>> =
+            context.journal.clone();
+        crate::supervised_base::base::record_stage_transition(
+            journal,
+            obzenflow_core::event::provenance::FlowContext::new("cleanup", self.stage_id),
+            transition,
+            Default::default(),
+        )
+    }
 }
 
 impl ExternalEventPolicy for CleanupSupervisor {

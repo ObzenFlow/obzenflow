@@ -203,8 +203,6 @@ impl<H: UnifiedTransformHandler + Clone + std::fmt::Debug + Send + Sync + 'stati
             pending_outputs: std::collections::VecDeque::new(),
             pending_parent: None,
             pending_ack_upstream: None,
-            backpressure_pulse:
-                crate::stages::common::backpressure_activity_pulse::BackpressureActivityPulse::new(),
             backpressure_stall: Default::default(),
             backpressure_registry: self.resources.backpressure_registry.clone(),
             cycle_guard_config: cycle_guard_config.clone(),

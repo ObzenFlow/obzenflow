@@ -528,12 +528,10 @@ fn complete_observation_record() -> JournalRecord<ChainPayload> {
             {"observation_type":"circuit_breaker_summary","unit":"stage","surface":"sink_delivery","effect_type":"effect","window_duration_s":1,"requests_processed":2,"requests_rejected":3,"observed_state":"open","rejection_rate":-0.0},
             {"observation_type":"rate_limiter_activity","unit":"stage","surface":"effect","effect_type":"effect","window_ms":1,"delayed_events":2,"delay_ms_total":3,"delay_ms_max":4,"limit_rate":-0.0},
             {"observation_type":"rate_limiter_utilisation","unit":"stage","surface":"ingress","effect_type":"","utilization_percent":0.25,"events_in_window":u64::MAX,"window_size_ms":0},
-            {"observation_type":"backpressure_activity","window_ms":0,"delayed_events":1,"delay_ms_total":2,"delay_ms_max":3,"min_credit":0,"limiting_downstream_stage_id":StageId::new()},
             {"observation_type":"resource_usage","cpu_percent":-0.0,"memory_bytes":u64::MAX,"thread_count":null},
             {"observation_type":"http_pull","requests_total":u64::MAX,"responses_2xx":1,"responses_4xx":2,"responses_5xx":3,"rate_limited_total":4},
             {"observation_type":"ai_chunking_work","rerender_attempts_total":u64::MAX,"max_decomposition_depth_reached":u32::MAX,"budget_overhead_tokens":1001,"excluded_items":[0,127,128]},
             {"observation_type":"stage_heartbeat","activity":{"kind":"polling"},"handler_blocked_ms":0,"last_consumed_event_id":parent,"last_output_event_id":null},
-            {"observation_type":"edge_liveness","upstream":StageId::new(),"reader":StageId::new(),"state":"recovered","idle_ms":u64::MAX,"last_reader_seq":0,"last_event_id":parent},
             {"observation_type":"http_surface","snapshot":{"routes":[{"surface_name":"api","method":"Get","path":"/items","status_class":"2xx","requests_total":u64::MAX,"request_duration_ms_total":1001,"request_bytes_total":0,"response_bytes_total":1000}]}}
         ]
     });
@@ -552,7 +550,7 @@ fn every_observation_family_and_absolute_boundary_survives_full_record_roundtrip
             .unwrap()
             .records
             .len(),
-        13
+        11
     );
     for observations in [true, false] {
         let mut original = record.clone();

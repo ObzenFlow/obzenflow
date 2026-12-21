@@ -243,6 +243,11 @@ impl JournalPayload for SystemPayload {
                 .validate(&provenance.writer_id)
                 .map_err(<serde_json::Error as serde::de::Error>::custom)?;
         }
+        if let Self::SupervisorTransition { kind, .. } = self {
+            if !kind.is_runtime() || !provenance.writer_id.is_system() {
+                return Err(descriptor_mismatch());
+            }
+        }
         Ok(())
     }
 }

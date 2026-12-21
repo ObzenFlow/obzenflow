@@ -99,6 +99,19 @@ fn composite_definitions_from_topology(
     Ok(definitions)
 }
 
+fn member_units_from_topology(topology: &Topology) -> HashMap<StageId, StageKey> {
+    topology
+        .stages()
+        .filter_map(|stage| {
+            let membership = stage.subgraph.as_ref()?;
+            Some((
+                StageId::from_ulid(stage.id.ulid()),
+                StageKey::from(membership.binding.as_str()),
+            ))
+        })
+        .collect()
+}
+
 fn several_callers_from_topology(topology: &Topology) -> BTreeSet<ControlUnit> {
     use obzenflow_core::event::context::StageType;
     use obzenflow_core::event::EffectType;
@@ -275,7 +288,8 @@ pub(crate) async fn bind_managed_host(
         message: format!("invalid composite lifecycle projection: {error}"),
         source: Some(Box::new(error)),
     })?
-    .with_observations(flow_handle.observations());
+    .with_observations(flow_handle.observations())
+    .with_member_units(member_units_from_topology(&topology));
     let projection = match throughput {
         Some(source) => projection.with_throughput(source),
         None => projection,
@@ -357,7 +371,8 @@ pub(crate) async fn bind_managed_host(
                 shutdown.subscribe(),
             )
             .with_live_journals(flow_handle.stage_journals(), flow_handle.system_journals())
-            .with_observation_interval(observation_interval),
+            .with_observation_interval(observation_interval)
+            .with_reproduced_transition(flow_handle.reproduced_transition()),
         ))?;
     }
     let control_target = super::run_control::RunControlTarget {

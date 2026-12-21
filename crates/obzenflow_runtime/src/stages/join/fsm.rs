@@ -16,6 +16,9 @@ use obzenflow_core::event::payloads::execution_payload::{ExecutionPayload, JoinP
 use obzenflow_core::event::payloads::flow_control_payload::{
     EofCause, EofKind, FlowControlPayload,
 };
+use obzenflow_core::event::payloads::supervisor_transition::{
+    SupervisorEventName, SupervisorStateName,
+};
 use obzenflow_core::event::provenance::FlowContext;
 use obzenflow_core::event::vector_clock::VectorClock;
 use obzenflow_core::event::{ChainEventFactory, ChainPayload};
@@ -37,7 +40,6 @@ use crate::messaging::upstream_subscription::{
 };
 use crate::messaging::UpstreamSubscription;
 use crate::metrics::instrumentation::StageInstrumentation;
-use crate::stages::common::backpressure_activity_pulse::BackpressureActivityPulse;
 use crate::stages::common::handlers::UnifiedJoinHandler;
 use crate::stages::common::heartbeat::HeartbeatHandle;
 use crate::stages::common::supervision::catch_up::{
@@ -416,6 +418,46 @@ pub enum JoinEvent {
     Error(String),
 }
 
+impl From<&JoinState> for SupervisorStateName {
+    fn from(state: &JoinState) -> Self {
+        match state {
+            JoinState::Created(_) => Self::Created,
+            JoinState::Initializing(_) => Self::Initializing,
+            JoinState::Starting(_) => Self::Starting,
+            JoinState::Finalizing => Self::Finalizing,
+            JoinState::Failing(_) => Self::Failing,
+            JoinState::Cancelling(_) => Self::Cancelling,
+            JoinState::Cancelled(_) => Self::Cancelled,
+            JoinState::Initialized(_) => Self::Initialized,
+            JoinState::Hydrating(_) => Self::Hydrating,
+            JoinState::Live(_) => Self::Live,
+            JoinState::Enriching(_) => Self::Enriching,
+            JoinState::Draining(_) => Self::Draining,
+            JoinState::Drained => Self::Drained,
+            JoinState::Failed(_) => Self::Failed,
+        }
+    }
+}
+
+impl From<&JoinEvent> for SupervisorEventName {
+    fn from(event: &JoinEvent) -> Self {
+        match event {
+            JoinEvent::Initialize => Self::Initialize,
+            JoinEvent::InitializationCompleted => Self::InitializationCompleted,
+            JoinEvent::ActivationCompleted => Self::ActivationCompleted,
+            JoinEvent::FinalizationCompleted => Self::FinalizationCompleted,
+            JoinEvent::TerminationSettled => Self::TerminationSettled,
+            JoinEvent::Ready => Self::Ready,
+            JoinEvent::WatermarkRead(_) => Self::WatermarkRead,
+            JoinEvent::ReferenceEofRead(_) => Self::ReferenceEofRead,
+            JoinEvent::StreamEofRead(_) => Self::StreamEofRead,
+            JoinEvent::DrainStepEnded => Self::DrainStepEnded,
+            JoinEvent::DrainComplete => Self::DrainComplete,
+            JoinEvent::Error(_) => Self::Error,
+        }
+    }
+}
+
 impl crate::supervised_base::with_external_events::ExternalControlEvent for JoinEvent {
     fn discard_details(
         &self,
@@ -650,7 +692,6 @@ pub struct JoinResources<H: UnifiedJoinHandler> {
     pub(crate) pending_subscription_ack: Option<PendingSubscriptionAck>,
 
     /// Backpressure activity pulse accumulator (Hz UI animation driver).
-    pub(crate) backpressure_pulse: BackpressureActivityPulse,
 
     /// Start of the current backpressure stall episode; anchored at the
     /// first credit miss, cleared on successful reserve (FLOWIP-115e).
@@ -760,23 +801,46 @@ impl<H: UnifiedJoinHandler> JoinContext<H> {
         observe_hold(witnessed, batch, &resources.witness_keys, eof)
     }
 
-    pub(crate) fn fail(&self, cause: String) -> Transition<JoinState, JoinAction<H>> {
+    pub(crate) fn fail(
+        &self,
+        state: &JoinState,
+        event: &JoinEvent,
+        cause: String,
+    ) -> Transition<JoinState, JoinAction<H>> {
         self.instrumentation
             .failures_total
             .fetch_add(1, Ordering::Relaxed);
-        self.fail_uncounted(cause)
+        self.fail_uncounted(state, event, cause)
     }
 
-    pub(crate) fn fail_uncounted(&self, cause: String) -> Transition<JoinState, JoinAction<H>> {
+    pub(crate) fn fail_uncounted(
+        &self,
+        state: &JoinState,
+        event: &JoinEvent,
+        cause: String,
+    ) -> Transition<JoinState, JoinAction<H>> {
+        let next_state = JoinState::failure(cause.clone());
+        let mut actions = Vec::new();
+        if !matches!(
+            state,
+            JoinState::Finalizing | JoinState::Failing(_) | JoinState::Cancelling(_)
+        ) {
+            actions.push(JoinAction::Host(SupervisorAction::record(
+                state,
+                event,
+                &next_state,
+            )));
+        }
+        actions.extend([
+            JoinAction::SendFailure { message: cause },
+            JoinAction::Cleanup,
+            JoinAction::Host(SupervisorAction::CloseMailbox),
+            JoinAction::Host(SupervisorAction::SettlePublications),
+            JoinAction::Host(SupervisorAction::Emit(JoinEvent::TerminationSettled)),
+        ]);
         Transition {
-            next_state: JoinState::failure(cause.clone()),
-            actions: vec![
-                JoinAction::SendFailure { message: cause },
-                JoinAction::Cleanup,
-                JoinAction::Host(SupervisorAction::CloseMailbox),
-                JoinAction::Host(SupervisorAction::SettlePublications),
-                JoinAction::Host(SupervisorAction::Emit(JoinEvent::TerminationSettled)),
-            ],
+            next_state,
+            actions,
         }
     }
 }
