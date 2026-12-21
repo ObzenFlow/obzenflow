@@ -15,7 +15,7 @@ use obzenflow_core::event::observability::*;
 use obzenflow_core::{FlowId, MiddlewareExecutionScope, WriterId};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_KEYS: usize = 4096;
@@ -39,6 +39,27 @@ fn is_unit_measurement(record: &ObservationRecord) -> bool {
         ObservationRecord::CircuitBreakerMeasurements(_)
             | ObservationRecord::RateLimiterMeasurements(_)
     )
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Contention {
+    Wait,
+    DropSample,
+}
+
+impl Contention {
+    fn of(record: &ObservationRecord, reason: CaptureReason) -> Self {
+        match reason {
+            CaptureReason::Final => Self::DropSample,
+            CaptureReason::Record | CaptureReason::Initial | CaptureReason::Periodic => {
+                if is_unit_measurement(record) {
+                    Self::Wait
+                } else {
+                    Self::DropSample
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -196,11 +217,39 @@ impl LatestObservationMap {
         ObservationOffer::Dropped
     }
 
+    fn lock_view(&self, contention: Contention) -> Result<MutexGuard<'_, View>, ObservationOffer> {
+        match contention {
+            Contention::Wait => self.view.lock().map_err(|_| self.drop_sample()),
+            Contention::DropSample => self.view.try_lock().map_err(|_| self.drop_sample()),
+        }
+    }
+
+    fn offer_under(
+        &self,
+        observation: ObservabilityContext,
+        contention: Contention,
+    ) -> ObservationOffer {
+        match self.could_update(&observation, false, contention) {
+            Ok(false) => return ObservationOffer::Accepted,
+            Err(dropped) => return dropped,
+            Ok(true) => {}
+        }
+        match self.select_inner(observation, false, false, contention) {
+            Ok(_) => ObservationOffer::Accepted,
+            Err(dropped) => dropped,
+        }
+    }
+
     /// Restore only evidence already admitted through a consumer's journal cut.
     /// Recorded attachments never activate an execution generation.
     pub(crate) fn offer_recorded(&self, packet: &ObservabilityContext) {
-        if self.could_update(packet, true).unwrap_or(false) {
-            if let Err(offer) = self.select_inner(packet.clone(), true, false) {
+        if self
+            .could_update(packet, true, Contention::DropSample)
+            .unwrap_or(false)
+        {
+            if let Err(offer) =
+                self.select_inner(packet.clone(), true, false, Contention::DropSample)
+            {
                 tracing::trace!(?offer, "recorded observation was not selected");
             }
         }
@@ -210,8 +259,9 @@ impl LatestObservationMap {
         &self,
         packet: &ObservabilityContext,
         recorded: bool,
+        contention: Contention,
     ) -> Result<bool, ObservationOffer> {
-        let view = self.view.try_lock().map_err(|_| self.drop_sample())?;
+        let view = self.lock_view(contention)?;
         Ok(any_observation_family(packet, |kind, capture| {
             view.can_replace(
                 &Key {
@@ -268,14 +318,14 @@ impl LatestObservationMap {
         &self,
         observation: ObservabilityContext,
     ) -> Result<Vec<ObservabilityContext>, ObservationOffer> {
-        self.select_inner(observation, false, true)
+        self.select_inner(observation, false, true, Contention::DropSample)
     }
 
     pub fn select_recorded(
         &self,
         observation: ObservabilityContext,
     ) -> Result<Vec<ObservabilityContext>, ObservationOffer> {
-        self.select_inner(observation, true, true)
+        self.select_inner(observation, true, true, Contention::DropSample)
     }
 
     fn select_inner(
@@ -283,6 +333,7 @@ impl LatestObservationMap {
         observation: ObservabilityContext,
         recorded: bool,
         include_deltas: bool,
+        contention: Contention,
     ) -> Result<Vec<ObservabilityContext>, ObservationOffer> {
         let Some(observation) = observation.validated() else {
             return Err(self.drop_sample());
@@ -290,9 +341,7 @@ impl LatestObservationMap {
         let Some(families) = split(observation) else {
             return Err(self.drop_sample());
         };
-        let Ok(mut view) = self.view.try_lock() else {
-            return Err(self.drop_sample());
-        };
+        let mut view = self.lock_view(contention)?;
         let mut selected = Vec::new();
         let mut retained = false;
         let mut capacity_dropped = false;
@@ -334,15 +383,7 @@ impl LatestObservationMap {
 
 impl ObservationSink for LatestObservationMap {
     fn offer(&self, observation: ObservabilityContext) -> ObservationOffer {
-        match self.could_update(&observation, false) {
-            Ok(false) => return ObservationOffer::Accepted,
-            Err(dropped) => return dropped,
-            Ok(true) => {}
-        }
-        match self.select_inner(observation, false, false) {
-            Ok(_) => ObservationOffer::Accepted,
-            Err(dropped) => dropped,
-        }
+        self.offer_under(observation, Contention::DropSample)
     }
 }
 
@@ -463,8 +504,9 @@ impl ObservationRecorder for ObservationOwner {
             }) {
                 entry.unit_offered.store(true, Ordering::Relaxed);
             }
+            let contention = Contention::of(&record, reason);
             packet.records.push(record);
-            self.offer(packet);
+            self.registry.latest.offer_under(packet, contention);
         }
     }
 }
@@ -995,5 +1037,59 @@ mod tests {
             .capture_observability(CaptureReason::Final)
             .is_none());
         assert!(execution.observations().snapshot().is_empty());
+    }
+
+    fn holds_limiter_record(observations: &ObservationRegistry) -> bool {
+        observations
+            .snapshot()
+            .iter()
+            .flat_map(|packet| &packet.records)
+            .any(|record| matches!(record, ObservationRecord::RateLimiterMeasurements(_)))
+    }
+
+    #[test]
+    fn unit_offer_held_lock_accepted() {
+        let execution = RuntimeExecution::new(RuntimeMode::Live, None);
+        let stage = bound_stage(&execution, FlowId::new());
+        let recorder = stage.observation_recorder();
+        let observations = execution.observations();
+        let held = observations.latest.view.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let offering = std::thread::spawn(move || {
+            recorder.observe(limiter_record("payment.authorize"));
+            tx.send(()).unwrap();
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "the offer waits for the map"
+        );
+
+        drop(held);
+        offering.join().unwrap();
+
+        assert!(holds_limiter_record(observations));
+    }
+
+    #[test]
+    fn unit_final_offer_held_lock_dropped() {
+        let execution = RuntimeExecution::new(RuntimeMode::Live, None);
+        let stage = bound_stage(&execution, FlowId::new());
+        let recorder = stage.observation_recorder();
+        let observations = execution.observations();
+        let held = observations.latest.view.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let offering = std::thread::spawn(move || {
+            recorder.observe_with_reason(limiter_record("payment.authorize"), CaptureReason::Final);
+            tx.send(()).unwrap();
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "the final offer does not wait for the map"
+        );
+
+        drop(held);
+        offering.join().unwrap();
+
+        assert!(!holds_limiter_record(observations));
     }
 }
