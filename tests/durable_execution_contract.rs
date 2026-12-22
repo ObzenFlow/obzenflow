@@ -4535,7 +4535,11 @@ mod payment_demo {
         };
 
         fn scraped(name: &str) -> Scenario {
-            let mut scenario = Scenario::for_graph(name, Graph::MeteredPaymentDemo);
+            served(name, Graph::MeteredPaymentDemo)
+        }
+
+        fn served(name: &str, graph: Graph) -> Scenario {
+            let mut scenario = Scenario::for_graph(name, graph);
             scenario.http = Some(
                 std::net::TcpListener::bind("127.0.0.1:0")
                     .and_then(|listener| listener.local_addr())
@@ -4946,7 +4950,7 @@ mod payment_demo {
         #[tokio::test(flavor = "multi_thread")]
         async fn replay_retry_frame_keeps_unit() {
             let name = "payment_replay_retry_unit";
-            let scenario = scraped(name);
+            let scenario = served(name, Graph::PaymentDemo);
             let live = Child::spawn(&scenario, Vec::new(), None).completed().await;
             let (_, frames) = studio_frames_parked(
                 Child::spawn(&scenario, parked(replay(&live)), None),

@@ -1495,6 +1495,7 @@ async fn differently_paced_clients_keep_independent_cursors_and_repair_derived_f
 #[tokio::test]
 async fn source_middleware_transitions_survive_unread_stream_and_reconnect() {
     use obzenflow_adapters::middleware::{circuit_breaker, rate_limit};
+    use obzenflow_core::event::payloads::execution_payload::RecoveryFact;
     use obzenflow_core::TypedPayload;
     use obzenflow_dsl::{flow, sink, source, FlowDefinition};
 
@@ -1595,6 +1596,17 @@ async fn source_middleware_transitions_survive_unread_stream_and_reconnect() {
         started.elapsed()
     );
     let payloads: Vec<_> = changes.iter().map(|frame| frame_payload(frame)).collect();
+    let retries: Vec<_> = payloads
+        .iter()
+        .filter(|payload| payload["middleware"] == "retry")
+        .map(|payload| {
+            (
+                payload["event_type"].as_str(),
+                payload["next_attempt"].as_u64(),
+            )
+        })
+        .collect();
+    assert_eq!(retries, [(Some("scheduled"), Some(2))]);
     let breaker_states: Vec<_> = payloads
         .iter()
         .filter_map(|payload| payload["state_to"].as_str())
@@ -1614,7 +1626,7 @@ async fn source_middleware_transitions_survive_unread_stream_and_reconnect() {
         .expect("source limiter mode change reaches Studio");
     assert_eq!(limiter["mode_from"], "normal");
     assert_eq!(limiter["mode_to"], "limiting");
-    assert_eq!(changes.len(), 4, "each transition is delivered once");
+    assert_eq!(changes.len(), 5, "each transition is delivered once");
     assert!(payloads.iter().all(|payload| {
         payload["revision"].is_u64()
             && payload["origin"].is_object()
@@ -1633,7 +1645,9 @@ async fn source_middleware_transitions_survive_unread_stream_and_reconnect() {
             matches!(
                 record.payload,
                 ChainPayload::Execution(
-                    ExecutionPayload::CircuitBreaker(_) | ExecutionPayload::RateLimiter(_)
+                    ExecutionPayload::CircuitBreaker(_)
+                        | ExecutionPayload::RateLimiter(_)
+                        | ExecutionPayload::Recovery(RecoveryFact::RetryScheduled { .. })
                 )
             )
         })

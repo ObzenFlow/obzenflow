@@ -3701,7 +3701,6 @@ mod tests {
         let view = MetricsReadView {
             app: Some(Arc::new(app)),
             infra: Some(Arc::new(infra)),
-            ..Default::default()
         };
         let labels = format!(
             "flow=\"piggy_bank\",flow_id=\"{flow_id}\",stage=\"live_tx\",stage_id=\"{stage}\""
@@ -3782,7 +3781,6 @@ mod tests {
         let view = MetricsReadView {
             app: Some(Arc::new(app)),
             infra: Some(Arc::new(infra)),
-            ..Default::default()
         };
 
         let output = PrometheusProjection::new().render(&view).unwrap();

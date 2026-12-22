@@ -982,7 +982,7 @@ fn codec_current_schema_reproduces_fixtures() {
         if let Some(packet) = record.into_parts().0.observability {
             let families =
                 obzenflow_core::event::observability::observation_families(packet).unwrap();
-            assert_eq!(families.len(), 24);
+            assert_eq!(families.len(), 22);
             let keys: std::collections::HashSet<_> = families.iter().map(|(key, _)| key).collect();
             assert_eq!(
                 keys.len(),

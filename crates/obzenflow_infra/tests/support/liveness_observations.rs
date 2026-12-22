@@ -41,9 +41,7 @@ impl LivenessTrace {
             .enumerate()
             .filter(|(_, (_, _, state))| *state != EdgeLivenessState::Healthy)
             .filter(|(index, (upstream, reader, _))| {
-                self.states[index + 1..]
-                    .iter()
-                    .any(|later| *later == (*upstream, *reader, EdgeLivenessState::Healthy))
+                self.states[index + 1..].contains(&(*upstream, *reader, EdgeLivenessState::Healthy))
             })
             .map(|(_, (_, reader, _))| *reader)
             .collect()
