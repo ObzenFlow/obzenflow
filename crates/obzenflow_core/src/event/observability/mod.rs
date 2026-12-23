@@ -119,6 +119,7 @@ pub enum ObservationRecord {
     },
     CircuitBreakerMeasurements(CircuitBreakerMeasurements),
     RateLimiterMeasurements(RateLimiterMeasurements),
+    EffectCallMeasurements(EffectCallMeasurements),
     CircuitBreakerSummary {
         unit: StageKey,
         #[serde(flatten)]
@@ -176,6 +177,7 @@ impl ObservationRecord {
         match self {
             Self::CircuitBreakerMeasurements(measurements) => measurements.capture,
             Self::RateLimiterMeasurements(measurements) => measurements.capture,
+            Self::EffectCallMeasurements(measurements) => measurements.capture,
             _ => None,
         }
     }
@@ -187,6 +189,7 @@ impl ObservationRecord {
         match &mut record {
             Self::CircuitBreakerMeasurements(measurements) => measurements.capture = capture,
             Self::RateLimiterMeasurements(measurements) => measurements.capture = capture,
+            Self::EffectCallMeasurements(measurements) => measurements.capture = capture,
             _ => {}
         }
         record
@@ -388,6 +391,7 @@ pub trait ObservationSource: Send + Sync {
     fn snapshot(&self) -> Vec<ObservabilityContext>;
 }
 
+pub mod call_measurements;
 pub mod control_measurements;
 pub mod families;
 pub mod http;
@@ -395,6 +399,7 @@ pub mod measurement_snapshots;
 pub mod runtime_observability;
 pub mod runtime_snapshot;
 
+pub use call_measurements::{CallDurations, EffectCallMeasurements};
 pub use control_measurements::{CircuitBreakerMeasurements, RateLimiterMeasurements};
 pub use families::{observation_families, ObservationFamily, ObservationSubject};
 pub use http::*;

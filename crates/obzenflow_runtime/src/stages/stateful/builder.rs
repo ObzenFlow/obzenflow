@@ -105,6 +105,11 @@ impl<H: UnifiedStatefulHandler + Clone + std::fmt::Debug + Send + Sync + 'static
             WriterId::from(self.config.stage_id),
             &self.resources.runtime_execution,
         );
+        instrumentation.bind_unit_calls(
+            &self.resources.unit_calls,
+            self.resources.flow_context.stage_type,
+            &self.resources.effect_declarations,
+        );
 
         let publications = crate::supervised_base::publication::PublicationScope::new();
         let heartbeat_config = self.heartbeat_config.clone();

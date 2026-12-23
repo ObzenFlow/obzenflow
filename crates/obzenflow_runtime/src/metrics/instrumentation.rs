@@ -7,9 +7,12 @@
 mod runtime_capture;
 pub(crate) use runtime_capture::{CaptureProjection, MeasurementCarrier, RuntimeCapture};
 
+use super::unit_calls::{CallCounter, UnitCalls};
+use crate::effects::EffectDeclaration;
 use crate::execution::RuntimeExecution;
 use crate::messaging::record_descriptor;
 use hdrhistogram::Histogram;
+use obzenflow_core::event::context::StageType;
 use obzenflow_core::event::identity::journal_writer_id::JournalWriterId;
 use obzenflow_core::event::journal_record::JournalRecord;
 use obzenflow_core::event::observability::{FlowLatency, LatencyPopulation, TimingPopulation};
@@ -93,6 +96,7 @@ impl ByStatus<LatencyPopulation> {
 /// Stage instrumentation that tracks metrics alongside FSM state
 pub struct StageInstrumentation {
     observation_owner: OnceLock<super::observations::ObservationOwner>,
+    call_counters: OnceLock<Vec<Arc<CallCounter>>>,
     measurement_started_at_ms: u64,
     last_processing_time_available: AtomicBool,
     pub(crate) processing_times: RwLock<ProcessingTimes>,
@@ -168,6 +172,7 @@ impl StageInstrumentation {
     pub fn new_with_config(config: InstrumentationConfig) -> Self {
         Self {
             observation_owner: OnceLock::new(),
+            call_counters: OnceLock::new(),
             measurement_started_at_ms: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -390,6 +395,29 @@ impl StageInstrumentation {
         self.observation_owner.get_or_init(|| owner);
         execution.observations().register_stage(writer, self);
         self.offer_capture(CaptureReason::Initial);
+    }
+
+    /// `StageInstrumentation::bind_unit_calls` binds the counts of `calls` to each effect in
+    /// `declarations` that a bound system answers. It has no effect before
+    /// `StageInstrumentation::bind_observations`.
+    pub fn bind_unit_calls(
+        &self,
+        calls: &UnitCalls,
+        stage_type: StageType,
+        declarations: &[EffectDeclaration],
+    ) {
+        if let Some(owner) = self.observation_owner.get() {
+            self.call_counters
+                .get_or_init(|| calls.counters(owner, stage_type, declarations));
+        }
+    }
+
+    pub(crate) fn call_counter(&self, effect_type: &str) -> Option<Arc<CallCounter>> {
+        self.call_counters
+            .get()?
+            .iter()
+            .find(|counter| counter.effect_type() == effect_type)
+            .cloned()
     }
 
     /// Read only the processing counter, after checking this stage's execution
@@ -671,6 +699,9 @@ impl StageInstrumentation {
             )
         {
             self.offer_capture(CaptureReason::Final);
+            for counter in self.call_counters.get().into_iter().flatten() {
+                counter.offer_final();
+            }
         }
     }
 

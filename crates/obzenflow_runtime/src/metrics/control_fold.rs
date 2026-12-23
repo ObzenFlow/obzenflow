@@ -2,15 +2,17 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
-use obzenflow_core::event::observability::{CircuitBreakerMeasurements, RateLimiterMeasurements};
+use obzenflow_core::event::observability::{
+    CircuitBreakerMeasurements, EffectCallMeasurements, RateLimiterMeasurements,
+};
 use obzenflow_core::event::payloads::execution_payload::{
     CircuitBreakerHealthClassification, CircuitState, RateLimiterMode,
 };
 use obzenflow_core::event::provenance::{CircuitBreakerAccounting, RateLimiterAccounting};
 use obzenflow_core::event::CausalCoordinate;
 use obzenflow_core::metrics::{AppMetricsSnapshot, ControlUnit};
-use obzenflow_core::StageId;
-use std::collections::{BTreeSet, HashMap};
+use obzenflow_core::{StageId, StageKey};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ObservedState<S> {
@@ -36,6 +38,7 @@ pub(crate) struct SeededUnits {
     pub limiters: BTreeSet<ControlUnit>,
     pub retries: BTreeSet<(ControlUnit, StageId)>,
     pub several_callers: BTreeSet<ControlUnit>,
+    pub calls: BTreeMap<ControlUnit, StageKey>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -101,10 +104,17 @@ pub(crate) struct ControlFold {
     limiter_measurements: HashMap<ControlUnit, Latest<RateLimiterMeasurements>>,
     rejection_rate: HashMap<ControlUnit, Latest<f64>>,
     window_utilization: HashMap<ControlUnit, Latest<f64>>,
+    effect_calls: HashMap<ControlUnit, EffectCallMeasurements>,
 }
 
 impl ControlFold {
     pub(crate) fn seed(&mut self, units: SeededUnits) {
+        for (unit, name) in &units.calls {
+            self.effect_calls.insert(
+                unit.clone(),
+                EffectCallMeasurements::new(name.clone(), unit.surface.clone()),
+            );
+        }
         self.seeded = units;
     }
 
@@ -188,11 +198,26 @@ impl ControlFold {
         );
     }
 
+    pub(crate) fn observe_effect_calls(
+        &mut self,
+        unit: ControlUnit,
+        measurements: EffectCallMeasurements,
+    ) {
+        match self.effect_calls.get_mut(&unit) {
+            Some(current) if !measurements.supersedes(current) => {}
+            Some(current) => *current = measurements,
+            None => {
+                self.effect_calls.insert(unit, measurements);
+            }
+        }
+    }
+
     pub(crate) fn publish(
         &self,
         counts: &HashMap<ControlUnit, UnitCounts>,
         snapshot: &mut AppMetricsSnapshot,
     ) {
+        snapshot.effect_calls.clone_from(&self.effect_calls);
         let no_counts = UnitCounts::default();
         let breakers: BTreeSet<&ControlUnit> = self
             .seeded

@@ -73,6 +73,7 @@ impl ObservabilityContext {
                         measurements.bucket_capacity,
                     ]) && (0.0..=1.0).contains(&measurements.utilization)
                 }
+                ObservationRecord::EffectCallMeasurements(measurements) => measurements.is_valid(),
                 ObservationRecord::CircuitBreakerSummary { rejection_rate, .. } => {
                     rejection_rate.is_finite()
                 }

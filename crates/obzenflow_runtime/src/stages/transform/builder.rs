@@ -112,6 +112,11 @@ impl<H: UnifiedTransformHandler + Clone + std::fmt::Debug + Send + Sync + 'stati
             WriterId::from(self.config.stage_id),
             &self.resources.runtime_execution,
         );
+        instrumentation.bind_unit_calls(
+            &self.resources.unit_calls,
+            self.resources.flow_context.stage_type,
+            &self.resources.effect_declarations,
+        );
 
         let cycle_guard_config = self.config.cycle_guard.clone();
         let publications = crate::supervised_base::publication::PublicationScope::new();

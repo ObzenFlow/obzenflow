@@ -9,8 +9,9 @@
 
 use crate::event::context::{HeartbeatExecutionPolicy, StageType};
 use crate::event::observability::{
-    EdgeLivenessState, HttpPullMeasurements, HttpSurfaceRouteMetricsSnapshot, MeasurementWindow,
-    StageActivity, StageActivitySeconds, StageLivenessState,
+    EdgeLivenessState, EffectCallMeasurements, HttpPullMeasurements,
+    HttpSurfaceRouteMetricsSnapshot, MeasurementWindow, StageActivity, StageActivitySeconds,
+    StageLivenessState,
 };
 use crate::event::payloads::execution_payload::{CircuitState, RateLimiterMode};
 use crate::event::payloads::system_payload::{
@@ -107,6 +108,8 @@ pub struct AppMetricsSnapshot {
     pub rate_limiter_delay_seconds_total: HashMap<ControlUnit, f64>,
     pub rate_limiter_bucket_tokens: HashMap<ControlUnit, f64>,
     pub rate_limiter_bucket_capacity: HashMap<ControlUnit, f64>,
+
+    pub effect_calls: HashMap<ControlUnit, EffectCallMeasurements>,
 
     /// Backpressure window per edge (upstream, downstream) (FLOWIP-086k).
     pub backpressure_window: HashMap<(StageId, StageId), u64>,
@@ -604,6 +607,7 @@ impl Default for AppMetricsSnapshot {
             rate_limiter_delay_seconds_total: HashMap::new(),
             rate_limiter_bucket_tokens: HashMap::new(),
             rate_limiter_bucket_capacity: HashMap::new(),
+            effect_calls: HashMap::new(),
             backpressure_window: HashMap::new(),
             backpressure_in_flight: HashMap::new(),
             backpressure_credits: HashMap::new(),

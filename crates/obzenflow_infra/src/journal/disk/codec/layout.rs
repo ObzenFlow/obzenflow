@@ -75,6 +75,7 @@ pub(super) enum RecordKind {
     Dynamic = 0,
     CircuitBreakerMeasurements = 1,
     RateLimiterMeasurements = 2,
+    EffectCallMeasurements = 3,
 }
 
 impl RecordKind {
@@ -82,6 +83,7 @@ impl RecordKind {
         match name {
             "CircuitBreakerMeasurements" => Self::CircuitBreakerMeasurements,
             "RateLimiterMeasurements" => Self::RateLimiterMeasurements,
+            "EffectCallMeasurements" => Self::EffectCallMeasurements,
             _ => Self::Dynamic,
         }
     }
@@ -90,6 +92,7 @@ impl RecordKind {
         match tag {
             Some("circuit_breaker_measurements") => Self::CircuitBreakerMeasurements,
             Some("rate_limiter_measurements") => Self::RateLimiterMeasurements,
+            Some("effect_call_measurements") => Self::EffectCallMeasurements,
             _ => Self::Dynamic,
         }
     }
@@ -99,6 +102,7 @@ impl RecordKind {
             0 => Self::Dynamic,
             1 => Self::CircuitBreakerMeasurements,
             2 => Self::RateLimiterMeasurements,
+            3 => Self::EffectCallMeasurements,
             _ => return None,
         })
     }
@@ -108,6 +112,7 @@ impl RecordKind {
             Self::Dynamic => Kind::Value,
             Self::CircuitBreakerMeasurements => Kind::Struct(Layout::CircuitBreakerMeasurements),
             Self::RateLimiterMeasurements => Kind::Struct(Layout::RateLimiterMeasurements),
+            Self::EffectCallMeasurements => Kind::Struct(Layout::EffectCallMeasurements),
         }
     }
 }
@@ -165,6 +170,8 @@ pub(super) enum Layout {
     RateLimiterAccounting,
     CircuitBreakerMeasurements,
     RateLimiterMeasurements,
+    EffectCallMeasurements,
+    CallDurations,
     Observation,
     Capture,
     CaptureScope,
@@ -418,6 +425,36 @@ impl Layout {
                         field("bucket_tokens", K::Float),
                         field("bucket_capacity", K::Float),
                         field("utilization", K::Float),
+                    ]
+                }
+            }
+            S::EffectCallMeasurements => {
+                const {
+                    &[
+                        Field {
+                            name: "observation_type",
+                            kind: K::Text,
+                            default: Some(DefaultValue::Text("effect_call_measurements")),
+                        },
+                        field("unit", K::Definition(D::Descriptor)),
+                        field("surface", K::Enum(CONTROL_SURFACES)),
+                        EFFECT_TYPE,
+                        field("capture", K::SnapshotCapture),
+                        field("succeeded_total", K::Unsigned),
+                        field("failed_total", K::Unsigned),
+                        field("unresolved_total", K::Unsigned),
+                        field("in_flight", K::Unsigned),
+                        field("succeeded", K::Struct(S::CallDurations)),
+                        field("failed", K::Struct(S::CallDurations)),
+                        field("wait_seconds_total", K::Float),
+                    ]
+                }
+            }
+            S::CallDurations => {
+                const {
+                    &[
+                        field("duration_buckets", K::List(&K::Unsigned)),
+                        field("duration_seconds_total", K::Float),
                     ]
                 }
             }

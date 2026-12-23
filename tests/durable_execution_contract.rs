@@ -4528,17 +4528,17 @@ mod payment_demo {
     }
 
     #[cfg(feature = "prometheus")]
-    mod scraped {
+    pub(super) mod scraped {
         use super::*;
         use obzenflow_core::event::payloads::execution_payload::{
-            RateLimiterFact, RateLimiterMode,
+            CircuitBreakerFact, RateLimiterFact, RateLimiterMode,
         };
 
         fn scraped(name: &str) -> Scenario {
             served(name, Graph::MeteredPaymentDemo)
         }
 
-        fn served(name: &str, graph: Graph) -> Scenario {
+        pub(crate) fn served(name: &str, graph: Graph) -> Scenario {
             let mut scenario = Scenario::for_graph(name, graph);
             scenario.http = Some(
                 std::net::TcpListener::bind("127.0.0.1:0")
@@ -4549,26 +4549,43 @@ mod payment_demo {
             scenario
         }
 
-        fn parked(mut args: Vec<String>) -> Vec<String> {
+        pub(crate) fn parked(mut args: Vec<String>) -> Vec<String> {
             args.extend(["--server-on-terminal".into(), "park".into()]);
             args
         }
 
-        fn authorize_series(scrape: &str, family: &str) -> Option<f64> {
+        pub(crate) fn series(scrape: &str, family: &str, labels: &[&str]) -> Option<f64> {
             let prefix = format!("{family}{{");
             scrape
                 .lines()
                 .filter(|line| line.starts_with(&prefix))
-                .find(|line| {
-                    line.contains("stage=\"authorize_payment\"")
-                        && line.contains("surface=\"effect\"")
-                        && line.contains("effect_type=\"payment.authorize\"")
-                })
+                .find(|line| labels.iter().all(|label| line.contains(label)))
                 .and_then(|line| line.rsplit(' ').next())
                 .and_then(|value| value.parse().ok())
         }
 
+        fn authorize_series(scrape: &str, family: &str) -> Option<f64> {
+            let unit = [
+                "stage=\"authorize_payment\"",
+                "surface=\"effect\"",
+                "effect_type=\"payment.authorize\"",
+            ];
+            series(scrape, family, &unit)
+        }
+
         async fn scrape_parked(child: Child, scenario: &Scenario, name: &str) -> (PathBuf, String) {
+            scrape_settled(child, scenario, name, |scrape| {
+                authorize_series(scrape, "obzenflow_rate_limiter_delayed_total")
+            })
+            .await
+        }
+
+        pub(crate) async fn scrape_settled(
+            child: Child,
+            scenario: &Scenario,
+            name: &str,
+            measured: impl Fn(&str) -> Option<f64>,
+        ) -> (PathBuf, String) {
             let run = child.run().await;
             let deadline = Instant::now() + Duration::from_secs(120);
             while !Archive::try_read(&run)
@@ -4595,11 +4612,11 @@ mod payment_demo {
                     _ => None,
                 };
                 if let Some(text) = text {
-                    let delay = authorize_series(&text, "obzenflow_rate_limiter_delayed_total");
-                    if delay.is_some() && delay == previous {
+                    let current = measured(&text);
+                    if current.is_some() && current == previous {
                         break text;
                     }
-                    previous = delay;
+                    previous = current;
                 }
                 assert!(
                     Instant::now() < deadline,
@@ -4693,6 +4710,89 @@ mod payment_demo {
             assert!(
                 (seconds - delay_ms as f64 / 1000.0).abs() < 1e-6,
                 "{name}: the delay {seconds} is the {delay_ms} ms of the archive's waits"
+            );
+        }
+
+        fn reproduced_and_made_attempts(archive: &Archive) -> (usize, usize) {
+            let (reproduced, made): (Vec<_>, Vec<_>) = archive
+                .rows("authorize_payment", RunJournalKind::Data)
+                .filter(|row| {
+                    matches!(
+                        &row.payload,
+                        ChainPayload::Execution(ExecutionPayload::CircuitBreaker(
+                            CircuitBreakerFact::AttemptSettled { surface, .. },
+                        )) if *surface == authorize_unit()
+                    )
+                })
+                .map(|row| row.authored())
+                .partition(|event| event.replay_context.is_some());
+            (reproduced.len(), made.len())
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn resume_scrape_omits_reproduced_calls() {
+            let name = "payment_resume_calls";
+            let scenario = scraped(name);
+            let child = Child::spawn(&scenario, Vec::new(), None);
+            let killed = child.run().await;
+            until(&killed, name, |archive: &Archive| {
+                reproduced_and_made_attempts(archive).1 > 1
+            })
+            .await;
+            child.signal(Signal::Kill);
+            assert!(!child.exit().await.success(), "{name}: the kill lands");
+
+            let (resumed, scrape) = scrape_parked(
+                Child::spawn(&scenario, parked(resume(&killed)), None),
+                &scenario,
+                name,
+            )
+            .await;
+
+            let (reproduced, made) = reproduced_and_made_attempts(&Archive::read(&resumed).await);
+            assert!(
+                reproduced > 0,
+                "{name}: the resume reproduces the calls of the killed run"
+            );
+            let ended: f64 = ["succeeded", "failed"]
+                .iter()
+                .filter_map(|outcome| {
+                    series(
+                        &scrape,
+                        "obzenflow_effect_duration_seconds_count",
+                        &[
+                            "stage=\"authorize_payment\"",
+                            &format!("outcome=\"{outcome}\""),
+                        ],
+                    )
+                })
+                .sum();
+            assert_eq!(
+                ended, made as f64,
+                "{name}: the families count the calls of the resumed process:\n{scrape}"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn replay_scrape_returns_zero_calls() {
+            let (_, live_scrape, replay_scrape) =
+                live_and_replay_scrapes("payment_replay_calls").await;
+            let totals = |scrape: &str| -> Vec<f64> {
+                scrape
+                    .lines()
+                    .filter(|line| line.starts_with("obzenflow_effect_calls_total{"))
+                    .map(|line| line.rsplit(' ').next().unwrap().parse().unwrap())
+                    .collect()
+            };
+            assert!(
+                totals(&live_scrape).iter().any(|total| *total > 0.0),
+                "the live run counts its calls:\n{live_scrape}"
+            );
+            let replayed = totals(&replay_scrape);
+            assert_eq!(replayed.len(), totals(&live_scrape).len());
+            assert!(
+                replayed.iter().all(|total| *total == 0.0),
+                "the replay makes no call:\n{replay_scrape}"
             );
         }
 
@@ -8230,6 +8330,49 @@ mod csv_register {
             .collect();
         files.sort();
         files
+    }
+
+    #[cfg(feature = "prometheus")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rebuild_scrape_counts_delivered_calls() {
+        use super::payment_demo::scraped::{parked, scrape_settled, series, served};
+        let name = "register_rebuild_calls";
+        let scenario = served(name, Graph::CsvRegister);
+        write_entries(&input(&scenario), &ENTRIES);
+        let unserved = Scenario {
+            http: None,
+            ..scenario.clone()
+        };
+        let recorded = Child::spawn(&unserved, Vec::new(), None).completed().await;
+        let config = scenario.root.join("metered-rebuild.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "[metrics]\nenabled = true\n\n[runtime.observability]\nexport_interval_ms = 200\n\n\
+                 [runtime.sink_batches.flow]\nsize = 1\nmax_wait_ms = 30000\n\n\
+                 {ALLOW_REGISTER_REBUILD}"
+            ),
+        )
+        .unwrap();
+        let mut args = rebuild(&recorded, &["register"]);
+        args.extend(["--config".into(), config.display().to_string()]);
+        let delivered = |scrape: &str| {
+            series(
+                scrape,
+                "obzenflow_effect_calls_total",
+                &["stage=\"register\"", "outcome=\"succeeded\""],
+            )
+        };
+
+        let (_, scrape) = scrape_settled(
+            Child::spawn(&scenario, parked(args), None),
+            &scenario,
+            name,
+            delivered,
+        )
+        .await;
+
+        assert_eq!(delivered(&scrape), Some(ENTRIES.len() as f64), "{scrape}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

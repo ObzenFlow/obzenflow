@@ -38,6 +38,7 @@ fn is_unit_measurement(record: &ObservationRecord) -> bool {
         record,
         ObservationRecord::CircuitBreakerMeasurements(_)
             | ObservationRecord::RateLimiterMeasurements(_)
+            | ObservationRecord::EffectCallMeasurements(_)
     )
 }
 
@@ -280,7 +281,7 @@ impl LatestObservationMap {
         scope: CaptureScope,
         records: &mut Vec<ObservationRecord>,
     ) {
-        let Ok(view) = self.view.try_lock() else {
+        let Ok(view) = self.view.lock() else {
             return;
         };
         let Some(keys) = view.unit_keys.get(&observer) else {
@@ -303,7 +304,7 @@ impl LatestObservationMap {
     pub fn retained_copy(&self) -> Self {
         let view = self
             .view
-            .try_lock()
+            .lock()
             .map(|view| view.clone())
             .unwrap_or_default();
         Self {
@@ -389,13 +390,13 @@ impl ObservationSink for LatestObservationMap {
 
 impl ObservationSource for LatestObservationMap {
     fn active_scope(&self) -> Option<CaptureScope> {
-        match self.view.try_lock() {
+        match self.view.lock() {
             Ok(view) => view.active_scope,
             Err(_) => None,
         }
     }
     fn snapshot(&self) -> Vec<ObservabilityContext> {
-        let mut packets: Vec<_> = match self.view.try_lock() {
+        let mut packets: Vec<_> = match self.view.lock() {
             Ok(view) => view.latest.values().cloned().collect(),
             Err(_) => return Vec::new(),
         };
@@ -480,6 +481,28 @@ impl ObservationOwner {
         self.registry.offer(packet);
     }
 
+    pub(crate) fn observe_in_scope(
+        &self,
+        record: ObservationRecord,
+        reason: CaptureReason,
+        scope: MiddlewareExecutionScope,
+    ) {
+        if let Some(packet) = self.capture_in_scope(reason, scope) {
+            self.offer_record(packet, record);
+        }
+    }
+
+    fn offer_record(&self, mut packet: ObservabilityContext, record: ObservationRecord) {
+        if let Some(entry) = self.entry.as_ref().filter(|entry| {
+            is_unit_measurement(&record) && !entry.unit_offered.load(Ordering::Relaxed)
+        }) {
+            entry.unit_offered.store(true, Ordering::Relaxed);
+        }
+        let contention = Contention::of(&record, packet.capture.capture_reason);
+        packet.records.push(record);
+        self.registry.latest.offer_under(packet, contention);
+    }
+
     pub(crate) fn attach_unit_measurements(&self, packet: &mut ObservabilityContext) {
         if self
             .entry
@@ -498,15 +521,8 @@ impl ObservationRecorder for ObservationOwner {
         self.observe_with_reason(record, CaptureReason::Record);
     }
     fn observe_with_reason(&self, record: ObservationRecord, reason: CaptureReason) {
-        if let Some(mut packet) = self.capture(reason) {
-            if let Some(entry) = self.entry.as_ref().filter(|entry| {
-                is_unit_measurement(&record) && !entry.unit_offered.load(Ordering::Relaxed)
-            }) {
-                entry.unit_offered.store(true, Ordering::Relaxed);
-            }
-            let contention = Contention::of(&record, reason);
-            packet.records.push(record);
-            self.registry.latest.offer_under(packet, contention);
+        if let Some(packet) = self.capture(reason) {
+            self.offer_record(packet, record);
         }
     }
 }
@@ -1047,27 +1063,86 @@ mod tests {
             .any(|record| matches!(record, ObservationRecord::RateLimiterMeasurements(_)))
     }
 
+    fn after_held_map<T: Send + 'static>(
+        observations: &ObservationRegistry,
+        step: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let held = observations.latest.view.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let running = std::thread::spawn(move || tx.send(step()).unwrap());
+        assert!(
+            rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "the step waits for the map"
+        );
+        drop(held);
+        running.join().unwrap();
+        rx.recv().unwrap()
+    }
+
     #[test]
     fn unit_offer_held_lock_accepted() {
         let execution = RuntimeExecution::new(RuntimeMode::Live, None);
-        let stage = bound_stage(&execution, FlowId::new());
-        let recorder = stage.observation_recorder();
+        let recorder = bound_stage(&execution, FlowId::new()).observation_recorder();
         let observations = execution.observations();
-        let held = observations.latest.view.lock().unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let offering = std::thread::spawn(move || {
-            recorder.observe(limiter_record("payment.authorize"));
-            tx.send(()).unwrap();
-        });
-        assert!(
-            rx.recv_timeout(Duration::from_millis(100)).is_err(),
-            "the offer waits for the map"
-        );
 
-        drop(held);
-        offering.join().unwrap();
+        after_held_map(observations, move || {
+            recorder.observe(limiter_record("payment.authorize"));
+        });
 
         assert!(holds_limiter_record(observations));
+    }
+
+    #[test]
+    fn effect_offer_held_lock_accepted() {
+        let execution = RuntimeExecution::new(RuntimeMode::Live, None);
+        let recorder = bound_stage(&execution, FlowId::new()).observation_recorder();
+        let observations = execution.observations();
+        let calls = ObservationRecord::EffectCallMeasurements(EffectCallMeasurements::new(
+            "authorize_payment".into(),
+            obzenflow_core::metrics::ControlSurface::of_call(
+                obzenflow_core::event::context::StageType::Transform,
+                &"payment.authorize".into(),
+            ),
+        ));
+
+        after_held_map(observations, move || recorder.observe(calls));
+
+        assert!(observations
+            .snapshot()
+            .iter()
+            .flat_map(|packet| &packet.records)
+            .any(|record| matches!(record, ObservationRecord::EffectCallMeasurements(_))));
+    }
+
+    #[test]
+    fn attach_held_lock_returns_unit_record() {
+        let execution = RuntimeExecution::new(RuntimeMode::Live, None);
+        let stage = bound_stage(&execution, FlowId::new());
+        stage
+            .observation_recorder()
+            .observe(limiter_record("payment.authorize"));
+
+        let attached = after_held_map(execution.observations(), move || stage.capture_for_record())
+            .expect("the stage captures");
+
+        assert_eq!(attached.records.len(), 1);
+    }
+
+    #[test]
+    fn snapshot_held_lock_returns_records() {
+        let execution = RuntimeExecution::new(RuntimeMode::Live, None);
+        bound_stage(&execution, FlowId::new())
+            .observation_recorder()
+            .observe(limiter_record("payment.authorize"));
+        let observations = execution.observations();
+        let reader = observations.clone();
+
+        let read = after_held_map(observations, move || {
+            (reader.active_scope(), reader.snapshot())
+        });
+
+        assert!(read.0.is_some());
+        assert_eq!(read.1.iter().flat_map(|packet| &packet.records).count(), 1);
     }
 
     #[test]

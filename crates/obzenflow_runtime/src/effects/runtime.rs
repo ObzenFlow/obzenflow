@@ -4,7 +4,7 @@
 
 mod event_journal;
 mod sink_group;
-use super::boundary::PhysicalCallOutcome;
+use super::boundary::{PhysicalCallLifecycle, PhysicalCallOutcome};
 use super::history::{validate_affine_terminal_group, validate_invariant_settlement_evidence};
 use super::*;
 use crate::execution::{ExecutionPosition, RecordedSuccess, StageRecording, UnrecordedEffect};
@@ -24,6 +24,18 @@ type ExecutedOutcomeSlot<O> = Arc<Mutex<Option<(O, PreparedEffectSuccess)>>>;
 /// result and the outcome committed through the handle, if any.
 type TransactionalSettleSlot<O> =
     Arc<Mutex<Option<(Result<(), EffectError>, Option<PreparedEffectOutcome<O>>)>>>;
+
+fn transactional_call_outcome<O>(
+    port_result: &Result<(), EffectError>,
+    settled: Option<&PreparedEffectOutcome<O>>,
+) -> PhysicalCallOutcome {
+    match settled {
+        Some(PreparedEffectOutcome::Success { .. }) => PhysicalCallOutcome::Succeeded,
+        Some(PreparedEffectOutcome::Failure { .. }) => PhysicalCallOutcome::Failed,
+        None if port_result.is_err() => PhysicalCallOutcome::Failed,
+        None => PhysicalCallOutcome::Succeeded,
+    }
+}
 
 fn is_repeated_query_failure(error: &EffectError) -> bool {
     matches!(
@@ -2060,8 +2072,8 @@ impl EffectsCore {
             // Unguarded path: execute directly and record the outcome.
             let mut effect_ctx = binding_context;
             self.committed_query_waits = committed_waits;
-            let holds = self.input_holds();
-            return match Self::execute_into_success(effect, &mut effect_ctx, &holds).await {
+            let holds = self.call_holds(E::EFFECT_TYPE);
+            return match Self::execute_into_success(effect, &mut effect_ctx, holds).await {
                 Ok((output, success)) => {
                     self.append_success(
                         cursor,
@@ -2114,11 +2126,8 @@ impl EffectsCore {
         let outcome_slot: ExecutedOutcomeSlot<E::Outcome> = Arc::new(Mutex::new(None));
         let failure_slot = Arc::new(Mutex::new(None::<(EffectError, EffectObservation)>));
         let started = Arc::new(AtomicBool::new(false));
-        let (input_holds, progress) = self.effect_recovery(
-            &cursor,
-            committed_waits,
-            self.recovery_unit(&EffectType::from(E::EFFECT_TYPE)),
-        );
+        let (input_holds, progress) =
+            self.effect_recovery(&cursor, committed_waits, E::EFFECT_TYPE);
         let operation = {
             let started = started.clone();
             let slot = outcome_slot.clone();
@@ -2274,16 +2283,21 @@ impl EffectsCore {
     async fn execute_into_success<E>(
         effect: E,
         effect_ctx: &mut EffectContext,
-        holds: &InputHolds,
+        holds: InputHolds,
     ) -> Result<(E::Outcome, PreparedEffectSuccess), Box<(EffectError, EffectObservation)>>
     where
         E: Effect,
     {
-        let output = {
-            let _calling = holds.mark_call();
-            effect.execute(effect_ctx).await
-        }
-        .map_err(|error| Box::new((error, EffectObservation::returned_failure())))?;
+        let lifecycle = PhysicalCallLifecycle::without_policy(holds);
+        lifecycle.mark_started();
+        let result = effect.execute(effect_ctx).await;
+        lifecycle.mark_completed(if result.is_ok() {
+            PhysicalCallOutcome::Succeeded
+        } else {
+            PhysicalCallOutcome::Failed
+        });
+        let output =
+            result.map_err(|error| Box::new((error, EffectObservation::returned_failure())))?;
         let success = E::OutcomeSemantics::prepare_success(&output)
             .map_err(|error| Box::new((error, EffectObservation::OutcomePreparationFailed {})))?;
         Ok((output, success))
@@ -2320,11 +2334,8 @@ impl EffectsCore {
         let outcome_slot: ExecutedOutcomeSlot<E::Outcome> = Arc::new(Mutex::new(None));
         let failure_slot = Arc::new(Mutex::new(None::<(EffectError, EffectObservation)>));
         let committed_start = Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let (input_holds, progress) = self.effect_recovery(
-            &cursor,
-            committed_waits,
-            self.recovery_unit(&EffectType::from(E::EFFECT_TYPE)),
-        );
+        let (input_holds, progress) =
+            self.effect_recovery(&cursor, committed_waits, E::EFFECT_TYPE);
         let operation = {
             let slot = outcome_slot.clone();
             let failure = failure_slot.clone();
@@ -3274,11 +3285,11 @@ impl EffectsCore {
             // source of truth, so a live run decodes the same journaled outcome a replay
             // would, and a port that commits one outcome but returns another cannot make
             // live output diverge from replay output (FLOWIP-120a).
-            let port_result = {
-                let _calling = self.input_holds().mark_call();
-                effect.execute(&mut effect_ctx).await.map(|_| ())
-            };
+            let lifecycle = PhysicalCallLifecycle::without_policy(self.call_holds(E::EFFECT_TYPE));
+            lifecycle.mark_started();
+            let port_result = effect.execute(&mut effect_ctx).await.map(|_| ());
             let outcome = commit_observer.settled_outcome();
+            lifecycle.mark_completed(transactional_call_outcome(&port_result, outcome.as_ref()));
             let result = self.settle_transactional::<E>(output_ordinal, port_result, outcome);
             self.observe_effect_result(E::EFFECT_TYPE, &result);
             return result;
@@ -3297,19 +3308,8 @@ impl EffectsCore {
                     lifecycle.mark_started();
                     let port_result = effect.execute(&mut effect_ctx).await.map(|_| ());
                     let outcome = observer.settled_outcome();
-                    // A committed failure is the dependency result even when the
-                    // transactional port returned `Ok`; conversely, a committed
-                    // success remains authoritative if the port later returned an
-                    // error. No-commit and append failures retain their typed
-                    // coordination/journal errors for health classification.
-                    lifecycle.mark_completed(match &outcome {
-                        Some(PreparedEffectOutcome::Success { .. }) => {
-                            PhysicalCallOutcome::Succeeded
-                        }
-                        Some(PreparedEffectOutcome::Failure { .. }) => PhysicalCallOutcome::Failed,
-                        None if port_result.is_err() => PhysicalCallOutcome::Failed,
-                        None => PhysicalCallOutcome::Succeeded,
-                    });
+                    lifecycle
+                        .mark_completed(transactional_call_outcome(&port_result, outcome.as_ref()));
                     // The boundary observes a faithful classification of how the
                     // operation ended; the precise error the caller sees is settled
                     // from the slot, never from this observation result.
@@ -3338,7 +3338,7 @@ impl EffectsCore {
                     observation
                 }
             })
-            .with_input_holds(self.input_holds())
+            .with_input_holds(self.call_holds(E::EFFECT_TYPE))
         };
         let expected_provenance = operation.provenance();
 
@@ -3724,13 +3724,22 @@ impl EffectsCore {
         self.ctx.stage.input_holds.clone()
     }
 
+    fn call_holds(&self, effect_type: &str) -> InputHolds {
+        let holds = self.input_holds();
+        match &self.ctx.stage.instrumentation {
+            Some(instrumentation) => holds.counted(instrumentation, effect_type),
+            None => holds,
+        }
+    }
+
     fn effect_recovery(
         &self,
         cursor: &EffectCursor,
         committed_waits: u32,
-        unit: ControlSurface,
+        effect_type: &'static str,
     ) -> (InputHolds, EffectProgress) {
-        let holds = self.input_holds();
+        let unit = self.recovery_unit(&EffectType::from(effect_type));
+        let holds = self.call_holds(effect_type);
         let progress = EffectProgress::journal(ProgressJournal {
             unit,
             cursor: cursor.clone(),

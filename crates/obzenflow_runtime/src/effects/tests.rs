@@ -173,6 +173,7 @@ struct MemoryJournal<T: JournalEvent> {
     events: MemoryRecords<T>,
     fail_group_prefixes: Mutex<Vec<String>>,
     fail_event_types: Mutex<Vec<String>>,
+    append_takes: Mutex<Duration>,
 }
 
 impl<T: JournalEvent> MemoryJournal<T> {
@@ -183,26 +184,21 @@ impl<T: JournalEvent> MemoryJournal<T> {
             events: Arc::new(Mutex::new(Vec::new())),
             fail_group_prefixes: Mutex::new(Vec::new()),
             fail_event_types: Mutex::new(Vec::new()),
+            append_takes: Mutex::new(Duration::ZERO),
         }
     }
 
     fn failing_group(owner: JournalOwner, prefix: impl Into<String>) -> Self {
         Self {
-            id: JournalId::new(),
-            owner: Some(owner),
-            events: Arc::new(Mutex::new(Vec::new())),
             fail_group_prefixes: Mutex::new(vec![prefix.into()]),
-            fail_event_types: Mutex::new(Vec::new()),
+            ..Self::new(owner)
         }
     }
 
     fn failing_event(owner: JournalOwner, event_type: impl Into<String>) -> Self {
         Self {
-            id: JournalId::new(),
-            owner: Some(owner),
-            events: Arc::new(Mutex::new(Vec::new())),
-            fail_group_prefixes: Mutex::new(Vec::new()),
             fail_event_types: Mutex::new(vec![event_type.into()]),
+            ..Self::new(owner)
         }
     }
 
@@ -275,6 +271,10 @@ impl<T: JournalEvent + 'static> obzenflow_core::journal::JournalStorage<T> for M
         mut options: AppendOptions<T>,
     ) -> Result<JournalRecord<T::Payload>, JournalError> {
         let event = options.capture.prepare(0, event);
+        let append_takes = *self.append_takes.lock().expect("append lock poisoned");
+        if !append_takes.is_zero() {
+            tokio::time::sleep(append_takes).await;
+        }
         let mut failures = self
             .fail_event_types
             .lock()

@@ -337,6 +337,76 @@
           "utilization": 1.0
         },
         {
+          "observation_type": "effect_call_measurements",
+          "unit": "unknown",
+          "surface": "effect",
+          "effect_type": "payments.authorize",
+          "capture": {
+            "capture_scope": {
+              "flow_id": "01M2R1P9BWGZY1Q6P6EZ0B8V8B",
+              "resume_generation": 18446744073709551615
+            },
+            "observer": {
+              "type": "Stage",
+              "id": "01M2R1P9BTCYETFDCV5JYHW1VZ"
+            },
+            "capture_seq": 18446744073709551614,
+            "capture_reason": "periodic",
+            "observed_at_ms": 18446744073709551615
+          },
+          "succeeded_total": 18446744073709551615,
+          "failed_total": 1001,
+          "unresolved_total": 0,
+          "in_flight": 1,
+          "succeeded": {
+            "duration_buckets": [
+              0,
+              1,
+              127,
+              128,
+              18446744073709551615,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              18446744073709551615
+            ],
+            "duration_seconds_total": 1.7976931348623157e+308
+          },
+          "failed": {
+            "duration_buckets": [
+              1000,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              1
+            ],
+            "duration_seconds_total": 2.2250738585072014e-308
+          },
+          "wait_seconds_total": -0.0
+        },
+        {
           "observation_type": "circuit_breaker_summary",
           "unit": "unknown",
           "surface": "sink_delivery",

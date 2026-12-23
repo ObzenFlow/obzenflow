@@ -763,6 +763,8 @@ impl PrometheusProjection {
 
         render_control_metrics(output, snapshot)?;
 
+        render_call_metrics(output, snapshot)?;
+
         render_retry_metrics(output, snapshot)?;
 
         // Backpressure metrics (FLOWIP-086k)
@@ -2356,7 +2358,14 @@ impl PrometheusProjection {
             if let Some(flow_id) = flow_id.as_deref() {
                 labels.insert(1, ("flow_id", flow_id));
             }
-            render_histogram(output, metric_name, &labels, histogram)?;
+            render_histogram(
+                output,
+                metric_name,
+                &format_labels(&labels),
+                histogram.buckets,
+                histogram.sum.as_secs_f64(),
+                histogram.count,
+            )?;
         }
         Ok(())
     }
@@ -2365,33 +2374,24 @@ impl PrometheusProjection {
 fn render_histogram(
     output: &mut String,
     metric_name: &str,
-    labels: &[(&str, &str)],
-    histogram: &HistogramSnapshot,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let label_str = format_labels(labels);
-    for (bound, cumulative) in DurationBuckets::BOUNDS.iter().zip(histogram.buckets) {
+    labels: &str,
+    cumulative: [u64; DurationBuckets::LEN],
+    sum_seconds: f64,
+    count: u64,
+) -> std::fmt::Result {
+    for (bound, cumulative) in DurationBuckets::BOUNDS.iter().zip(cumulative) {
         writeln!(
             output,
-            "{metric_name}_bucket{{{label_str},le=\"{}\"}} {cumulative}",
+            "{metric_name}_bucket{{{labels},le=\"{}\"}} {cumulative}",
             bound.as_secs_f64()
         )?;
     }
     writeln!(
         output,
-        "{metric_name}_bucket{{{label_str},le=\"+Inf\"}} {}",
-        histogram.count
+        "{metric_name}_bucket{{{labels},le=\"+Inf\"}} {count}"
     )?;
-    writeln!(
-        output,
-        "{metric_name}_sum{{{label_str}}} {}",
-        histogram.sum.as_secs_f64()
-    )?;
-    writeln!(
-        output,
-        "{metric_name}_count{{{label_str}}} {}",
-        histogram.count
-    )?;
-    Ok(())
+    writeln!(output, "{metric_name}_sum{{{labels}}} {sum_seconds}")?;
+    writeln!(output, "{metric_name}_count{{{labels}}} {count}")
 }
 
 fn journal_kind_label(kind: RunJournalKind) -> &'static str {
@@ -2801,6 +2801,92 @@ fn render_control_metrics(output: &mut String, snapshot: &AppMetricsSnapshot) ->
     Ok(())
 }
 
+fn render_call_metrics(output: &mut String, snapshot: &AppMetricsSnapshot) -> std::fmt::Result {
+    let mut units: Vec<_> = snapshot
+        .effect_calls
+        .iter()
+        .filter_map(|(unit, calls)| {
+            format_unit_labels(unit, snapshot).map(|labels| (labels, calls))
+        })
+        .collect();
+    if units.is_empty() {
+        return Ok(());
+    }
+    units.sort_by(|left, right| left.0.cmp(&right.0));
+
+    writeln!(
+        output,
+        "# HELP obzenflow_effect_calls_total Physical calls of the unit that ended, by how they ended"
+    )?;
+    writeln!(output, "# TYPE obzenflow_effect_calls_total counter")?;
+    for (labels, calls) in &units {
+        for (outcome, total) in [
+            ("succeeded", calls.succeeded_total),
+            ("failed", calls.failed_total),
+            ("unresolved", calls.unresolved_total),
+        ] {
+            writeln!(
+                output,
+                "obzenflow_effect_calls_total{{{labels},outcome=\"{outcome}\"}} {total}"
+            )?;
+        }
+    }
+    writeln!(output)?;
+
+    writeln!(
+        output,
+        "# HELP obzenflow_effect_in_flight Physical calls of the unit that started and did not end"
+    )?;
+    writeln!(output, "# TYPE obzenflow_effect_in_flight gauge")?;
+    for (labels, calls) in &units {
+        writeln!(
+            output,
+            "obzenflow_effect_in_flight{{{labels}}} {}",
+            calls.in_flight
+        )?;
+    }
+    writeln!(output)?;
+
+    writeln!(
+        output,
+        "# HELP obzenflow_effect_duration_seconds Time from the start of each physical call of the unit to its end, by how the call ended"
+    )?;
+    writeln!(output, "# TYPE obzenflow_effect_duration_seconds histogram")?;
+    for (labels, calls) in &units {
+        let ended = [
+            ("succeeded", calls.succeeded_total, Some(&calls.succeeded)),
+            ("failed", calls.failed_total, calls.failed.as_deref()),
+        ];
+        for (outcome, count, durations) in ended {
+            if let Some(durations) = durations {
+                render_histogram(
+                    output,
+                    "obzenflow_effect_duration_seconds",
+                    &format!("{labels},outcome=\"{outcome}\""),
+                    durations.duration_buckets.cumulative(),
+                    durations.duration_seconds_total,
+                    count,
+                )?;
+            }
+        }
+    }
+    writeln!(output)?;
+
+    writeln!(
+        output,
+        "# HELP obzenflow_effect_wait_seconds_total Time that the calls of the unit waited for a limiter, a retry or an open breaker, also before a refusal"
+    )?;
+    writeln!(output, "# TYPE obzenflow_effect_wait_seconds_total counter")?;
+    for (labels, calls) in &units {
+        writeln!(
+            output,
+            "obzenflow_effect_wait_seconds_total{{{labels}}} {}",
+            calls.wait_seconds_total
+        )?;
+    }
+    writeln!(output)
+}
+
 fn render_retry_metrics(output: &mut String, snapshot: &AppMetricsSnapshot) -> std::fmt::Result {
     let mut units: Vec<_> = snapshot
         .retry_metrics
@@ -2976,7 +3062,8 @@ mod tests {
     use super::*;
     use obzenflow_core::event::context::StageType;
     use obzenflow_core::event::observability::{
-        HttpPullMeasurements, HttpSurfaceRouteMetricsSnapshot,
+        CallDurations, EffectCallMeasurements, HttpPullMeasurements,
+        HttpSurfaceRouteMetricsSnapshot,
     };
     use obzenflow_core::event::payloads::system_payload::{
         ContractName, ContractResultStatusLabel, SystemFeedRole,
@@ -3326,6 +3413,135 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    fn digest_calls() -> EffectCallMeasurements {
+        EffectCallMeasurements::new(
+            "digest".into(),
+            ControlSurface::of_call(StageType::Transform, &"obzenflow.ai.chat_completion".into()),
+        )
+    }
+
+    fn call_durations(calls: u64, takes: MetricsDuration) -> CallDurations {
+        let mut duration_buckets = DurationBuckets::default();
+        for _ in 0..calls {
+            duration_buckets.record(takes);
+        }
+        CallDurations {
+            duration_buckets,
+            duration_seconds_total: MetricsDuration::from_nanos(calls * takes.as_nanos())
+                .as_secs_f64(),
+        }
+    }
+
+    fn rendered_calls(calls: EffectCallMeasurements) -> Vec<String> {
+        let mut snapshot = AppMetricsSnapshot::default();
+        snapshot.stage_metadata.insert(
+            StageId::new(),
+            StageMetadata {
+                name: "digest__map".to_string(),
+                flow_name: "hn_ai_digest_demo".to_string(),
+                stage_type: StageType::Transform,
+                reference_mode: None,
+                flow_id: None,
+            },
+        );
+        snapshot.effect_calls.insert(
+            ControlUnit::new(
+                ControlUnitOwner::Composite(calls.unit.clone()),
+                calls.surface.clone(),
+            ),
+            calls,
+        );
+        let view = MetricsReadView {
+            app: Some(Arc::new(snapshot)),
+            ..Default::default()
+        };
+        PrometheusProjection::new()
+            .render(&view)
+            .unwrap()
+            .lines()
+            .filter(|line| line.starts_with("obzenflow_effect_"))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    const DIGEST_LABELS: &str = "flow=\"hn_ai_digest_demo\",stage=\"digest\",surface=\"effect\",\
+                                 effect_type=\"obzenflow.ai.chat_completion\"";
+
+    #[test]
+    fn effect_call_families_carry_unit_labels() {
+        let lines = rendered_calls(EffectCallMeasurements {
+            succeeded_total: 12,
+            failed_total: 3,
+            unresolved_total: 1,
+            in_flight: 1,
+            wait_seconds_total: 0.75,
+            ..digest_calls()
+        });
+
+        let values: Vec<_> = lines
+            .iter()
+            .filter(|line| !line.starts_with("obzenflow_effect_duration_seconds"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            values,
+            [
+                format!("obzenflow_effect_calls_total{{{DIGEST_LABELS},outcome=\"succeeded\"}} 12"),
+                format!("obzenflow_effect_calls_total{{{DIGEST_LABELS},outcome=\"failed\"}} 3"),
+                format!("obzenflow_effect_calls_total{{{DIGEST_LABELS},outcome=\"unresolved\"}} 1"),
+                format!("obzenflow_effect_in_flight{{{DIGEST_LABELS}}} 1"),
+                format!("obzenflow_effect_wait_seconds_total{{{DIGEST_LABELS}}} 0.75"),
+            ]
+        );
+    }
+
+    #[test]
+    fn effect_duration_buckets_render_cumulative_counts() {
+        let lines = rendered_calls(EffectCallMeasurements {
+            succeeded_total: 10,
+            succeeded: call_durations(10, MetricsDuration::from_micros(900)),
+            failed_total: 1,
+            failed: Some(Box::new(call_durations(
+                1,
+                MetricsDuration::from_micros(400),
+            ))),
+            ..digest_calls()
+        });
+
+        for (series, value) in [
+            ("bucket", "outcome=\"succeeded\",le=\"0.0005\"} 0"),
+            ("bucket", "outcome=\"succeeded\",le=\"0.001\"} 10"),
+            ("bucket", "outcome=\"succeeded\",le=\"600\"} 10"),
+            ("bucket", "outcome=\"succeeded\",le=\"+Inf\"} 10"),
+            ("sum", "outcome=\"succeeded\"} 0.009"),
+            ("count", "outcome=\"succeeded\"} 10"),
+            ("bucket", "outcome=\"failed\",le=\"0.0001\"} 0"),
+            ("bucket", "outcome=\"failed\",le=\"0.0005\"} 1"),
+            ("sum", "outcome=\"failed\"} 0.0004"),
+            ("count", "outcome=\"failed\"} 1"),
+        ] {
+            let line =
+                format!("obzenflow_effect_duration_seconds_{series}{{{DIGEST_LABELS},{value}");
+            assert!(lines.contains(&line), "{line} is not in {lines:#?}");
+        }
+    }
+
+    #[test]
+    fn effect_duration_without_failed_omits_series() {
+        let lines = rendered_calls(EffectCallMeasurements {
+            succeeded_total: 1,
+            succeeded: call_durations(1, MetricsDuration::from_micros(900)),
+            ..digest_calls()
+        });
+
+        let failed: Vec<_> = lines
+            .iter()
+            .filter(|line| line.starts_with("obzenflow_effect_duration_seconds"))
+            .filter(|line| line.contains("outcome=\"failed\""))
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 
     #[test]

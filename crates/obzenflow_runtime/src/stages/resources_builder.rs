@@ -21,12 +21,13 @@ use crate::messaging::upstream_subscription::{
 };
 use crate::messaging::ReaderPositions;
 use crate::metrics::observations::ObservationRegistry;
+use crate::metrics::unit_calls::UnitCalls;
 use crate::stages::LivenessSnapshots;
 use obzenflow_core::event::observability::ObservationRecorder;
 use obzenflow_core::event::SystemEvent;
 use obzenflow_core::journal::archive::ReplayArchive;
 use obzenflow_core::journal::Journal;
-use obzenflow_core::{ChainEvent, EventType, FlowId, StageId, SystemId};
+use obzenflow_core::{ChainEvent, EventType, FlowId, StageId, StageKey, SystemId};
 use obzenflow_topology::Topology;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroU64;
@@ -415,6 +416,8 @@ pub struct StageResources {
     /// exports it via `/metrics`.
     pub liveness_snapshots: LivenessSnapshots,
 
+    pub unit_calls: UnitCalls,
+
     /// Runtime execution strategy (FLOWIP-120r): the single authority for the
     /// replay-versus-live decision, and the home of the replay archive as an
     /// I/O resource (`archive_for_io`). Consumers query it; nothing branches on
@@ -584,6 +587,7 @@ impl StageResourcesBuilder {
 
         let liveness_snapshots = LivenessSnapshots::new();
         let reader_positions = ReaderPositions::new();
+        let mut calls_by_owner: HashMap<StageKey, UnitCalls> = HashMap::new();
 
         // FLOWIP-120u: the verb and the opened archive travel as separate
         // bootstrap fields, so an installed verb without an archive must fail
@@ -904,6 +908,18 @@ impl StageResourcesBuilder {
             }
 
             let runtime_execution = flow_runtime_execution.clone();
+            let call_owner = StageKey::from(
+                stage_info
+                    .subgraph
+                    .as_ref()
+                    .map_or(stage_info.name.as_str(), |composite| {
+                        composite.binding.as_str()
+                    }),
+            );
+            let unit_calls = calls_by_owner
+                .entry(call_owner.clone())
+                .or_insert_with(|| UnitCalls::new(call_owner))
+                .clone();
 
             let resources = StageResources {
                 flow_id: self.flow_id,
@@ -956,6 +972,7 @@ impl StageResourcesBuilder {
                 backpressure_readers,
                 backpressure_registry: backpressure_registry.clone(),
                 liveness_snapshots: liveness_snapshots.clone(),
+                unit_calls,
                 runtime_execution,
                 effect_ports: effect_ports.clone(),
                 effect_declarations: Vec::new(),

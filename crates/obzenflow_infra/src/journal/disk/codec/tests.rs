@@ -525,6 +525,11 @@ fn complete_observation_record() -> JournalRecord<ChainPayload> {
                 "time_closed_seconds":-0.0,"time_open_seconds":f64::MAX,"time_half_open_seconds":f64::MIN_POSITIVE},
             {"observation_type":"rate_limiter_measurements","unit":"stage","surface":"source_poll","effect_type":"",
                 "events_total":u64::MAX,"delayed_total":1,"tokens_consumed_total":-0.0,"delay_seconds_total":0.125,"bucket_tokens":f64::MIN_POSITIVE,"bucket_capacity":f64::MAX,"utilization":1.0},
+            {"observation_type":"effect_call_measurements","unit":"stage","surface":"effect","effect_type":"payments.authorize","capture":snapshot_capture,
+                "succeeded_total":u64::MAX,"failed_total":1001,"unresolved_total":0,"in_flight":1,
+                "succeeded":{"duration_buckets":[0,1,127,128,u64::MAX,0,0,0,0,0,0,0,0,0,0,0,0,u64::MAX],"duration_seconds_total":f64::MAX},
+                "failed":{"duration_buckets":[1000,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1],"duration_seconds_total":f64::MIN_POSITIVE},
+                "wait_seconds_total":-0.0},
             {"observation_type":"circuit_breaker_summary","unit":"stage","surface":"sink_delivery","effect_type":"effect","window_duration_s":1,"requests_processed":2,"requests_rejected":3,"observed_state":"open","rejection_rate":-0.0},
             {"observation_type":"rate_limiter_activity","unit":"stage","surface":"effect","effect_type":"effect","window_ms":1,"delayed_events":2,"delay_ms_total":3,"delay_ms_max":4,"limit_rate":-0.0},
             {"observation_type":"rate_limiter_utilisation","unit":"stage","surface":"ingress","effect_type":"","utilization_percent":0.25,"events_in_window":u64::MAX,"window_size_ms":0},
@@ -550,7 +555,7 @@ fn every_observation_family_and_absolute_boundary_survives_full_record_roundtrip
             .unwrap()
             .records
             .len(),
-        11
+        12
     );
     for observations in [true, false] {
         let mut original = record.clone();
@@ -934,6 +939,16 @@ fn measurement_record_encoded_omits_field_names() {
                 "events_total": 3, "delayed_total": 1, "tokens_consumed_total": 3.0,
                 "delay_seconds_total": 0.5, "bucket_tokens": 0.25, "bucket_capacity": 1.0,
                 "utilization": 0.75},
+            {"observation_type": "effect_call_measurements", "unit": "authorize_payment",
+                "surface": "effect", "effect_type": "payment.authorize", "capture": offered,
+                "succeeded_total": 2, "failed_total": 1, "unresolved_total": 0, "in_flight": 1,
+                "succeeded": {
+                    "duration_buckets": [0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                    "duration_seconds_total": 0.17},
+                "failed": {
+                    "duration_buckets": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0],
+                    "duration_seconds_total": 2.5},
+                "wait_seconds_total": 0.5},
             {"observation_type": "circuit_breaker_summary", "unit": "authorize_payment",
                 "surface": "effect", "effect_type": "payment.authorize", "window_duration_s": 10,
                 "requests_processed": 3, "requests_rejected": 0, "observed_state": "closed",
@@ -944,6 +959,7 @@ fn measurement_record_encoded_omits_field_names() {
     let bytes = frame_round_trip(value);
 
     assert!(!frame_contains(&bytes, "bucket_capacity"));
+    assert!(!frame_contains(&bytes, "wait_seconds_total"));
     assert!(!frame_contains(&bytes, &flow_id.to_string()));
 }
 
@@ -982,7 +998,7 @@ fn codec_current_schema_reproduces_fixtures() {
         if let Some(packet) = record.into_parts().0.observability {
             let families =
                 obzenflow_core::event::observability::observation_families(packet).unwrap();
-            assert_eq!(families.len(), 22);
+            assert_eq!(families.len(), 23);
             let keys: std::collections::HashSet<_> = families.iter().map(|(key, _)| key).collect();
             assert_eq!(
                 keys.len(),

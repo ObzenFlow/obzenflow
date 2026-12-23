@@ -1241,6 +1241,17 @@ impl MetricsStore {
                             );
                         }
                     }
+                    ObservationRecord::EffectCallMeasurements(measurements) => {
+                        if active_scope == Some(packet.capture.capture_scope) {
+                            let unit = ControlUnit::of_fact(
+                                stage_id,
+                                stage_name,
+                                &measurements.unit,
+                                &measurements.surface,
+                            );
+                            self.control.observe_effect_calls(unit, measurements);
+                        }
+                    }
                     ObservationRecord::CircuitBreakerSummary {
                         unit,
                         surface,
@@ -1914,7 +1925,9 @@ fn metrics_cancelled<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use obzenflow_core::event::observability::{CaptureScope, ObservabilityContext};
+    use obzenflow_core::event::observability::{
+        CaptureScope, EffectCallMeasurements, ObservabilityContext,
+    };
     use obzenflow_core::event::payloads::supervisor_transition::{
         SupervisorEventName as V, SupervisorStateName as N,
     };
@@ -1927,7 +1940,7 @@ mod tests {
     use obzenflow_core::journal::journal_error::JournalError;
     use obzenflow_core::journal::journal_owner::JournalOwner;
     use obzenflow_core::journal::reader::JournalReader;
-    use obzenflow_core::metrics::{DurationBuckets, StageMetadata};
+    use obzenflow_core::metrics::{AppMetricsSnapshot, DurationBuckets, StageMetadata};
     use obzenflow_core::JournalRecord;
     use std::marker::PhantomData;
 
@@ -2158,6 +2171,145 @@ mod tests {
             metrics.latency.as_ref().unwrap().success.flow_latency_count,
             0
         );
+    }
+
+    fn chat_surface() -> ControlSurface {
+        ControlSurface::of_call(StageType::Transform, &"obzenflow.ai.chat_completion".into())
+    }
+
+    fn chat_calls(succeeded_total: u64, in_flight: u64) -> EffectCallMeasurements {
+        EffectCallMeasurements {
+            succeeded_total,
+            in_flight,
+            ..EffectCallMeasurements::new("digest".into(), chat_surface())
+        }
+    }
+
+    fn call_capture(
+        observer: StageId,
+        scope: CaptureScope,
+        (seq, observed_at_ms): (u64, u64),
+        calls: EffectCallMeasurements,
+    ) -> ObservabilityContext {
+        use obzenflow_core::event::observability::*;
+        let mut packet = ObservabilityContext::new(CaptureStamp {
+            capture_scope: scope,
+            observer: observer.into(),
+            capture_seq: CaptureSeq(seq),
+            capture_reason: CaptureReason::Record,
+            observed_at_ms,
+        });
+        packet
+            .records
+            .push(ObservationRecord::EffectCallMeasurements(calls));
+        packet
+    }
+
+    fn folded_calls(
+        store: &mut MetricsStore,
+        stages: &HashMap<StageId, StageMetadata>,
+    ) -> Vec<(ControlUnit, EffectCallMeasurements)> {
+        store.refresh_measurements(stages);
+        let mut snapshot = AppMetricsSnapshot::default();
+        store.control.publish(&HashMap::new(), &mut snapshot);
+        snapshot.effect_calls.into_iter().collect()
+    }
+
+    fn stage_unit(stage_id: StageId) -> ControlUnit {
+        ControlUnit::new(ControlUnitOwner::Stage(stage_id), chat_surface())
+    }
+
+    #[test]
+    fn effect_measurements_newest_capture_returns_totals() {
+        let (mut store, stage_id, scope) = active_store();
+        for (seq, calls) in [(1, chat_calls(0, 1)), (2, chat_calls(1, 0))] {
+            store
+                .observations
+                .offer(call_capture(stage_id, scope, (seq, seq), calls));
+            store.refresh_measurements(&HashMap::new());
+        }
+
+        assert_eq!(
+            folded_calls(&mut store, &HashMap::new()),
+            [(stage_unit(stage_id), chat_calls(1, 0))]
+        );
+    }
+
+    #[test]
+    fn effect_measurements_earlier_generation_ignored() {
+        let (mut store, stage_id, scope) = active_store();
+        store.seed_control_units(super::super::control_fold::SeededUnits {
+            calls: [(stage_unit(stage_id), "digest".into())].into(),
+            ..Default::default()
+        });
+        let earlier = CaptureScope {
+            resume_generation: obzenflow_core::ReaderGeneration(0),
+            ..scope
+        };
+        store.observations.latest().offer_recorded(&call_capture(
+            stage_id,
+            earlier,
+            (9, 9),
+            chat_calls(11, 0),
+        ));
+
+        assert_eq!(
+            folded_calls(&mut store, &HashMap::new()),
+            [(stage_unit(stage_id), chat_calls(0, 0))]
+        );
+    }
+
+    fn digest_calls_fold(stamps: [(u64, u64); 2]) -> Vec<(ControlUnit, EffectCallMeasurements)> {
+        let (mut store, map, scope) = active_store();
+        let reduce = StageId::new();
+        let stages = [(map, "digest__map"), (reduce, "digest__reduce")]
+            .map(|(stage, name)| {
+                (
+                    stage,
+                    StageMetadata {
+                        name: name.to_string(),
+                        stage_type: StageType::Transform,
+                        reference_mode: None,
+                        flow_name: "hn_ai_digest".to_string(),
+                        flow_id: None,
+                    },
+                )
+            })
+            .into();
+        let [map_stamp, reduce_stamp] = stamps;
+        for (stage, stamp, calls) in [
+            (map, map_stamp, chat_calls(6, 0)),
+            (reduce, reduce_stamp, chat_calls(6, 1)),
+        ] {
+            store
+                .observations
+                .offer(call_capture(stage, scope, stamp, calls));
+        }
+        folded_calls(&mut store, &stages)
+    }
+
+    fn digest_unit() -> ControlUnit {
+        ControlUnit::new(ControlUnitOwner::Composite("digest".into()), chat_surface())
+    }
+
+    #[test]
+    fn composite_unit_tied_stamps_returns_newest() {
+        for stamps in [[(1, 5), (2, 5)], [(2, 5), (1, 5)]] {
+            assert_eq!(
+                digest_calls_fold(stamps),
+                [(digest_unit(), chat_calls(6, 1))]
+            );
+        }
+    }
+
+    #[test]
+    fn composite_unit_earlier_stamp_returns_newest() {
+        for stamps in [[(1, 9), (2, 5)], [(2, 9), (1, 5)]] {
+            assert_eq!(
+                digest_calls_fold(stamps),
+                [(digest_unit(), chat_calls(6, 1))]
+            );
+        }
     }
 
     #[test]

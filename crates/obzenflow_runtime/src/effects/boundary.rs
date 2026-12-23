@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: 2025-2026 ObzenFlow Contributors
 // https://obzenflow.dev
 
+use super::recovery::CallMark;
 use super::*;
-use crate::stages::common::heartbeat::CallGuard;
 use obzenflow_core::event::observability::ObservationRecorder;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -137,7 +137,7 @@ impl PhysicalCallReceipt {
 pub(crate) struct PhysicalCallLifecycle {
     receipt: PhysicalCallReceipt,
     holds: InputHolds,
-    calling: Mutex<Option<CallGuard>>,
+    calling: Mutex<Option<CallMark>>,
 }
 
 impl PhysicalCallLifecycle {
@@ -147,6 +147,10 @@ impl PhysicalCallLifecycle {
             holds,
             calling: Mutex::new(None),
         }
+    }
+
+    pub(super) fn without_policy(holds: InputHolds) -> Self {
+        Self::new(PhysicalCallReceipt::new(), holds)
     }
 
     pub(crate) fn mark_started(&self) {
@@ -160,7 +164,7 @@ impl PhysicalCallLifecycle {
             *self
                 .calling
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = self.holds.mark_call();
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(self.holds.mark_call());
         }
     }
 
@@ -173,14 +177,19 @@ impl PhysicalCallLifecycle {
         let PhysicalCallState::Started { at } = *state else {
             return;
         };
+        let dependency_elapsed = at.elapsed();
         *state = PhysicalCallState::Completed {
             outcome,
-            dependency_elapsed: at.elapsed(),
+            dependency_elapsed,
         };
-        self.calling
+        let mark = self
+            .calling
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
+        if let Some(mark) = mark {
+            mark.end(outcome, dependency_elapsed);
+        }
     }
 }
 

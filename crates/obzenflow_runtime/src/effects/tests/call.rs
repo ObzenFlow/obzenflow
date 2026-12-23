@@ -9,6 +9,8 @@ use crate::effects::{AtLeastOnce, EffectName, ExactlyOnceIdempotent, ExactlyOnce
 use crate::systems::Port;
 use obzenflow_core::event::observability::StageActivityKind;
 
+mod unit_calls;
+
 #[derive(Debug, thiserror::Error)]
 #[error("the ledger refused the write")]
 struct LedgerRefused;

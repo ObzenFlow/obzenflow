@@ -440,6 +440,22 @@ impl TypedPayload for FallibleTypedValue {
 fn generated_continuation(
     poll_state: DirectFactPollState,
 ) -> (DirectFactContinuation, Arc<tokio::sync::Notify>) {
+    let release = Arc::new(tokio::sync::Notify::new());
+    let future_release = release.clone();
+    let continuation = continuation_of(poll_state, async move {
+        future_release.notified().await;
+        Ok(Vec::new())
+    });
+    (continuation, release)
+}
+
+fn continuation_of(
+    poll_state: DirectFactPollState,
+    future: impl std::future::Future<
+            Output = Result<Vec<ChainEvent>, Box<dyn std::error::Error + Send + Sync>>,
+        > + Send
+        + 'static,
+) -> DirectFactContinuation {
     let event = ChainEventFactory::data_event(
         WriterId::from(StageId::new()),
         "test.generated.non_quiescent",
@@ -451,27 +467,18 @@ fn generated_continuation(
         envelope.event_type().into(),
         NonZeroU64::new(3).expect("non-zero generated bound"),
     );
-    let release = Arc::new(tokio::sync::Notify::new());
-    let future_release = release.clone();
-    let future = Box::pin(async move {
-        future_release.notified().await;
-        Ok(Vec::new())
-    });
-    (
-        DirectFactContinuation::new(
-            DirectFactContinuationStart {
-                envelope: envelope.into(),
-                upstream_stage: None,
-                input_position: Some(crate::messaging::upstream_subscription::StageInputPosition(
-                    1,
-                )),
-                scope: obzenflow_core::MiddlewareExecutionScope::ResumeHandler,
-                admission,
-                poll_state,
-            },
-            future,
-        ),
-        release,
+    DirectFactContinuation::new(
+        DirectFactContinuationStart {
+            envelope: envelope.into(),
+            upstream_stage: None,
+            input_position: Some(crate::messaging::upstream_subscription::StageInputPosition(
+                1,
+            )),
+            scope: obzenflow_core::MiddlewareExecutionScope::ResumeHandler,
+            admission,
+            poll_state,
+        },
+        Box::pin(future),
     )
 }
 
@@ -3048,4 +3055,83 @@ async fn strict_replay_fact_omits_context() {
         observed.push(records.last().unwrap().envelope.observability.is_some());
     }
     assert_eq!(observed, [true, false]);
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct Prompt;
+
+struct ChatModel;
+
+#[crate::effects::port]
+impl ChatModel {
+    #[effect(type = "test.chat", at_least_once, records = reply)]
+    fn complete(&self, _: &Prompt) -> Result<(), crate::effects::EffectError> {
+        Ok(())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn parked_call_cancel_attaches_in_flight() {
+    use crate::commands::AnswersEffect;
+    use crate::effects::{Call, Port};
+    use crate::stages::common::stage_handle::STOP_REASON_USER_STOP;
+    use crate::supervised_base::handler_supervised::SupervisorAction;
+    use obzenflow_core::event::observability::ObservationRecord;
+    let (mut supervisor, mut ctx, .., data_journal) =
+        build_transform_harness(|_| FilterHandler, 3, 3).await;
+    let resources = ctx.resources_mut().unwrap();
+    resources.instrumentation.bind_observations(
+        resources.flow_id,
+        resources.stage_id.into(),
+        &resources.runtime_execution,
+    );
+    let chat = AnswersEffect::<Call<Prompt>>::declaration(&Port::to(ChatModel)).unwrap();
+    resources.instrumentation.bind_unit_calls(
+        &crate::metrics::unit_calls::UnitCalls::new("t".into()),
+        StageType::Transform,
+        &[chat],
+    );
+    let counter = resources.instrumentation.call_counter("test.chat").unwrap();
+    resources.direct_fact_continuation = Some(continuation_of(
+        DirectFactPollState::DrivingReconstruction,
+        async move {
+            let _call = counter.start_call();
+            std::future::pending().await
+        },
+    ));
+    supervisor
+        .dispatch_state(&TransformState::Running, &mut ctx)
+        .await
+        .expect("the stage parks the call");
+
+    let mut machine = supervisor.build_state_machine(TransformState::Running);
+    let actions = machine
+        .handle(
+            TransformEvent::Error(STOP_REASON_USER_STOP.into()),
+            &mut ctx,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(machine.state(), TransformState::Cancelling(_)));
+    let stop = actions
+        .iter()
+        .find_map(|action| match action {
+            TransformAction::Host(SupervisorAction::RecordTransition(fact)) => Some(*fact),
+            _ => None,
+        })
+        .expect("the stop records its transition");
+    supervisor.transition_record(&ctx, stop).await.unwrap();
+
+    let records = data_journal.read_causally_ordered().await.unwrap();
+    let attached = records.last().unwrap().envelope.observability.as_ref();
+    let in_flight: Vec<_> = attached
+        .expect("the transition carries a capture")
+        .records
+        .iter()
+        .filter_map(|record| match record {
+            ObservationRecord::EffectCallMeasurements(calls) => Some(calls.in_flight),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(in_flight, [1]);
 }

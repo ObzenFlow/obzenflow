@@ -42,6 +42,7 @@ fn record_family(record: &ObservationRecord) -> ObservationFamily {
             ..
         })
         | ObservationRecord::RateLimiterMeasurements(RateLimiterMeasurements { surface, .. })
+        | ObservationRecord::EffectCallMeasurements(EffectCallMeasurements { surface, .. })
         | ObservationRecord::CircuitBreakerSummary { surface, .. }
         | ObservationRecord::RateLimiterActivity { surface, .. }
         | ObservationRecord::RateLimiterUtilisation { surface, .. } => {
