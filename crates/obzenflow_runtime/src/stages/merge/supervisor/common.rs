@@ -17,6 +17,7 @@ use obzenflow_core::metrics::WorkStatus;
 use super::BoxError;
 use crate::messaging::{DeliveredRecord, PollResult, UpstreamSubscription};
 use crate::metrics::instrumentation::HeldInput;
+use crate::stages::common::heartbeat::note_merge_wait;
 use crate::stages::common::supervision::backpressure_drain::{
     drain_one_pending, DrainOutcome, DrainRequest, PendingOutput,
 };
@@ -181,6 +182,7 @@ pub(super) async fn dispatch_reading(
     let poll = subscription
         .poll_next_with_state(state.variant_name(), Some(&mut contract_state[..]))
         .await;
+    note_merge_wait(ctx.heartbeat.as_ref(), subscription.held_record_wait());
     match poll {
         PollResult::Event(envelope) => {
             let upstream = subscription

@@ -145,6 +145,7 @@ where
         Ok(ReadStep::Head {
             head: HeldHead {
                 envelope: Arc::new(envelope),
+                is_data,
                 is_authored_eof,
                 is_drain,
                 catch_up,
@@ -393,6 +394,7 @@ where
             is_authored_eof: is_eof,
             is_drain,
             catch_up,
+            ..
         } = head;
         if let Err(error) = crate::supervised_base::publication::observe_record(&envelope) {
             return PollResult::Error(Box::new(error));

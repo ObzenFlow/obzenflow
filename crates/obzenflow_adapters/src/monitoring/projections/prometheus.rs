@@ -5,7 +5,7 @@
 //! Deterministic Prometheus projection of application and infrastructure observations.
 
 use crate::monitoring::read_model::MetricsReadView;
-use obzenflow_core::event::observability::StageActivityKind;
+use obzenflow_core::event::observability::{StageActivity, StageActivityKind};
 use obzenflow_core::event::payloads::execution_payload::{CircuitState, RateLimiterMode};
 use obzenflow_core::event::provenance::RetryCallOutcome;
 use obzenflow_core::event::status::processing_status::ErrorKind;
@@ -37,9 +37,7 @@ fn stage_liveness_state_gauge_value(state: obzenflow_core::event::StageLivenessS
     }
 }
 
-fn stage_activity_gauge_value(
-    activity: &obzenflow_core::event::observability::StageActivity,
-) -> u8 {
+fn stage_activity_gauge_value(activity: &StageActivity) -> u8 {
     activity.kind().code()
 }
 
@@ -1971,6 +1969,23 @@ impl PrometheusProjection {
             writeln!(output)?;
         }
 
+        let edge_labels = |(upstream, downstream): &(StageId, StageId)| {
+            let stages = [upstream, downstream]
+                .map(|id| stage_metadata.and_then(|metadata| metadata.get(id)));
+            let [upstream_name, downstream_name] =
+                stages.map(|stage| escape_label(stage.map_or("unknown", |s| s.name.as_str())));
+            let mut known = stages.into_iter().flatten();
+            let flow_id = known
+                .clone()
+                .find_map(|stage| stage.flow_id)
+                .map(|id| format!("flow_id=\"{}\",", escape_label(&id.to_string())))
+                .unwrap_or_default();
+            let flow = escape_label(known.next().map_or("unknown", |s| s.flow_name.as_str()));
+            format!(
+                "flow=\"{flow}\",{flow_id}upstream_stage_id=\"{upstream}\",downstream_stage_id=\"{downstream}\",upstream=\"{upstream_name}\",downstream=\"{downstream_name}\""
+            )
+        };
+
         if !snapshot.liveness_metrics.edge_liveness_state.is_empty() {
             writeln!(
                 output,
@@ -1978,51 +1993,42 @@ impl PrometheusProjection {
             )?;
             writeln!(output, "# TYPE obzenflow_edge_liveness_state gauge")?;
 
-            for ((upstream, downstream), state) in &snapshot.liveness_metrics.edge_liveness_state {
-                let value = edge_liveness_state_gauge_value(state);
-                let upstream_id = upstream.to_string();
-                let downstream_id = downstream.to_string();
+            for (edge, state) in &snapshot.liveness_metrics.edge_liveness_state {
+                writeln!(
+                    output,
+                    "obzenflow_edge_liveness_state{{{}}} {}",
+                    edge_labels(edge),
+                    edge_liveness_state_gauge_value(state)
+                )?;
+            }
+            writeln!(output)?;
+        }
 
-                let upstream_meta = stage_metadata.and_then(|metadata| metadata.get(upstream));
-                let downstream_meta = stage_metadata.and_then(|metadata| metadata.get(downstream));
-
-                let flow_name = upstream_meta
-                    .map(|m| m.flow_name.as_str())
-                    .or_else(|| downstream_meta.map(|m| m.flow_name.as_str()))
-                    .unwrap_or("unknown");
-                let flow_id = upstream_meta
-                    .and_then(|m| m.flow_id)
-                    .or_else(|| downstream_meta.and_then(|m| m.flow_id));
-
-                let upstream_name = upstream_meta.map(|m| m.name.as_str()).unwrap_or("unknown");
-                let downstream_name = downstream_meta
-                    .map(|m| m.name.as_str())
-                    .unwrap_or("unknown");
-
-                if let Some(flow_id) = flow_id {
-                    writeln!(
-                        output,
-                        "obzenflow_edge_liveness_state{{flow=\"{}\",flow_id=\"{}\",upstream_stage_id=\"{}\",downstream_stage_id=\"{}\",upstream=\"{}\",downstream=\"{}\"}} {}",
-                        escape_label(flow_name),
-                        escape_label(&flow_id.to_string()),
-                        escape_label(&upstream_id),
-                        escape_label(&downstream_id),
-                        escape_label(upstream_name),
-                        escape_label(downstream_name),
-                        value
-                    )?;
-                } else {
-                    writeln!(
-                        output,
-                        "obzenflow_edge_liveness_state{{flow=\"{}\",upstream_stage_id=\"{}\",downstream_stage_id=\"{}\",upstream=\"{}\",downstream=\"{}\"}} {}",
-                        escape_label(flow_name),
-                        escape_label(&upstream_id),
-                        escape_label(&downstream_id),
-                        escape_label(upstream_name),
-                        escape_label(downstream_name),
-                        value
-                    )?;
-                }
+        let edges = &snapshot.liveness_metrics.edge_liveness_state;
+        let inputs = |reader: &StageId| edges.keys().filter(|(_, other)| other == reader).count();
+        let mut fan_ins: Vec<_> = edges
+            .keys()
+            .filter(|(_, reader)| inputs(reader) > 1)
+            .collect();
+        if !fan_ins.is_empty() {
+            fan_ins.sort_by_key(|(upstream, reader)| (reader.to_string(), upstream.to_string()));
+            writeln!(
+                output,
+                "# HELP obzenflow_fan_in_waiting 1 when the last heartbeat of the downstream stage found a record of another input that waits for a record of the upstream stage, and 0 otherwise. When the record waits for more than one input, only the first of them reads 1"
+            )?;
+            writeln!(output, "# TYPE obzenflow_fan_in_waiting gauge")?;
+            for edge in fan_ins {
+                let (upstream, reader) = edge;
+                let waits = matches!(
+                    snapshot.liveness_metrics.stage_activity.get(reader),
+                    Some(StageActivity::WaitingOnQuietInput { upstream: Some(quiet) }) if quiet == upstream
+                );
+                writeln!(
+                    output,
+                    "obzenflow_fan_in_waiting{{{}}} {}",
+                    edge_labels(edge),
+                    u8::from(waits)
+                )?;
             }
             writeln!(output)?;
         }
@@ -3867,6 +3873,42 @@ mod tests {
             ..Default::default()
         };
         (stage, PrometheusProjection::new().render(&view).unwrap())
+    }
+
+    #[test]
+    fn fan_in_wait_names_quiet_input() {
+        use obzenflow_core::event::observability::EdgeLivenessState;
+        let [web, store, validate, authorize] = [(); 4].map(|()| StageId::new());
+        let mut snapshot = InfraMetricsSnapshot::default();
+        let liveness = &mut snapshot.liveness_metrics;
+        for edge in [(web, validate), (store, validate), (validate, authorize)] {
+            liveness
+                .edge_liveness_state
+                .insert(edge, EdgeLivenessState::Healthy);
+        }
+        liveness.stage_activity.insert(
+            validate,
+            StageActivity::WaitingOnQuietInput {
+                upstream: Some(store),
+            },
+        );
+        let view = MetricsReadView {
+            infra: Some(Arc::new(snapshot)),
+            ..Default::default()
+        };
+        let output = PrometheusProjection::new().render(&view).unwrap();
+        let series: Vec<_> = output
+            .lines()
+            .filter(|line| line.starts_with("obzenflow_fan_in_waiting{"))
+            .collect();
+        let line = |upstream: StageId, value: u8| {
+            format!(
+                "obzenflow_fan_in_waiting{{flow=\"unknown\",upstream_stage_id=\"{upstream}\",downstream_stage_id=\"{validate}\",upstream=\"unknown\",downstream=\"unknown\"}} {value}"
+            )
+        };
+        assert_eq!(series.len(), 2, "{output}");
+        assert!(series.contains(&line(store, 1).as_str()), "{output}");
+        assert!(series.contains(&line(web, 0).as_str()), "{output}");
     }
 
     #[test]

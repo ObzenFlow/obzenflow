@@ -212,10 +212,10 @@ pub enum StageActivity {
         event_id: EventId,
         elapsed_ms: DurationMs,
     },
-    /// The canonical deterministic merge is waiting on a quiet input
-    /// (FLOWIP-095d). This is idle-by-rule, never hung: an ordered fan-in
-    /// delivers nothing while any non-exhausted input has no head. `upstream`
-    /// names an input being waited on so operators can debug rate coupling.
+    /// The stage reads more than one input and delivers their records in a fixed
+    /// order. It holds a record of one input until each other input has a record
+    /// or ends. `upstream` is the first input that it waits for. A stage that
+    /// holds no record is in `Polling`.
     WaitingOnQuietInput { upstream: Option<StageId> },
     /// An effect call is waiting before its next attempt, on an open circuit
     /// breaker or a retry backoff. The wait is deliberate and adds no blocked

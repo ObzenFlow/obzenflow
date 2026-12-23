@@ -1263,6 +1263,62 @@ async fn effect_records_in(
 }
 
 #[tokio::test]
+async fn fan_in_held_record_reports_wait() {
+    use crate::messaging::upstream_subscription::ReaderSelectionPolicy;
+    use crate::stages::common::heartbeat::{HeartbeatHandle, HeartbeatState};
+    use obzenflow_core::event::observability::StageActivityKind;
+
+    let [web, store] = [StageId::new(), StageId::new()];
+    let [web_journal, store_journal] = [web, store].map(|owner| -> Arc<dyn Journal<ChainEvent>> {
+        Arc::new(TestJournal::new(JournalOwner::stage(owner)))
+    });
+    let mut inputs = SubscriptionFactory::new(HashMap::new())
+        .bind(&[(web, web_journal.clone()), (store, store_journal)]);
+    inputs.reader_selection = ReaderSelectionPolicy::CanonicalMerge;
+    let state = HeartbeatState::new(vec![web, store]);
+    let heartbeat = HeartbeatHandle::unsampled(state.clone());
+    let (mut supervisor, mut ctx, ..) = build_transform_harness_with(
+        |_| FilterHandler,
+        1,
+        1,
+        |resources| {
+            resources.upstream_subscription_factory = inputs;
+            resources.heartbeat = Some(heartbeat);
+        },
+    )
+    .await;
+    let waited = || {
+        state
+            .activity_seconds()
+            .get(StageActivityKind::WaitingOnQuietInput)
+    };
+
+    supervisor
+        .dispatch_state(&TransformState::Running, &mut ctx)
+        .await
+        .expect("dispatch with both inputs idle");
+    assert_eq!(waited(), 0.0);
+
+    web_journal
+        .append(
+            ChainEventFactory::data_event(
+                WriterId::from(web),
+                "bp_test.in",
+                std::num::NonZeroU32::MIN,
+                json!({}),
+            ),
+            Default::default(),
+        )
+        .await
+        .expect("append an order");
+    supervisor
+        .dispatch_state(&TransformState::Running, &mut ctx)
+        .await
+        .expect("dispatch with one input quiet");
+    assert!(waited() > 0.0);
+}
+
+#[tokio::test]
 async fn sink_group_delivery_counts_calling() {
     use crate::stages::common::heartbeat::HeartbeatState;
     use obzenflow_core::event::observability::StageActivityKind;

@@ -518,6 +518,52 @@ async fn join_output_credit_wait_counts_duration() {
 }
 
 #[tokio::test]
+async fn join_held_record_reports_wait() {
+    use crate::messaging::upstream_subscription::ReaderSelectionPolicy;
+    use crate::stages::common::heartbeat::{HeartbeatHandle, HeartbeatState};
+    use crate::supervised_base::HandlerSupervised;
+    use obzenflow_core::event::observability::StageActivityKind;
+
+    let mut join = enriching_join(1).await;
+    let state = HeartbeatState::new(vec![join.stream]);
+    let resources = join.ctx.resources_mut().unwrap();
+    resources.reference_subscription_factory.reader_selection =
+        ReaderSelectionPolicy::CanonicalMerge;
+    resources.stream_subscription_factory.reader_selection = ReaderSelectionPolicy::CanonicalMerge;
+    resources.heartbeat = Some(HeartbeatHandle::unsampled(state.clone()));
+    JoinAction::<FanoutHandler>::AllocateResources
+        .execute_resources(resources)
+        .await
+        .expect("allocate the join's subscriptions");
+    let live = JoinState::Live(JoinLive {
+        reading: reading(JoinPlan::new(
+            JoinReferenceMode::Live,
+            None,
+            LiveReads::Canonical,
+        )),
+        reads: LiveReads::Canonical,
+    });
+    let waited = || {
+        state
+            .activity_seconds()
+            .get(StageActivityKind::WaitingOnQuietInput)
+    };
+
+    join.supervisor
+        .dispatch_state(&live, &mut join.ctx)
+        .await
+        .expect("dispatch with both sides idle");
+    assert_eq!(waited(), 0.0);
+
+    join.order(1).await;
+    join.supervisor
+        .dispatch_state(&live, &mut join.ctx)
+        .await
+        .expect("dispatch with the reference side quiet");
+    assert!(waited() > 0.0);
+}
+
+#[tokio::test]
 async fn join_unmatched_row_publishes_duration() {
     let mut join = enriching_join(0).await;
     join.order(1).await;

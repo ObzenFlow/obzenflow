@@ -300,9 +300,13 @@ mod measurements {
     use super::*;
     use crate::backpressure::{BackpressurePlan, BackpressureRegistry};
     use crate::id_conversions::StageIdExt;
+    use crate::messaging::upstream_subscription::ReaderSelectionPolicy;
+    use crate::stages::common::heartbeat::{HeartbeatHandle, HeartbeatState};
     use crate::stages::merge::fsm::{MergeAction, MergeInputs};
     use crate::supervised_base::{EventLoopDirective, HandlerSupervised};
-    use obzenflow_core::event::observability::{CaptureReason, TimingMeasurements};
+    use obzenflow_core::event::observability::{
+        CaptureReason, StageActivityKind, TimingMeasurements,
+    };
     use obzenflow_core::event::payloads::flow_control_payload::{EofKind, FlowControlPayload};
     use std::time::Duration;
 
@@ -546,6 +550,51 @@ mod measurements {
                 .processing_time_count,
             1
         );
+    }
+
+    #[tokio::test]
+    async fn merge_stage_held_record_reports_wait() {
+        let mut merge = merge_stage(4, Duration::from_secs(30)).await;
+        let other_id = StageId::new();
+        let other = Arc::new(TestJournal::new(JournalOwner::stage(other_id)));
+        let mut inputs = SubscriptionFactory::new(HashMap::new()).bind(&[
+            (merge.batch_id, merge.batch.clone()),
+            (other_id, other.clone()),
+        ]);
+        inputs.reader_selection = ReaderSelectionPolicy::CanonicalMerge;
+        let state = HeartbeatState::new(vec![merge.batch_id, other_id]);
+        let resources = merge.ctx.resources_mut().unwrap();
+        resources.first_phase_subscription_factory = inputs;
+        resources.heartbeat = Some(HeartbeatHandle::unsampled(state.clone()));
+        MergeAction::AllocateResources
+            .execute_resources(resources)
+            .await
+            .expect("subscribe to both batch producers");
+        let waited = || {
+            state
+                .activity_seconds()
+                .get(StageActivityKind::WaitingOnQuietInput)
+        };
+
+        merge.dispatch().await.unwrap();
+        assert_eq!(waited(), 0.0);
+
+        merge.row(1).await;
+        merge.dispatch().await.unwrap();
+        assert!(waited() > 0.0);
+
+        other
+            .append(
+                ChainEventFactory::eof_event(other_id.into(), true),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        merge.dispatch().await.unwrap();
+        assert_eq!(merge.forwarded().await.len(), 1);
+        let before = waited();
+        merge.dispatch().await.unwrap();
+        assert_eq!(waited(), before);
     }
 
     #[tokio::test]

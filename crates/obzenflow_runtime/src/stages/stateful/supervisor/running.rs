@@ -547,11 +547,9 @@ pub(super) async fn dispatch_accumulating<
             Ok(EventLoopDirective::Continue)
         }
         PollResult::NoEvents => {
-            // FLOWIP-095d: a canonical merge that delivered nothing because an
-            // input is quiet is idle-by-rule; name the awaited input.
             crate::stages::common::heartbeat::note_merge_wait(
                 ctx.heartbeat.as_ref(),
-                sup.subscription.as_ref().and_then(|s| s.merge_wait()),
+                sup.subscription.as_ref().and_then(|s| s.held_record_wait()),
             );
 
             // No events available right now.

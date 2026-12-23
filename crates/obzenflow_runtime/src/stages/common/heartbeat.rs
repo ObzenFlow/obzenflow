@@ -232,12 +232,8 @@ impl HeartbeatState {
         self.account();
     }
 
-    /// Mark the stage as blocked-by-rule on a quiet input (FLOWIP-095d).
-    ///
-    /// An ordered fan-in running the canonical deterministic merge delivers
-    /// nothing while any non-exhausted input has no head. That is idle-by-rule
-    /// rather than hung, and the named upstream is the input being waited on.
-    /// Cleared by the next `mark_polling` or `mark_processing`.
+    /// `HeartbeatState::mark_waiting_on_quiet_input` marks the stage as holding a record of one
+    /// input while it waits for another input. `upstream` is the input that it waits for.
     pub fn mark_waiting_on_quiet_input(&self, upstream: Option<StageId>) {
         self.handler_activity
             .store(HANDLER_ACTIVITY_WAITING_QUIET, Ordering::Release);
@@ -246,6 +242,18 @@ impl HeartbeatState {
             .lock()
             .expect("waiting_on_quiet_upstream lock") = upstream;
         self.account();
+    }
+
+    fn clear_quiet_input_wait(&self) {
+        let cleared = self.handler_activity.compare_exchange(
+            HANDLER_ACTIVITY_WAITING_QUIET,
+            HANDLER_ACTIVITY_POLLING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        if cleared.is_ok() {
+            self.account();
+        }
     }
 
     fn begin_wait(&self, wait: PolicyWait) {
@@ -790,25 +798,36 @@ impl Drop for LivenessEntry {
     }
 }
 
-/// Surface a canonical-merge quiet-input wait through the stage heartbeat
-/// (FLOWIP-095d). Supervisors call this on a `NoEvents` poll outcome; the
-/// state clears on the next `mark_polling` or `mark_processing`.
+/// `note_merge_wait` marks the stage as waiting on the first quiet input of `wait`. When `wait` is
+/// `None`, it clears that mark.
 pub fn note_merge_wait(
     heartbeat: Option<&HeartbeatHandle>,
     wait: Option<&crate::messaging::upstream_subscription::MergeWaitState>,
 ) {
-    let (Some(heartbeat), Some(wait)) = (heartbeat, wait) else {
+    let Some(heartbeat) = heartbeat else {
         return;
     };
-    heartbeat
-        .state
-        .mark_waiting_on_quiet_input(wait.quiet_inputs.first().map(|(id, _)| *id));
+    match wait {
+        Some(wait) => heartbeat
+            .state
+            .mark_waiting_on_quiet_input(wait.quiet_inputs.first().map(|(id, _)| *id)),
+        None => heartbeat.state.clear_quiet_input_wait(),
+    }
 }
 
 impl HeartbeatHandle {
     pub fn cancel(&self) {
         self.cancel.send_replace(true);
         self.task.abort();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unsampled(state: Arc<HeartbeatState>) -> Self {
+        Self {
+            state,
+            cancel: watch::channel(false).0,
+            task: tokio::spawn(async {}).abort_handle(),
+        }
     }
 }
 

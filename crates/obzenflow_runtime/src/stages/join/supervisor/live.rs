@@ -721,27 +721,17 @@ async fn dispatch_live_canonical<
         }
     }
 
-    let blocking_wait = sup
-        .reference_subscription
-        .as_ref()
-        .and_then(|subscription| subscription.merge_wait())
-        .is_some()
-        || sup
-            .stream_subscription
-            .as_ref()
-            .and_then(|subscription| subscription.merge_wait())
-            .is_some();
-    if blocking_wait {
-        let wait = sup
-            .reference_subscription
-            .as_ref()
-            .and_then(|subscription| subscription.merge_wait())
-            .or_else(|| {
-                sup.stream_subscription
-                    .as_ref()
-                    .and_then(|subscription| subscription.merge_wait())
-            });
-        crate::stages::common::heartbeat::note_merge_wait(ctx.heartbeat.as_ref(), wait);
+    let sides = [
+        sup.reference_subscription.as_ref(),
+        sup.stream_subscription.as_ref(),
+    ];
+    let blocking_wait = sides.iter().flatten().find_map(|side| side.merge_wait());
+    if let Some(wait) = blocking_wait {
+        let holds_record = sides.iter().flatten().any(|side| side.holds_data_record());
+        crate::stages::common::heartbeat::note_merge_wait(
+            ctx.heartbeat.as_ref(),
+            holds_record.then_some(wait),
+        );
         run_live_contract_ticks(sup, ctx).await?;
         tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
         return Ok(EventLoopDirective::Continue);
