@@ -99,6 +99,19 @@ fn composite_definitions_from_topology(
     Ok(definitions)
 }
 
+fn member_units_from_topology(topology: &Topology) -> HashMap<StageId, StageKey> {
+    topology
+        .stages()
+        .filter_map(|stage| {
+            let membership = stage.subgraph.as_ref()?;
+            Some((
+                StageId::from_ulid(stage.id.ulid()),
+                StageKey::from(membership.binding.as_str()),
+            ))
+        })
+        .collect()
+}
+
 fn several_callers_from_topology(topology: &Topology) -> BTreeSet<ControlUnit> {
     use obzenflow_core::event::context::StageType;
     use obzenflow_core::event::EffectType;
@@ -275,7 +288,8 @@ pub(crate) async fn bind_managed_host(
         message: format!("invalid composite lifecycle projection: {error}"),
         source: Some(Box::new(error)),
     })?
-    .with_observations(flow_handle.observations());
+    .with_observations(flow_handle.observations())
+    .with_member_units(member_units_from_topology(&topology));
     let projection = match throughput {
         Some(source) => projection.with_throughput(source),
         None => projection,
@@ -357,7 +371,8 @@ pub(crate) async fn bind_managed_host(
                 shutdown.subscribe(),
             )
             .with_live_journals(flow_handle.stage_journals(), flow_handle.system_journals())
-            .with_observation_interval(observation_interval),
+            .with_observation_interval(observation_interval)
+            .with_reproduced_transition(flow_handle.reproduced_transition()),
         ))?;
     }
     let control_target = super::run_control::RunControlTarget {
@@ -561,6 +576,39 @@ mod tests {
         assert_eq!(
             projection.status(&composite),
             Some(obzenflow_core::composite::CompositeStatus::Completed)
+        );
+    }
+
+    #[test]
+    fn member_units_name_composite_binding() {
+        use obzenflow_topology::{
+            DirectedEdge, EdgeKind, StageInfo, StageType as TopologyStageType,
+        };
+
+        let ids =
+            [1_u128, 2].map(|value| obzenflow_topology::StageId::from_bytes(value.to_be_bytes()));
+        let topology = Topology::new_unvalidated(
+            vec![
+                StageInfo::new(ids[0], "digest__map", TopologyStageType::Transform).with_subgraph(
+                    StageSubgraphMembership::new(
+                        "ai:digest",
+                        "ai",
+                        "digest",
+                        "map",
+                        0,
+                        false,
+                        false,
+                    ),
+                ),
+                StageInfo::new(ids[1], "authorize_payment", TopologyStageType::Transform),
+            ],
+            vec![DirectedEdge::new(ids[0], ids[1], EdgeKind::Forward)],
+        )
+        .unwrap();
+
+        assert_eq!(
+            member_units_from_topology(&topology),
+            [(StageId::from_ulid(ids[0].ulid()), StageKey::from("digest"))].into()
         );
     }
 

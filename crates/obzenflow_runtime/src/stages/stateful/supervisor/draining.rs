@@ -130,7 +130,6 @@ pub(super) async fn dispatch_draining<
             pending_parent: ctx.last_consumed_envelope.as_ref(),
             instrumentation: &ctx.instrumentation,
             backpressure_writer: &ctx.backpressure_writer,
-            backpressure_pulse: &mut ctx.backpressure_pulse,
             backpressure_stall: &mut ctx.backpressure_stall,
             output_contract: Some(&ctx.output_contract),
             pending_outputs: &mut ctx.pending_outputs,
@@ -186,7 +185,7 @@ pub(super) async fn dispatch_draining<
 
                     if let (Some(heartbeat), Some(upstream)) = (&ctx.heartbeat, upstream_stage) {
                         if envelope.consumes_data_credit() {
-                            heartbeat.state.record_data_read(upstream, event_id);
+                            heartbeat.state.record_data_read(upstream);
                         }
                     }
                     let heartbeat_state = ctx.heartbeat.as_ref().map(|h| h.state.clone());
@@ -842,7 +841,6 @@ pub(super) async fn drain_final_output<
             pending_parent: ctx.last_consumed_envelope.as_ref(),
             instrumentation: &ctx.instrumentation,
             backpressure_writer: &ctx.backpressure_writer,
-            backpressure_pulse: &mut ctx.backpressure_pulse,
             backpressure_stall: &mut ctx.backpressure_stall,
             output_contract: Some(&ctx.output_contract),
             pending_outputs: &mut ctx.pending_outputs,
@@ -884,7 +882,6 @@ mod tests {
     use crate::id_conversions::StageIdExt;
     use crate::message_bus::FsmMessageBus;
     use crate::metrics::instrumentation::StageInstrumentation;
-    use crate::stages::common::backpressure_activity_pulse::BackpressureActivityPulse;
     use crate::stages::common::control_strategies::{JonestownSignalStrategy, ProcessingContext};
     use crate::stages::common::handlers::{
         StatefulEmission, TypedStatefulHandler, TypedStatefulHandlerAdapter,
@@ -1216,7 +1213,6 @@ mod tests {
             pending_outputs: VecDeque::new(),
             pending_transition: None,
             pending_ack_upstream: None,
-            backpressure_pulse: BackpressureActivityPulse::new(),
             backpressure_stall: Default::default(),
             heartbeat: None,
             catch_up,
@@ -1667,7 +1663,6 @@ mod tests {
                 pending_outputs: VecDeque::new(),
                 pending_transition: None,
                 pending_ack_upstream: None,
-                backpressure_pulse: BackpressureActivityPulse::new(),
                 backpressure_stall: Default::default(),
                 heartbeat: Some(heartbeat),
                 catch_up,

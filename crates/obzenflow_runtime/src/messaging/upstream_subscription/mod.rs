@@ -108,6 +108,7 @@ pub(super) struct ReaderSlot<T: JournalEvent> {
 /// re-deriving it on the delivery side.
 pub(super) struct HeldHead<T: JournalEvent> {
     pub(super) envelope: Arc<JournalRecord<T::Payload>>,
+    pub(super) is_data: bool,
     pub(super) is_authored_eof: bool,
     pub(super) is_drain: bool,
     /// The announced generation when this head is a catch-up watermark
@@ -337,6 +338,14 @@ where
     /// blocked-by-rule stage names the input it is waiting on.
     pub fn merge_wait(&self) -> Option<&types::MergeWaitState> {
         self.last_merge_wait.as_ref()
+    }
+
+    pub(crate) fn holds_data_record(&self) -> bool {
+        self.held_heads.iter().flatten().any(|head| head.is_data)
+    }
+
+    pub(crate) fn held_record_wait(&self) -> Option<&types::MergeWaitState> {
+        self.merge_wait().filter(|_| self.holds_data_record())
     }
 
     /// Per-reader delivered transport-event counts (the canonical merge's

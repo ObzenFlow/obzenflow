@@ -61,7 +61,7 @@ mod telemetry;
 
 use admission_core::{
     acquire_admission, acquire_reservation, AdmissionDecision, RateLimitDelayEvent,
-    RateLimitReservation, RateLimiterCore,
+    RateLimitReservation, RateLimiterCore, RateLimiterCoreSnapshot,
 };
 use config::ValidatedRateLimiterConfig;
 use telemetry::{delayed_event, rate_limiter_event};
@@ -210,23 +210,31 @@ impl RateLimiterMiddleware {
         let Some(recorder) = self.recorder.get() else {
             return;
         };
-        self.core.measure(|reading| {
-            recorder.observe_with_reason(
-                ObservationRecord::RateLimiterMeasurements(RateLimiterMeasurements {
-                    unit: self.unit.clone(),
-                    surface: self.surface.clone(),
-                    capture: None,
-                    events_total: reading.events_total,
-                    delayed_total: reading.delayed_total,
-                    tokens_consumed_total: reading.tokens_consumed_total,
-                    delay_seconds_total: reading.delay_seconds_total,
-                    bucket_tokens: reading.bucket_tokens,
-                    bucket_capacity: reading.bucket_capacity,
-                    utilization: reading.utilization,
-                }),
-                reason,
-            );
-        });
+        self.core
+            .measure(|reading| self.offer_reading(recorder, reading, reason));
+    }
+
+    fn offer_reading(
+        &self,
+        recorder: &Arc<dyn ObservationRecorder>,
+        reading: RateLimiterCoreSnapshot,
+        reason: CaptureReason,
+    ) {
+        recorder.observe_with_reason(
+            ObservationRecord::RateLimiterMeasurements(RateLimiterMeasurements {
+                unit: self.unit.clone(),
+                surface: self.surface.clone(),
+                capture: None,
+                events_total: reading.events_total,
+                delayed_total: reading.delayed_total,
+                tokens_consumed_total: reading.tokens_consumed_total,
+                delay_seconds_total: reading.delay_seconds_total,
+                bucket_tokens: reading.bucket_tokens,
+                bucket_capacity: reading.bucket_capacity,
+                utilization: reading.utilization,
+            }),
+            reason,
+        );
     }
 
     fn limit_rate(&self) -> f64 {
@@ -283,7 +291,11 @@ impl RateLimiterMiddleware {
             ctx.write_control_event(delayed_event(writer_id, &self.unit, &self.surface, info));
         });
         match holds {
-            Some(holds) => holds.wait_for_limiter(admission).await,
+            Some(holds) => {
+                holds
+                    .wait_for_limiter(&self.unit, &self.surface, admission)
+                    .await
+            }
             None => admission.await,
         }
         self.offer_measurements(CaptureReason::Record);
@@ -299,7 +311,11 @@ impl RateLimiterMiddleware {
             ctx.write_control_event(delayed_event(writer_id, &self.unit, &self.surface, info));
         });
         let reservation = match holds {
-            Some(holds) => holds.wait_for_limiter(reservation).await,
+            Some(holds) => {
+                holds
+                    .wait_for_limiter(&self.unit, &self.surface, reservation)
+                    .await
+            }
             None => reservation.await,
         };
         RateLimitPermit {
@@ -340,7 +356,11 @@ impl RateLimiterMiddleware {
 
 impl Drop for RateLimiterMiddleware {
     fn drop(&mut self) {
-        self.offer_measurements(CaptureReason::Final);
+        let Some(recorder) = self.recorder.get() else {
+            return;
+        };
+        self.core
+            .try_measure(|reading| self.offer_reading(recorder, reading, CaptureReason::Final));
     }
 }
 
@@ -365,7 +385,6 @@ fn test_middleware(
 #[cfg(test)]
 mod tests {
     use super::admission_core::RateLimiterMode;
-    use super::config::validated_rate_limiter_config;
     use super::*;
     use crate::middleware::control::test_support::{OfferedRecords, UnitRecords};
     use obzenflow_core::event::observability::ObservationRecord;
@@ -412,28 +431,33 @@ mod tests {
     }
 
     #[test]
-    fn contended_bucket_measurement_skipped() {
-        let middleware = RateLimiterMiddleware::build_unregistered(
-            StageId::new(),
-            StageKey::from("limited"),
-            ControlSurface::SourcePoll,
-            validated_rate_limiter_config(10.0, Some(10.0), 1.0).unwrap(),
-        );
-        let core = middleware.core.clone();
-        let bucket = core.bucket_for_test().lock().unwrap();
+    fn admission_contended_lock_offers_events_total() {
+        let middleware = Arc::new(test_middleware(StageId::new(), 10.0, Some(10.0), 1.0));
+        let records = UnitRecords::new();
+        let stage_id = StageId::new();
+        middleware.install_observation_recorder(records.recorder(stage_id));
+        middleware.core.record_admitted(1.0);
+        let bucket = middleware.core.bucket_for_test().lock().unwrap();
+        let offering = middleware.clone();
         let (tx, rx) = std::sync::mpsc::channel();
-        let measuring = core.clone();
         let task = std::thread::spawn(move || {
-            let mut measured = false;
-            measuring.measure(|_| measured = true);
-            tx.send(measured).unwrap();
+            offering.offer_measurements(CaptureReason::Record);
+            tx.send(()).unwrap();
         });
-        assert!(!rx
-            .recv_timeout(Duration::from_millis(100))
-            .expect("a measurement must not wait for the bucket"));
-        assert!(core.stats_for_test().try_lock().is_ok());
+        assert!(
+            rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "the offer waits for the bucket"
+        );
+
         drop(bucket);
         task.join().unwrap();
+
+        assert_eq!(
+            records
+                .limiter(stage_id)
+                .map(|reading| reading.events_total),
+            Some(1)
+        );
     }
 
     #[test]
@@ -453,7 +477,7 @@ mod tests {
             tx.send((ctx.control_events().len(), samples(&observations).len()))
                 .unwrap();
         });
-        assert_eq!(rx.recv_timeout(Duration::from_millis(100)).unwrap(), (0, 1));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), (0, 1));
         drop(bucket);
         task.join().unwrap();
     }

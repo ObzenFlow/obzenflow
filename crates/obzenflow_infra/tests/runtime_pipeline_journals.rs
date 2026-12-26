@@ -77,7 +77,7 @@ async fn expired_graceful_stop_aborts_and_joins_without_a_fresh_cleanup_budget()
     pipeline::expired_graceful_stop_aborts_and_joins_without_a_fresh_cleanup_budget(journals).await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn graceful_stop_racing_source_completion_is_not_a_failure() {
     pipeline::graceful_stop_racing_source_completion_is_not_a_failure(journals).await;
 }
@@ -112,7 +112,7 @@ async fn pipeline_completed_rebuild_records_sinks_caught_up() {
     pipeline::pipeline_completed_rebuild_records_sinks_caught_up(journals).await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn failure_during_graceful_stop_aborts_by_the_graceful_deadline() {
     pipeline::failure_during_graceful_stop_aborts_by_the_graceful_deadline(journals).await;
 }
@@ -225,6 +225,14 @@ async fn breaker_state_reproduced_opening_returns_closed() {
 async fn mode_fact_committed_sets_mode_gauge() {
     metrics_backends(obzenflow_runtime::testing::metrics::mode_fact_committed_sets_mode_gauge)
         .await;
+}
+
+#[tokio::test]
+async fn snapshot_clock_past_transition_returns_state() {
+    metrics_backends(
+        obzenflow_runtime::testing::metrics::snapshot_clock_past_transition_returns_state,
+    )
+    .await;
 }
 
 #[tokio::test]

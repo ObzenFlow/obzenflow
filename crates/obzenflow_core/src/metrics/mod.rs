@@ -28,7 +28,7 @@ pub use composite::{
     BoundaryMetricsView, CompositeBoundary, CompositeBoundaryEdge, CompositeBoundarySpec,
     CompositeDurationAccumulator,
 };
-pub use control_unit::{ControlSurface, ControlUnit, ControlUnitOwner};
+pub use control_unit::{ControlSurface, ControlUnit, ControlUnitOwner, UnitActivity};
 pub use duration_buckets::DurationBuckets;
 pub use primitives::{Counter, Gauge, Histogram};
 pub use snapshot_exporter::MetricsSnapshotExporter;

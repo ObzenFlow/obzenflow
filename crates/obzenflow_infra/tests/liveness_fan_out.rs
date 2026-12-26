@@ -176,7 +176,7 @@ async fn liveness_fan_out_produces_independent_liveness_transitions() {
     let source_finish_gate = finish_gate.clone();
 
     let hook = Box::new(move |handle: &Arc<FlowHandle>| {
-        *liveness_source.lock().unwrap() = Some(handle.observations());
+        *liveness_source.lock().unwrap() = handle.liveness_snapshots();
         let stage_journals = handle
             .stage_journals()
             .into_iter()
@@ -257,11 +257,8 @@ async fn liveness_fan_out_produces_independent_liveness_transitions() {
                 });
                 if let Some([Some(fast), Some(slow)]) = readers {
                     live_readers = Some((fast, slow));
-                    if [fast, slow].iter().all(|expected_reader| {
-                        liveness.states.iter().any(|(_, reader, state)| {
-                            *reader == *expected_reader && *state == EdgeLivenessState::Recovered
-                        })
-                    }) {
+                    let healthy_again = liveness.readers_healthy_again();
+                    if healthy_again.contains(&slow) && healthy_again.contains(&fast) {
                         finish_gate.notify_one();
                     }
                 }
@@ -334,8 +331,8 @@ async fn liveness_fan_out_produces_independent_liveness_transitions() {
         "expected slow consumer to emit Suspect during 50s handler call"
     );
     assert!(
-        slow_states.contains(&EdgeLivenessState::Recovered),
-        "expected slow consumer to emit Recovered after the handler returned"
+        liveness.readers_healthy_again().contains(&slow_id),
+        "expected slow consumer to show healthy again after the handler returned"
     );
 
     assert!(
@@ -343,8 +340,8 @@ async fn liveness_fan_out_produces_independent_liveness_transitions() {
         "expected fast consumer to emit Idle during source delay gap"
     );
     assert!(
-        fast_states.contains(&EdgeLivenessState::Recovered),
-        "expected fast consumer to emit Recovered after source resumed"
+        liveness.readers_healthy_again().contains(&fast_id),
+        "expected fast consumer to show healthy again after source resumed"
     );
 
     assert!(

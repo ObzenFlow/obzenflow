@@ -11,7 +11,7 @@
 //! lifecycle/control facts.
 
 use obzenflow_core::event::payloads::execution_payload::RateLimiterMode as RecordedRateLimiterMode;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::time::Instant;
 use tracing::{info, trace};
@@ -355,19 +355,30 @@ impl RateLimiterCore {
     }
 
     pub(crate) fn measure(&self, offer: impl FnOnce(RateLimiterCoreSnapshot)) {
+        let stats = self.stats.lock().unwrap_or_else(PoisonError::into_inner);
+        let bucket = self.bucket.lock().unwrap_or_else(PoisonError::into_inner);
+        offer(Self::reading(&stats, &bucket));
+    }
+
+    pub(crate) fn try_measure(&self, offer: impl FnOnce(RateLimiterCoreSnapshot)) {
         let Ok(stats) = self.stats.try_lock() else {
             return;
         };
-        let (bucket_tokens, bucket_capacity) = match self.bucket.try_lock() {
-            Ok(bucket) => (bucket.available_at(Instant::now()), bucket.capacity),
-            Err(_) => return,
+        let Ok(bucket) = self.bucket.try_lock() else {
+            return;
         };
+        offer(Self::reading(&stats, &bucket));
+    }
+
+    fn reading(stats: &RateLimiterStats, bucket: &TokenBucket) -> RateLimiterCoreSnapshot {
+        let bucket_tokens = bucket.available_at(Instant::now());
+        let bucket_capacity = bucket.capacity;
         let utilization = if bucket_capacity > 0.0 {
             (1.0 - bucket_tokens / bucket_capacity).clamp(0.0, 1.0)
         } else {
             0.0
         };
-        offer(RateLimiterCoreSnapshot {
+        RateLimiterCoreSnapshot {
             events_total: stats.events_total,
             delayed_total: stats.delayed_total,
             tokens_consumed_total: stats.tokens_consumed_total,
@@ -375,7 +386,7 @@ impl RateLimiterCore {
             bucket_tokens,
             bucket_capacity,
             utilization,
-        });
+        }
     }
 
     /// Emit an activity pulse if the pulse window has elapsed, resetting the
@@ -598,17 +609,15 @@ mod tests {
 
     #[test]
     fn test_token_bucket_basic() {
-        let mut bucket = TokenBucket::new(10.0, 5.0, Instant::now()); // 10 capacity, 5/sec refill
+        let start = Instant::now();
+        let mut bucket = TokenBucket::new(10.0, 5.0, start);
+        assert!(bucket.try_consume(5.0, start));
+        assert!(bucket.try_consume(5.0, start));
+        assert!(!bucket.try_consume(5.0, start));
 
-        // Should start full
-        assert!(bucket.try_consume(5.0, Instant::now()));
-        assert!(bucket.try_consume(5.0, Instant::now()));
-        assert!(!bucket.try_consume(5.0, Instant::now())); // Should fail
-
-        // Wait a bit and check refill
-        std::thread::sleep(Duration::from_millis(200)); // 0.2 sec = 1 token
-        assert!(bucket.try_consume(1.0, Instant::now())); // Should succeed
-        assert!(!bucket.try_consume(1.0, Instant::now())); // Should fail again
+        let one_token_later = start + Duration::from_millis(200);
+        assert!(bucket.try_consume(1.0, one_token_later));
+        assert!(!bucket.try_consume(1.0, one_token_later));
     }
 
     #[test]

@@ -12,6 +12,7 @@ use crate::event::status::processing_status::ProcessingStatus;
 use crate::event::vector_clock::VectorClock;
 use crate::id::{CycleDepth, SccId};
 use crate::ingress::IngressContext;
+use crate::metrics::ControlSurface;
 use crate::{EventId, JournalWriterId, WriterId};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -47,6 +48,8 @@ pub struct ChainEventProvenance {
     pub cycle_scc_id: Option<SccId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effect_provenance: Option<EffectProvenance>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery_unit: Option<ControlSurface>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runtime: Option<RuntimeProvenance>,
     pub composite_activations: Vec<CompositeActivationContext>,

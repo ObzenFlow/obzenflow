@@ -103,66 +103,68 @@ impl<H: UnifiedStatefulHandler + Clone + Debug + Send + Sync + 'static> Supervis
             initial: initial_state;
 
             state StatefulState::Created {
-                on StatefulEvent::Initialize => |_state: &StatefulState<H>, _event: &StatefulEvent<H>, _ctx: &mut StatefulContext<H>| {
+                on StatefulEvent::Initialize => |state: &StatefulState<H>, event: &StatefulEvent<H>, _ctx: &mut StatefulContext<H>| {
+                    let next_state = StatefulState::Initializing;
+                    let record = StatefulAction::Host(SupervisorAction::record(state, event, &next_state));
                     Box::pin(async move {
 
                         Ok(Transition {
-                            next_state: StatefulState::Initializing,
-                            actions: vec![StatefulAction::Host(SupervisorAction::Register), StatefulAction::AllocateResources, StatefulAction::Host(SupervisorAction::Emit(StatefulEvent::InitializationCompleted))],
+                            next_state,
+                            actions: vec![StatefulAction::Host(SupervisorAction::Register), record, StatefulAction::AllocateResources, StatefulAction::Host(SupervisorAction::Emit(StatefulEvent::InitializationCompleted))],
                         })
                     })
                 };
 
                 // Fallback error handling for Created (matches original from_any behaviour)
-                on StatefulEvent::Error => |_state: &StatefulState<H>, event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
-                    let event = event.clone();
+                on StatefulEvent::Error => |state: &StatefulState<H>, event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
+                    let StatefulEvent::Error(cause) = event else { unreachable!() };
+                    let cause = cause.clone();
+                    let next_state = StatefulState::failure(cause.clone());
+                    let record = StatefulAction::Host(SupervisorAction::record(state, event, &next_state));
                     Box::pin(async move {
-                        if let StatefulEvent::Error(msg) = event {
-                            let failure_msg = msg.clone();
-                            Ok(Transition {
-                                next_state: StatefulState::failure(failure_msg),
-                                actions: vec![StatefulAction::SendFailure { message: msg },
-                                    StatefulAction::Cleanup, StatefulAction::Host(SupervisorAction::CloseMailbox), StatefulAction::Host(SupervisorAction::SettlePublications), StatefulAction::Host(SupervisorAction::Emit(StatefulEvent::TerminationSettled))],
-                            })
-                        } else {
-                            unreachable!()
-                        }
+                        Ok(Transition {
+                            next_state,
+                            actions: vec![record, StatefulAction::SendFailure { message: cause },
+                                StatefulAction::Cleanup, StatefulAction::Host(SupervisorAction::CloseMailbox), StatefulAction::Host(SupervisorAction::SettlePublications), StatefulAction::Host(SupervisorAction::Emit(StatefulEvent::TerminationSettled))],
+                        })
                     })
                 };
             }
 
             state StatefulState::Initialized {
-                on StatefulEvent::Ready => |_state: &StatefulState<H>, _event: &StatefulEvent<H>, _ctx: &mut StatefulContext<H>| {
+                on StatefulEvent::Ready => |state: &StatefulState<H>, event: &StatefulEvent<H>, _ctx: &mut StatefulContext<H>| {
+                    let next_state = StatefulState::Starting;
+                    let record = StatefulAction::Host(SupervisorAction::record(state, event, &next_state));
                     Box::pin(async move {
 
                         Ok(Transition {
-                            next_state: StatefulState::Starting,
-                            actions: vec![StatefulAction::PublishRunning, StatefulAction::Host(SupervisorAction::Emit(StatefulEvent::ActivationCompleted))],
+                            next_state,
+                            actions: vec![record, StatefulAction::PublishRunning, StatefulAction::Host(SupervisorAction::Emit(StatefulEvent::ActivationCompleted))],
                         })
                     })
                 };
 
                 // Fallback error handling for Initialized (matches original from_any behaviour)
-                on StatefulEvent::Error => |_state: &StatefulState<H>, event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
-                    let event = event.clone();
+                on StatefulEvent::Error => |state: &StatefulState<H>, event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
+                    let StatefulEvent::Error(cause) = event else { unreachable!() };
+                    let cause = cause.clone();
+                    let next_state = StatefulState::failure(cause.clone());
+                    let record = StatefulAction::Host(SupervisorAction::record(state, event, &next_state));
                     Box::pin(async move {
-                        if let StatefulEvent::Error(msg) = event {
-                            let failure_msg = msg.clone();
-                            Ok(Transition {
-                                next_state: StatefulState::failure(failure_msg),
-                                actions: vec![StatefulAction::SendFailure { message: msg },
-                                    StatefulAction::Cleanup, StatefulAction::Host(SupervisorAction::CloseMailbox), StatefulAction::Host(SupervisorAction::SettlePublications), StatefulAction::Host(SupervisorAction::Emit(StatefulEvent::TerminationSettled))],
-                            })
-                        } else {
-                            unreachable!()
-                        }
+                        Ok(Transition {
+                            next_state,
+                            actions: vec![record, StatefulAction::SendFailure { message: cause },
+                                StatefulAction::Cleanup, StatefulAction::Host(SupervisorAction::CloseMailbox), StatefulAction::Host(SupervisorAction::SettlePublications), StatefulAction::Host(SupervisorAction::Emit(StatefulEvent::TerminationSettled))],
+                        })
                     })
                 };
             }
 
             state StatefulState::Accumulating {
-                on StatefulEvent::RecordingEnded => |_state: &StatefulState<H>, _event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: StatefulState::Holding, actions: vec![StatefulAction::TruncateEnd, StatefulAction::ForwardEOF, StatefulAction::ReleaseInputs, StatefulAction::Host(SupervisorAction::Emit(StatefulEvent::HoldSettled))] }) })
+                on StatefulEvent::RecordingEnded => |state: &StatefulState<H>, event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
+                    let next_state = StatefulState::Holding;
+                    let record = StatefulAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record, StatefulAction::TruncateEnd, StatefulAction::ForwardEOF, StatefulAction::ReleaseInputs, StatefulAction::Host(SupervisorAction::Emit(StatefulEvent::HoldSettled))] }) })
                 };
                 on StatefulEvent::Ready => |_state: &StatefulState<H>, _event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
                     Box::pin(async move {
@@ -173,61 +175,66 @@ impl<H: UnifiedStatefulHandler + Clone + Debug + Send + Sync + 'static> Supervis
                     })
                 };
 
-                on StatefulEvent::ShouldEmit => |_state: &StatefulState<H>, _event: &StatefulEvent<H>, _ctx: &mut StatefulContext<H>| {
+                on StatefulEvent::ShouldEmit => |state: &StatefulState<H>, event: &StatefulEvent<H>, _ctx: &mut StatefulContext<H>| {
+                    let next_state = StatefulState::Emitting;
+                    let record = StatefulAction::Host(SupervisorAction::record(state, event, &next_state));
                     Box::pin(async move {
 
                         Ok(Transition {
-                            next_state: StatefulState::Emitting,
-                            actions: vec![],
+                            next_state,
+                            actions: vec![record],
                         })
                     })
                 };
 
-                on StatefulEvent::ReceivedEOF => |_state: &StatefulState<H>, _event: &StatefulEvent<H>, _ctx: &mut StatefulContext<H>| {
+                on StatefulEvent::ReceivedEOF => |state: &StatefulState<H>, event: &StatefulEvent<H>, _ctx: &mut StatefulContext<H>| {
+                    let next_state = StatefulState::Draining;
+                    let record = StatefulAction::Host(SupervisorAction::record(state, event, &next_state));
                     Box::pin(async move {
 
                         Ok(Transition {
-                            next_state: StatefulState::Draining,
-                            actions: vec![],
+                            next_state,
+                            actions: vec![record],
                         })
                     })
                 };
 
-                on StatefulEvent::BeginDrain => |_state: &StatefulState<H>, _event: &StatefulEvent<H>, ctx: &mut StatefulContext<H>| {
+                on StatefulEvent::BeginDrain => |state: &StatefulState<H>, event: &StatefulEvent<H>, ctx: &mut StatefulContext<H>| {
+                    let next_state = StatefulState::Draining;
+                    let record = StatefulAction::Host(SupervisorAction::record(state, event, &next_state));
                     Box::pin(async move {
                         ctx.drain_requested_by_handle = true;
 
                         Ok(Transition {
-                            next_state: StatefulState::Draining,
-                            actions: vec![],
+                            next_state,
+                            actions: vec![record],
                         })
                     })
                 };
 
-                on StatefulEvent::Error => |_state: &StatefulState<H>, event: &StatefulEvent<H>, ctx: &mut StatefulContext<H>| {
-                    let event = event.clone();
+                on StatefulEvent::Error => |state: &StatefulState<H>, event: &StatefulEvent<H>, ctx: &mut StatefulContext<H>| {
+                    let StatefulEvent::Error(cause) = event else { unreachable!() };
+                    let cause = cause.clone();
+                    let next_state = StatefulState::failure(cause.clone());
+                    let record = StatefulAction::Host(SupervisorAction::record(state, event, &next_state));
                     Box::pin(async move {
-                        if let StatefulEvent::Error(msg) = event {
-
-                            ctx.instrumentation
-                                .failures_total
-                                .fetch_add(1, Ordering::Relaxed);
-                            let failure_msg = msg.clone();
-                            Ok(Transition {
-                                next_state: StatefulState::failure(failure_msg),
-                                actions: vec![StatefulAction::SendFailure { message: msg },
-                                    StatefulAction::Cleanup, StatefulAction::Host(SupervisorAction::CloseMailbox), StatefulAction::Host(SupervisorAction::SettlePublications), StatefulAction::Host(SupervisorAction::Emit(StatefulEvent::TerminationSettled))],
-                            })
-                        } else {
-                            unreachable!()
-                        }
+                        ctx.instrumentation
+                            .failures_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        Ok(Transition {
+                            next_state,
+                            actions: vec![record, StatefulAction::SendFailure { message: cause },
+                                StatefulAction::Cleanup, StatefulAction::Host(SupervisorAction::CloseMailbox), StatefulAction::Host(SupervisorAction::SettlePublications), StatefulAction::Host(SupervisorAction::Emit(StatefulEvent::TerminationSettled))],
+                        })
                     })
                 };
             }
 
             state StatefulState::Emitting {
-                on StatefulEvent::RecordingEnded => |_state: &StatefulState<H>, _event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: StatefulState::Holding, actions: vec![StatefulAction::TruncateEnd, StatefulAction::ForwardEOF, StatefulAction::ReleaseInputs, StatefulAction::Host(SupervisorAction::Emit(StatefulEvent::HoldSettled))] }) })
+                on StatefulEvent::RecordingEnded => |state: &StatefulState<H>, event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
+                    let next_state = StatefulState::Holding;
+                    let record = StatefulAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record, StatefulAction::TruncateEnd, StatefulAction::ForwardEOF, StatefulAction::ReleaseInputs, StatefulAction::Host(SupervisorAction::Emit(StatefulEvent::HoldSettled))] }) })
                 };
                 on StatefulEvent::Ready => |_state: &StatefulState<H>, _event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
                     Box::pin(async move {
@@ -238,58 +245,66 @@ impl<H: UnifiedStatefulHandler + Clone + Debug + Send + Sync + 'static> Supervis
                     })
                 };
 
-                on StatefulEvent::EmitComplete => |_state: &StatefulState<H>, _event: &StatefulEvent<H>, _ctx: &mut StatefulContext<H>| {
+                on StatefulEvent::EmitComplete => |state: &StatefulState<H>, event: &StatefulEvent<H>, _ctx: &mut StatefulContext<H>| {
+                    let next_state = StatefulState::Accumulating;
+                    let record = StatefulAction::Host(SupervisorAction::record(state, event, &next_state));
                     Box::pin(async move {
 
                         Ok(Transition {
-                            next_state: StatefulState::Accumulating,
-                            actions: vec![],
+                            next_state,
+                            actions: vec![record],
                         })
                     })
                 };
 
-                on StatefulEvent::BeginDrain => |_state: &StatefulState<H>, _event: &StatefulEvent<H>, ctx: &mut StatefulContext<H>| {
+                on StatefulEvent::BeginDrain => |state: &StatefulState<H>, event: &StatefulEvent<H>, ctx: &mut StatefulContext<H>| {
+                    let next_state = StatefulState::EmittingDuringDrain;
+                    let record = StatefulAction::Host(SupervisorAction::record(state, event, &next_state));
                     Box::pin(async move {
                         ctx.drain_requested_by_handle = true;
 
                         Ok(Transition {
-                            next_state: StatefulState::EmittingDuringDrain,
-                            actions: vec![],
+                            next_state,
+                            actions: vec![record],
                         })
                     })
                 };
 
                 // Fallback error handling for Emitting (matches original from_any behaviour)
-                on StatefulEvent::Error => |_state: &StatefulState<H>, event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
-                    let event = event.clone();
+                on StatefulEvent::Error => |state: &StatefulState<H>, event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
+                    let StatefulEvent::Error(cause) = event else { unreachable!() };
+                    let cause = cause.clone();
+                    let next_state = StatefulState::failure(cause.clone());
+                    let record = StatefulAction::Host(SupervisorAction::record(state, event, &next_state));
                     Box::pin(async move {
-                        if let StatefulEvent::Error(msg) = event {
-                            let failure_msg = msg.clone();
-                            Ok(Transition {
-                                next_state: StatefulState::failure(failure_msg),
-                                actions: vec![StatefulAction::SendFailure { message: msg },
-                                    StatefulAction::Cleanup, StatefulAction::Host(SupervisorAction::CloseMailbox), StatefulAction::Host(SupervisorAction::SettlePublications), StatefulAction::Host(SupervisorAction::Emit(StatefulEvent::TerminationSettled))],
-                            })
-                        } else {
-                            unreachable!()
-                        }
+                        Ok(Transition {
+                            next_state,
+                            actions: vec![record, StatefulAction::SendFailure { message: cause },
+                                StatefulAction::Cleanup, StatefulAction::Host(SupervisorAction::CloseMailbox), StatefulAction::Host(SupervisorAction::SettlePublications), StatefulAction::Host(SupervisorAction::Emit(StatefulEvent::TerminationSettled))],
+                        })
                     })
                 };
             }
 
             state StatefulState::EmittingDuringDrain {
-                on StatefulEvent::RecordingEnded => |_state: &StatefulState<H>, _event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: StatefulState::Holding, actions: vec![StatefulAction::TruncateEnd, StatefulAction::ForwardEOF, StatefulAction::ReleaseInputs, StatefulAction::Host(SupervisorAction::Emit(StatefulEvent::HoldSettled))] }) })
+                on StatefulEvent::RecordingEnded => |state: &StatefulState<H>, event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
+                    let next_state = StatefulState::Holding;
+                    let record = StatefulAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record, StatefulAction::TruncateEnd, StatefulAction::ForwardEOF, StatefulAction::ReleaseInputs, StatefulAction::Host(SupervisorAction::Emit(StatefulEvent::HoldSettled))] }) })
                 };
-                on StatefulEvent::EmitComplete => |_state: &StatefulState<H>, _event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: StatefulState::Draining, actions: vec![] }) })
+                on StatefulEvent::EmitComplete => |state: &StatefulState<H>, event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
+                    let next_state = StatefulState::Draining;
+                    let record = StatefulAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record] }) })
                 };
-                on StatefulEvent::Error => |_state: &StatefulState<H>, event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
+                on StatefulEvent::Error => |state: &StatefulState<H>, event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
                     let StatefulEvent::Error(cause) = event else { unreachable!() };
                     let cause = cause.clone();
+                    let next_state = StatefulState::failure(cause.clone());
+                    let record = StatefulAction::Host(SupervisorAction::record(state, event, &next_state));
                     Box::pin(async move { Ok(Transition {
-                        next_state: StatefulState::failure(cause.clone()),
-                        actions: vec![StatefulAction::SendFailure { message: cause }, StatefulAction::Cleanup,
+                        next_state,
+                        actions: vec![record, StatefulAction::SendFailure { message: cause }, StatefulAction::Cleanup,
                             StatefulAction::Host(SupervisorAction::CloseMailbox), StatefulAction::Host(SupervisorAction::SettlePublications),
                             StatefulAction::Host(SupervisorAction::Emit(StatefulEvent::TerminationSettled))],
                     }) })
@@ -297,21 +312,27 @@ impl<H: UnifiedStatefulHandler + Clone + Debug + Send + Sync + 'static> Supervis
             }
 
             state StatefulState::Draining {
-                on StatefulEvent::RecordingEnded => |_state: &StatefulState<H>, _event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: StatefulState::Holding, actions: vec![StatefulAction::TruncateEnd, StatefulAction::ForwardEOF, StatefulAction::ReleaseInputs, StatefulAction::Host(SupervisorAction::Emit(StatefulEvent::HoldSettled))] }) })
+                on StatefulEvent::RecordingEnded => |state: &StatefulState<H>, event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
+                    let next_state = StatefulState::Holding;
+                    let record = StatefulAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record, StatefulAction::TruncateEnd, StatefulAction::ForwardEOF, StatefulAction::ReleaseInputs, StatefulAction::Host(SupervisorAction::Emit(StatefulEvent::HoldSettled))] }) })
                 };
-                on StatefulEvent::ShouldEmit => |_state: &StatefulState<H>, _event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: StatefulState::EmittingDuringDrain, actions: vec![] }) })
+                on StatefulEvent::ShouldEmit => |state: &StatefulState<H>, event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
+                    let next_state = StatefulState::EmittingDuringDrain;
+                    let record = StatefulAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record] }) })
                 };
                 on StatefulEvent::ReceivedEOF => |_state: &StatefulState<H>, _event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
                     Box::pin(async move { Ok(Transition { next_state: StatefulState::Draining, actions: vec![] }) })
                 };
-                on StatefulEvent::DrainInputsCompleted => |_state: &StatefulState<H>, _event: &StatefulEvent<H>, ctx: &mut StatefulContext<H>| {
+                on StatefulEvent::DrainInputsCompleted => |state: &StatefulState<H>, event: &StatefulEvent<H>, ctx: &mut StatefulContext<H>| {
+                    let next_state = StatefulState::ValidatingTerminal;
+                    let record = StatefulAction::Host(SupervisorAction::record(state, event, &next_state));
                     Box::pin(async move {
 
                         Ok(Transition {
-                            next_state: StatefulState::ValidatingTerminal,
-                            actions: vec![StatefulAction::ValidateTerminal { drain_requested: ctx.drain_requested_by_handle }],
+                            next_state,
+                            actions: vec![record, StatefulAction::ValidateTerminal { drain_requested: ctx.drain_requested_by_handle }],
                         })
                     })
                 };
@@ -325,23 +346,20 @@ impl<H: UnifiedStatefulHandler + Clone + Debug + Send + Sync + 'static> Supervis
                     })
                 };
 
-                on StatefulEvent::Error => |_state: &StatefulState<H>, event: &StatefulEvent<H>, ctx: &mut StatefulContext<H>| {
-                    let event = event.clone();
+                on StatefulEvent::Error => |state: &StatefulState<H>, event: &StatefulEvent<H>, ctx: &mut StatefulContext<H>| {
+                    let StatefulEvent::Error(cause) = event else { unreachable!() };
+                    let cause = cause.clone();
+                    let next_state = StatefulState::failure(cause.clone());
+                    let record = StatefulAction::Host(SupervisorAction::record(state, event, &next_state));
                     Box::pin(async move {
-                        if let StatefulEvent::Error(msg) = event {
-
-                            ctx.instrumentation
-                                .failures_total
-                                .fetch_add(1, Ordering::Relaxed);
-                            let failure_msg = msg.clone();
-                            Ok(Transition {
-                                next_state: StatefulState::failure(failure_msg),
-                                actions: vec![StatefulAction::SendFailure { message: msg },
-                                    StatefulAction::Cleanup, StatefulAction::Host(SupervisorAction::CloseMailbox), StatefulAction::Host(SupervisorAction::SettlePublications), StatefulAction::Host(SupervisorAction::Emit(StatefulEvent::TerminationSettled))],
-                            })
-                        } else {
-                            unreachable!()
-                        }
+                        ctx.instrumentation
+                            .failures_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        Ok(Transition {
+                            next_state,
+                            actions: vec![record, StatefulAction::SendFailure { message: cause },
+                                StatefulAction::Cleanup, StatefulAction::Host(SupervisorAction::CloseMailbox), StatefulAction::Host(SupervisorAction::SettlePublications), StatefulAction::Host(SupervisorAction::Emit(StatefulEvent::TerminationSettled))],
+                        })
                     })
                 };
             }
@@ -350,15 +368,19 @@ impl<H: UnifiedStatefulHandler + Clone + Debug + Send + Sync + 'static> Supervis
             state StatefulState::Drained {}
 
             state StatefulState::Holding {
-                on StatefulEvent::HoldSettled => |_state: &StatefulState<H>, _event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: StatefulState::Held, actions: vec![] }) })
+                on StatefulEvent::HoldSettled => |state: &StatefulState<H>, event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
+                    let next_state = StatefulState::Held;
+                    let record = StatefulAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record] }) })
                 };
-                on StatefulEvent::Error => |_state: &StatefulState<H>, event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
+                on StatefulEvent::Error => |state: &StatefulState<H>, event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
                     let StatefulEvent::Error(cause) = event else { unreachable!() };
                     let cause = cause.clone();
+                    let next_state = StatefulState::failure(cause.clone());
+                    let record = StatefulAction::Host(SupervisorAction::record(state, event, &next_state));
                     Box::pin(async move { Ok(Transition {
-                        next_state: StatefulState::failure(cause.clone()),
-                        actions: vec![StatefulAction::SendFailure { message: cause }, StatefulAction::Cleanup,
+                        next_state,
+                        actions: vec![record, StatefulAction::SendFailure { message: cause }, StatefulAction::Cleanup,
                             StatefulAction::Host(SupervisorAction::CloseMailbox), StatefulAction::Host(SupervisorAction::SettlePublications),
                             StatefulAction::Host(SupervisorAction::Emit(StatefulEvent::TerminationSettled))],
                     }) })
@@ -366,12 +388,14 @@ impl<H: UnifiedStatefulHandler + Clone + Debug + Send + Sync + 'static> Supervis
             }
 
             state StatefulState::Held {
-                on StatefulEvent::Error => |_state: &StatefulState<H>, event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
+                on StatefulEvent::Error => |state: &StatefulState<H>, event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
                     let StatefulEvent::Error(cause) = event else { unreachable!() };
                     let cause = cause.clone();
+                    let next_state = StatefulState::failure(cause.clone());
+                    let record = StatefulAction::Host(SupervisorAction::record(state, event, &next_state));
                     Box::pin(async move { Ok(Transition {
-                        next_state: StatefulState::failure(cause.clone()),
-                        actions: vec![StatefulAction::SendFailure { message: cause }, StatefulAction::Cleanup,
+                        next_state,
+                        actions: vec![record, StatefulAction::SendFailure { message: cause }, StatefulAction::Cleanup,
                             StatefulAction::Host(SupervisorAction::CloseMailbox), StatefulAction::Host(SupervisorAction::SettlePublications),
                             StatefulAction::Host(SupervisorAction::Emit(StatefulEvent::TerminationSettled))],
                     }) })
@@ -382,60 +406,78 @@ impl<H: UnifiedStatefulHandler + Clone + Debug + Send + Sync + 'static> Supervis
             state StatefulState::Failed {}
 
             state StatefulState::Initializing {
-                on StatefulEvent::InitializationCompleted => |_state: &StatefulState<H>, _event: &StatefulEvent<H>, _ctx: &mut StatefulContext<H>| {
+                on StatefulEvent::InitializationCompleted => |state: &StatefulState<H>, event: &StatefulEvent<H>, _ctx: &mut StatefulContext<H>| {
                     let next_state = StatefulState::Initialized;
-                    Box::pin(async move { Ok(Transition { next_state, actions: vec![] }) })
+                    let record = StatefulAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record] }) })
                 };
-                on StatefulEvent::Error => |_state: &StatefulState<H>, event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
+                on StatefulEvent::Error => |state: &StatefulState<H>, event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
                     let StatefulEvent::Error(cause) = event else { unreachable!() };
                     let cause = cause.clone();
-                    Box::pin(async move { Ok(Transition { next_state: StatefulState::failure(cause.clone()), actions: vec![StatefulAction::SendFailure { message: cause }, StatefulAction::Cleanup, StatefulAction::Host(SupervisorAction::CloseMailbox), StatefulAction::Host(SupervisorAction::SettlePublications), StatefulAction::Host(SupervisorAction::Emit(StatefulEvent::TerminationSettled))] }) })
+                    let next_state = StatefulState::failure(cause.clone());
+                    let record = StatefulAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record, StatefulAction::SendFailure { message: cause }, StatefulAction::Cleanup, StatefulAction::Host(SupervisorAction::CloseMailbox), StatefulAction::Host(SupervisorAction::SettlePublications), StatefulAction::Host(SupervisorAction::Emit(StatefulEvent::TerminationSettled))] }) })
                 };
             }
 
             state StatefulState::Starting {
-                on StatefulEvent::ActivationCompleted => |_state: &StatefulState<H>, _event: &StatefulEvent<H>, _ctx: &mut StatefulContext<H>| {
+                on StatefulEvent::ActivationCompleted => |state: &StatefulState<H>, event: &StatefulEvent<H>, _ctx: &mut StatefulContext<H>| {
                     let next_state = StatefulState::Accumulating;
-                    Box::pin(async move { Ok(Transition { next_state, actions: vec![] }) })
+                    let record = StatefulAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record] }) })
                 };
-                on StatefulEvent::Error => |_state: &StatefulState<H>, event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
+                on StatefulEvent::Error => |state: &StatefulState<H>, event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
                     let StatefulEvent::Error(cause) = event else { unreachable!() };
                     let cause = cause.clone();
-                    Box::pin(async move { Ok(Transition { next_state: StatefulState::failure(cause.clone()), actions: vec![StatefulAction::SendFailure { message: cause }, StatefulAction::Cleanup, StatefulAction::Host(SupervisorAction::CloseMailbox), StatefulAction::Host(SupervisorAction::SettlePublications), StatefulAction::Host(SupervisorAction::Emit(StatefulEvent::TerminationSettled))] }) })
+                    let next_state = StatefulState::failure(cause.clone());
+                    let record = StatefulAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record, StatefulAction::SendFailure { message: cause }, StatefulAction::Cleanup, StatefulAction::Host(SupervisorAction::CloseMailbox), StatefulAction::Host(SupervisorAction::SettlePublications), StatefulAction::Host(SupervisorAction::Emit(StatefulEvent::TerminationSettled))] }) })
                 };
             }
 
             state StatefulState::ValidatingTerminal {
-                on StatefulEvent::TerminalValidated => |_state: &StatefulState<H>, _event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: StatefulState::ForwardingTerminal, actions: vec![StatefulAction::ForwardTerminal] }) })
+                on StatefulEvent::TerminalValidated => |state: &StatefulState<H>, event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
+                    let next_state = StatefulState::ForwardingTerminal;
+                    let record = StatefulAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record, StatefulAction::ForwardTerminal] }) })
                 };
-                on StatefulEvent::Error => |_state: &StatefulState<H>, event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
+                on StatefulEvent::Error => |state: &StatefulState<H>, event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
                     let StatefulEvent::Error(cause) = event else { unreachable!() };
                     let cause = cause.clone();
-                    Box::pin(async move { Ok(Transition { next_state: StatefulState::failure(cause.clone()), actions: vec![StatefulAction::SendFailure { message: cause }, StatefulAction::Cleanup, StatefulAction::Host(SupervisorAction::CloseMailbox), StatefulAction::Host(SupervisorAction::SettlePublications), StatefulAction::Host(SupervisorAction::Emit(StatefulEvent::TerminationSettled))] }) })
+                    let next_state = StatefulState::failure(cause.clone());
+                    let record = StatefulAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record, StatefulAction::SendFailure { message: cause }, StatefulAction::Cleanup, StatefulAction::Host(SupervisorAction::CloseMailbox), StatefulAction::Host(SupervisorAction::SettlePublications), StatefulAction::Host(SupervisorAction::Emit(StatefulEvent::TerminationSettled))] }) })
                 };
             }
 
             state StatefulState::ForwardingTerminal {
-                on StatefulEvent::TerminalForwarded => |_: &StatefulState<H>, _: &StatefulEvent<H>, ctx: &mut StatefulContext<H>| {
+                on StatefulEvent::TerminalForwarded => |state: &StatefulState<H>, event: &StatefulEvent<H>, ctx: &mut StatefulContext<H>| {
                     let drain_requested = ctx.drain_requested_by_handle;
-                    Box::pin(async move { Ok(Transition { next_state: StatefulState::ProducingFinalOutput, actions: vec![StatefulAction::ProduceFinalOutput { drain_requested }] }) })
+                    let next_state = StatefulState::ProducingFinalOutput;
+                    let record = StatefulAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record, StatefulAction::ProduceFinalOutput { drain_requested }] }) })
                 };
-                on StatefulEvent::Error => |_state: &StatefulState<H>, event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
+                on StatefulEvent::Error => |state: &StatefulState<H>, event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
                     let StatefulEvent::Error(cause) = event else { unreachable!() };
                     let cause = cause.clone();
-                    Box::pin(async move { Ok(Transition { next_state: StatefulState::failure(cause.clone()), actions: vec![StatefulAction::SendFailure { message: cause }, StatefulAction::Cleanup, StatefulAction::Host(SupervisorAction::CloseMailbox), StatefulAction::Host(SupervisorAction::SettlePublications), StatefulAction::Host(SupervisorAction::Emit(StatefulEvent::TerminationSettled))] }) })
+                    let next_state = StatefulState::failure(cause.clone());
+                    let record = StatefulAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record, StatefulAction::SendFailure { message: cause }, StatefulAction::Cleanup, StatefulAction::Host(SupervisorAction::CloseMailbox), StatefulAction::Host(SupervisorAction::SettlePublications), StatefulAction::Host(SupervisorAction::Emit(StatefulEvent::TerminationSettled))] }) })
                 };
             }
 
             state StatefulState::ProducingFinalOutput {
-                on StatefulEvent::FinalOutputsPrepared => |_state: &StatefulState<H>, _event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: StatefulState::DrainingFinalOutput, actions: vec![StatefulAction::DrainFinalOutput] }) })
+                on StatefulEvent::FinalOutputsPrepared => |state: &StatefulState<H>, event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
+                    let next_state = StatefulState::DrainingFinalOutput;
+                    let record = StatefulAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record, StatefulAction::DrainFinalOutput] }) })
                 };
-                on StatefulEvent::Error => |_state: &StatefulState<H>, event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
+                on StatefulEvent::Error => |state: &StatefulState<H>, event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
                     let StatefulEvent::Error(cause) = event else { unreachable!() };
                     let cause = cause.clone();
-                    Box::pin(async move { Ok(Transition { next_state: StatefulState::failure(cause.clone()), actions: vec![StatefulAction::SendFailure { message: cause }, StatefulAction::Cleanup, StatefulAction::Host(SupervisorAction::CloseMailbox), StatefulAction::Host(SupervisorAction::SettlePublications), StatefulAction::Host(SupervisorAction::Emit(StatefulEvent::TerminationSettled))] }) })
+                    let next_state = StatefulState::failure(cause.clone());
+                    let record = StatefulAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record, StatefulAction::SendFailure { message: cause }, StatefulAction::Cleanup, StatefulAction::Host(SupervisorAction::CloseMailbox), StatefulAction::Host(SupervisorAction::SettlePublications), StatefulAction::Host(SupervisorAction::Emit(StatefulEvent::TerminationSettled))] }) })
                 };
             }
 
@@ -443,13 +485,17 @@ impl<H: UnifiedStatefulHandler + Clone + Debug + Send + Sync + 'static> Supervis
                 on StatefulEvent::FinalOutputPending => |_state: &StatefulState<H>, _event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
                     Box::pin(async move { Ok(Transition { next_state: StatefulState::DrainingFinalOutput, actions: vec![StatefulAction::DrainFinalOutput] }) })
                 };
-                on StatefulEvent::DrainComplete => |_state: &StatefulState<H>, _event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: StatefulState::Finalizing, actions: vec![StatefulAction::ForwardEOF, StatefulAction::SendCompletion, StatefulAction::Cleanup, StatefulAction::Host(SupervisorAction::CloseMailbox), StatefulAction::Host(SupervisorAction::SettlePublications), StatefulAction::Host(SupervisorAction::Emit(StatefulEvent::FinalizationCompleted))] }) })
+                on StatefulEvent::DrainComplete => |state: &StatefulState<H>, event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
+                    let next_state = StatefulState::Finalizing;
+                    let record = StatefulAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record, StatefulAction::ForwardEOF, StatefulAction::SendCompletion, StatefulAction::Cleanup, StatefulAction::Host(SupervisorAction::CloseMailbox), StatefulAction::Host(SupervisorAction::SettlePublications), StatefulAction::Host(SupervisorAction::Emit(StatefulEvent::FinalizationCompleted))] }) })
                 };
-                on StatefulEvent::Error => |_state: &StatefulState<H>, event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
+                on StatefulEvent::Error => |state: &StatefulState<H>, event: &StatefulEvent<H>, __ctx: &mut StatefulContext<H>| {
                     let StatefulEvent::Error(cause) = event else { unreachable!() };
                     let cause = cause.clone();
-                    Box::pin(async move { Ok(Transition { next_state: StatefulState::failure(cause.clone()), actions: vec![StatefulAction::SendFailure { message: cause }, StatefulAction::Cleanup, StatefulAction::Host(SupervisorAction::CloseMailbox), StatefulAction::Host(SupervisorAction::SettlePublications), StatefulAction::Host(SupervisorAction::Emit(StatefulEvent::TerminationSettled))] }) })
+                    let next_state = StatefulState::failure(cause.clone());
+                    let record = StatefulAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record, StatefulAction::SendFailure { message: cause }, StatefulAction::Cleanup, StatefulAction::Host(SupervisorAction::CloseMailbox), StatefulAction::Host(SupervisorAction::SettlePublications), StatefulAction::Host(SupervisorAction::Emit(StatefulEvent::TerminationSettled))] }) })
                 };
             }
 
@@ -549,6 +595,36 @@ impl<H: UnifiedStatefulHandler + Clone + Debug + Send + Sync + 'static> Supervis
                 StageType::Stateful,
             ),
             descriptor,
+        )
+    }
+
+    fn transition_record(
+        &self,
+        context: &Self::Context,
+        transition: obzenflow_core::event::payloads::supervisor_transition::SupervisorTransitionFact,
+    ) -> base::TransitionRecord {
+        let Some(resources) = context.resources.as_ref() else {
+            return Box::pin(async {
+                Err(std::io::Error::other(
+                    "transition record resources belong to a pending operation",
+                )
+                .into())
+            });
+        };
+        base::record_stage_transition(
+            resources.data_journal.clone(),
+            make_flow_context(
+                &resources.flow_name,
+                &resources.flow_id.to_string(),
+                &resources.stage_name,
+                resources.stage_id,
+                StageType::Stateful,
+            ),
+            transition,
+            context.instrumentation.journal_capture(
+                None,
+                vec![crate::metrics::instrumentation::CaptureProjection::report()],
+            ),
         )
     }
 
@@ -886,11 +962,133 @@ mod tests {
             let mut machine = supervisor.build_state_machine(StatefulState::Accumulating);
             for event in events {
                 let actions = machine.handle(event, &mut context).await.unwrap();
-                assert!(actions.is_empty(), "commands cannot restart accepted work");
+                assert!(
+                    actions.iter().all(|action| matches!(
+                        action,
+                        StatefulAction::Host(SupervisorAction::RecordTransition(_))
+                    )),
+                    "commands cannot restart accepted work"
+                );
             }
             assert_eq!(machine.state(), &StatefulState::Draining);
             assert!(context.drain_requested_by_handle);
         }
+    }
+
+    #[tokio::test]
+    async fn stateful_transitions_write_ordered_facts() {
+        use crate::stages::common::stage_handle::FORCE_SHUTDOWN_MESSAGE;
+        use obzenflow_core::event::payloads::supervisor_transition::{
+            SupervisorEventName as V, SupervisorStateName as N,
+        };
+        use std::sync::Arc;
+        use StatefulEvent as E;
+        use StatefulState as S;
+        let supervisor = StatefulSupervisor::<NoopStateful> {
+            name: "transitions".into(),
+            stage_id: StageId::new(),
+            subscription: None,
+            _marker: PhantomData,
+        };
+        let mut context = StatefulContext {
+            resources: None,
+            instrumentation: Arc::new(crate::metrics::instrumentation::StageInstrumentation::new()),
+            drain_requested_by_handle: false,
+        };
+        let mut facts = Vec::new();
+        for (initial, events) in [
+            (
+                S::Created,
+                vec![
+                    E::Initialize,
+                    E::InitializationCompleted,
+                    E::Ready,
+                    E::ActivationCompleted,
+                    E::Ready,
+                    E::ShouldEmit,
+                    E::Ready,
+                    E::EmitComplete,
+                    E::BeginDrain,
+                    E::ShouldEmit,
+                    E::EmitComplete,
+                    E::ReceivedEOF,
+                    E::BeginDrain,
+                    E::DrainInputsCompleted,
+                    E::TerminalValidated,
+                    E::TerminalForwarded,
+                    E::FinalOutputsPrepared,
+                    E::FinalOutputPending,
+                    E::DrainComplete,
+                    E::FinalizationCompleted,
+                ],
+            ),
+            (
+                S::Accumulating,
+                vec![
+                    E::RecordingEnded,
+                    E::HoldSettled,
+                    E::Error("held".into()),
+                    E::TerminationSettled,
+                ],
+            ),
+            (
+                S::Emitting,
+                vec![
+                    E::BeginDrain,
+                    E::Error(FORCE_SHUTDOWN_MESSAGE.into()),
+                    E::Error(FORCE_SHUTDOWN_MESSAGE.into()),
+                    E::TerminationSettled,
+                ],
+            ),
+        ] {
+            let mut machine = supervisor.build_state_machine(initial);
+            for event in events {
+                let actions = machine.handle(event, &mut context).await.unwrap();
+                let recorded = SupervisorAction::recorded_first(actions.into_iter().map(
+                    |action| match action {
+                        StatefulAction::Host(host) => Some(host),
+                        _ => None,
+                    },
+                ));
+                facts.extend(recorded.map(|fact| (fact.from_state, fact.event, fact.to_state)));
+            }
+        }
+        assert_eq!(
+            facts,
+            [
+                (N::Created, V::Initialize, N::Initializing),
+                (N::Initializing, V::InitializationCompleted, N::Initialized),
+                (N::Initialized, V::Ready, N::Starting),
+                (N::Starting, V::ActivationCompleted, N::Accumulating),
+                (N::Accumulating, V::ShouldEmit, N::Emitting),
+                (N::Emitting, V::EmitComplete, N::Accumulating),
+                (N::Accumulating, V::BeginDrain, N::Draining),
+                (N::Draining, V::ShouldEmit, N::EmittingDuringDrain),
+                (N::EmittingDuringDrain, V::EmitComplete, N::Draining),
+                (N::Draining, V::DrainInputsCompleted, N::ValidatingTerminal),
+                (
+                    N::ValidatingTerminal,
+                    V::TerminalValidated,
+                    N::ForwardingTerminal
+                ),
+                (
+                    N::ForwardingTerminal,
+                    V::TerminalForwarded,
+                    N::ProducingFinalOutput
+                ),
+                (
+                    N::ProducingFinalOutput,
+                    V::FinalOutputsPrepared,
+                    N::DrainingFinalOutput
+                ),
+                (N::DrainingFinalOutput, V::DrainComplete, N::Finalizing),
+                (N::Accumulating, V::RecordingEnded, N::Holding),
+                (N::Holding, V::HoldSettled, N::Held),
+                (N::Held, V::Error, N::Failing),
+                (N::Emitting, V::BeginDrain, N::EmittingDuringDrain),
+                (N::EmittingDuringDrain, V::Error, N::Cancelling),
+            ]
+        );
     }
 
     #[test]

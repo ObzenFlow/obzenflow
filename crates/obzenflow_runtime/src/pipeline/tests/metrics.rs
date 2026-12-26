@@ -116,6 +116,7 @@ fn retry_attachment_topology_seeds_unit() {
             limiters: Default::default(),
             retries: [(unit(stages[0]), stages[0])].into(),
             several_callers: Default::default(),
+            calls: Default::default(),
         }
     );
 
@@ -124,6 +125,121 @@ fn retry_attachment_topology_seeds_unit() {
     assert_eq!(
         store.retry_by_stage(),
         HashMap::from([((unit(stages[0]), stages[0]), RetryAccounting::default())])
+    );
+}
+
+#[test]
+fn effect_unit_seeded_returns_zeros() {
+    use crate::metrics::control_fold::ControlFold;
+    use crate::pipeline::metrics::control_units;
+    use obzenflow_core::event::observability::EffectCallMeasurements;
+    use obzenflow_core::metrics::{ControlSurface, ControlUnit, ControlUnitOwner};
+    use obzenflow_topology::{
+        Acks, AskRequest, DeliverRequest, ExternalPortInfo, PortRelationInfo, ReadRequest,
+        RequestGuarantee, RequestOutcome, StageSubgraphMembership,
+    };
+
+    let port = |relation: PortRelationInfo| {
+        vec![ExternalPortInfo {
+            port: "provider".try_into().unwrap(),
+            system: "digest::Provider".try_into().unwrap(),
+            instance: 1,
+            address: None,
+            relation,
+        }]
+    };
+    let chat = "obzenflow.ai.chat_completion";
+    let ask = || PortRelationInfo::Asks {
+        acks: Acks::System,
+        requests: vec![AskRequest {
+            effect_type: chat.try_into().unwrap(),
+            method: None,
+            guarantee: RequestGuarantee::AtLeastOnce,
+            outcome: RequestOutcome::RecordedReply,
+        }],
+    };
+    let read = PortRelationInfo::Reads {
+        requests: vec![ReadRequest {
+            effect_type: "hn.top_stories".try_into().unwrap(),
+            method: None,
+        }],
+    };
+    let deliver = PortRelationInfo::Delivers {
+        acks: Acks::None,
+        requests: vec![DeliverRequest {
+            effect_type: "obzenflow.console.output".try_into().unwrap(),
+            method: None,
+            guarantee: RequestGuarantee::AtLeastOnce,
+        }],
+    };
+    let ids: Vec<_> = (1_u128..=4)
+        .map(|value| obzenflow_topology::StageId::from_bytes(value.to_be_bytes()))
+        .collect();
+    let stage = |id, name: &str, stage_type, ports| {
+        let mut info = StageInfo::new(id, name, stage_type);
+        info.ports = ports;
+        info
+    };
+    let member = |id, name: &str, role: &str| {
+        stage(id, name, TopologyStageType::Transform, port(ask())).with_subgraph(
+            StageSubgraphMembership::new(
+                "ai_map_reduce:digest",
+                "ai_map_reduce",
+                "digest",
+                role,
+                0,
+                false,
+                false,
+            ),
+        )
+    };
+    let topology = Topology::new_unvalidated(
+        vec![
+            stage(
+                ids[0],
+                "hn_stories",
+                TopologyStageType::FiniteSource,
+                port(read),
+            ),
+            member(ids[1], "digest__map", "map"),
+            member(ids[2], "digest__reduce", "reduce"),
+            stage(
+                ids[3],
+                "digest_summary",
+                TopologyStageType::Sink,
+                port(deliver),
+            ),
+        ],
+        vec![
+            DirectedEdge::new(ids[0], ids[1], EdgeKind::Forward),
+            DirectedEdge::new(ids[1], ids[2], EdgeKind::Forward),
+            DirectedEdge::new(ids[2], ids[3], EdgeKind::Forward),
+        ],
+    )
+    .unwrap();
+    let mut fold = ControlFold::default();
+    fold.seed(control_units(&topology));
+
+    let mut snapshot = AppMetricsSnapshot::default();
+    fold.publish(&HashMap::new(), &mut snapshot);
+
+    let digest = ControlSurface::of_call(StageType::Transform, &chat.into());
+    let summary = ControlSurface::of_call(StageType::Sink, &"obzenflow.console.output".into());
+    assert_eq!(
+        snapshot.effect_calls,
+        HashMap::from([
+            (
+                ControlUnit::new(ControlUnitOwner::Composite("digest".into()), digest.clone()),
+                EffectCallMeasurements::new("digest".into(), digest),
+            ),
+            (
+                ControlUnit::new(
+                    ControlUnitOwner::Stage(StageId::from_topology_id(ids[3])),
+                    summary.clone(),
+                ),
+                EffectCallMeasurements::new("digest_summary".into(), summary),
+            ),
+        ])
     );
 }
 

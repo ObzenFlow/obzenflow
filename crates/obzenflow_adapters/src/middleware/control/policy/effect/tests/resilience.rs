@@ -7,10 +7,18 @@ use crate::middleware::control::resilience::EffectPlanFactory;
 use obzenflow_core::event::payloads::execution_payload::RecoveryFact;
 
 use obzenflow_core::config::{ConfigScope, ConfigSource};
+use obzenflow_core::event::context::StageType;
+use obzenflow_core::event::observability::{ObservationRecord, ObservationSource};
 use obzenflow_core::event::payloads::execution_payload::{
     CircuitBreakerFact, ExecutionPayload, RetryStopReason,
 };
 use obzenflow_core::event::ChainPayload;
+use obzenflow_core::FlowId;
+use obzenflow_runtime::commands::AnswersEffect;
+use obzenflow_runtime::effects::{Call, InputHolds};
+use obzenflow_runtime::execution::{RuntimeExecution, RuntimeMode};
+use obzenflow_runtime::metrics::instrumentation::StageInstrumentation;
+use obzenflow_runtime::metrics::unit_calls::UnitCalls;
 use obzenflow_runtime::runtime_config::{
     CandidateSet, ConfigValue, ResolvedRuntimeConfig, ScopedCandidate,
     CIRCUIT_BREAKER_CONSECUTIVE_FAILURES_KEY, CIRCUIT_BREAKER_COUNT_WINDOW_KEY,
@@ -24,6 +32,7 @@ use obzenflow_runtime::runtime_config::{
     RETRY_FIXED_DELAY_MS_KEY, RETRY_KIND_KEY, RETRY_MAX_ATTEMPTS_KEY, RETRY_MAX_BACKOFF_MS_KEY,
     RETRY_MAX_OUTAGE_WAIT_MS_KEY, RETRY_ON_REFUSAL_KEY,
 };
+use obzenflow_runtime::systems::Port;
 use std::collections::BTreeSet;
 
 #[tokio::test(start_paused = true)]
@@ -98,6 +107,51 @@ async fn breaker_free_retry_has_independent_budget_admission_and_evidence() {
             assert_eq!(effect_limiter_events(&records, stage_id), 6);
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeatable_attempt_inside_call_counts_admission() {
+    let factory = EffectPlanFactory::with_breaker(
+        crate::middleware::control::circuit_breaker().consecutive_failures(5),
+    )
+    .retry(
+        crate::middleware::control::retry()
+            .fixed_delay(Duration::from_millis(7))
+            .max_attempts(3),
+    )
+    .rate_limit_each_attempt(crate::middleware::control::rate_limit(1_000.0))
+    .build()
+    .expect("complete resilience aggregate");
+    let (attachment, records, stage_id) = materialized_resilience(factory);
+    let boundary = boundary_with_chain(vec![attachment]);
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let report = boundary
+        .around_repeatable_effect(
+            &identity_at(111),
+            &data_event(),
+            scripted_operation(calls.clone(), |call| {
+                if call < 3 {
+                    Err(EffectError::Timeout("retryable dependency".into()))
+                } else {
+                    Ok(Vec::new())
+                }
+            }),
+        )
+        .await;
+
+    assert!(matches!(
+        report.outcome,
+        EffectBoundaryOutcome::Executed(Ok(_))
+    ));
+    let requests = records
+        .breaker(stage_id)
+        .expect("the breaker offers its measurements")
+        .requests_total;
+    assert_eq!(
+        (effect_limiter_events(&records, stage_id), requests),
+        (3, 3)
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -1804,6 +1858,75 @@ async fn limiter_wait_is_not_a_slow_dependency_sample() {
     assert_eq!(metrics.slow_total, 0);
     assert_eq!(metrics.opened_total, 0);
     assert_eq!(effect_limiter_events(&records, stage_id), 2);
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct RetriedRequest;
+
+struct RetriedSystem;
+
+#[obzenflow_runtime::effects::port]
+impl RetriedSystem {
+    #[effect(type = "effect.retry", exactly_once, records = reply)]
+    fn call(&self, _: &RetriedRequest) -> Result<(), EffectError> {
+        Ok(())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn attempt_settled_elapsed_truncates_counted_duration() {
+    let execution = RuntimeExecution::new(RuntimeMode::Live, None);
+    let instrumentation = Arc::new(StageInstrumentation::new());
+    instrumentation.bind_observations(FlowId::new(), StageId::new().into(), &execution);
+    let declaration =
+        AnswersEffect::<Call<RetriedRequest>>::declaration(&Port::to(RetriedSystem)).unwrap();
+    instrumentation.bind_unit_calls(
+        &UnitCalls::new("retrying_breaker_test".into()),
+        StageType::Transform,
+        &[declaration],
+    );
+    let factory = EffectPlanFactory::with_breaker(
+        crate::middleware::control::circuit_breaker()
+            .consecutive_failures(3)
+            .open_for(Duration::from_secs(5)),
+    )
+    .build()
+    .expect("breaker-only resilience aggregate");
+    let (attachment, _, _) = materialized_resilience(factory);
+    let operation = RepeatableEffectOperation::new(|| async {
+        tokio::time::advance(Duration::from_micros(40_900)).await;
+        Ok(Vec::new())
+    })
+    .with_input_holds(InputHolds::default().counted(&instrumentation, "effect.retry"));
+
+    let report = boundary_with_chain(vec![attachment])
+        .around_repeatable_effect(&identity_for("effect.retry"), &data_event(), operation)
+        .await;
+
+    let settled_ms = report.control_events.iter().find_map(|event| {
+        let ChainPayload::Execution(ExecutionPayload::CircuitBreaker(
+            CircuitBreakerFact::AttemptSettled {
+                dependency_elapsed_ms,
+                ..
+            },
+        )) = &event.payload
+        else {
+            return None;
+        };
+        Some(*dependency_elapsed_ms)
+    });
+    let counted_seconds = execution
+        .observations()
+        .snapshot()
+        .into_iter()
+        .flat_map(|packet| packet.records)
+        .find_map(|record| match record {
+            ObservationRecord::EffectCallMeasurements(calls) => {
+                Some(calls.succeeded.duration_seconds_total)
+            }
+            _ => None,
+        });
+    assert_eq!((settled_ms, counted_seconds), (Some(40), Some(0.0409)));
 }
 
 #[tokio::test(start_paused = true)]

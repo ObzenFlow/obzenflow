@@ -5,7 +5,7 @@
 //! Deterministic Prometheus projection of application and infrastructure observations.
 
 use crate::monitoring::read_model::MetricsReadView;
-use obzenflow_core::event::observability::StageActivityKind;
+use obzenflow_core::event::observability::{StageActivity, StageActivityKind};
 use obzenflow_core::event::payloads::execution_payload::{CircuitState, RateLimiterMode};
 use obzenflow_core::event::provenance::RetryCallOutcome;
 use obzenflow_core::event::status::processing_status::ErrorKind;
@@ -13,7 +13,7 @@ use obzenflow_core::journal::read::{RunJournal, RunJournalKind};
 use obzenflow_core::metrics::{
     AppMetricsSnapshot, BoundaryDirection, CompositeContract, ContractMetricEdgeKey, ControlUnit,
     ControlUnitOwner, DurationBuckets, HistogramSnapshot, InfraMetricsSnapshot,
-    JournalMetricsSnapshot, JournalWriteHealth, StageMetadata, WorkStatus,
+    JournalMetricsSnapshot, JournalWriteHealth, StageMetadata, UnitActivity, WorkStatus,
 };
 use obzenflow_core::{FlowId, StageId, StageKey};
 use std::collections::HashMap;
@@ -26,13 +26,18 @@ fn edge_liveness_state_gauge_value(state: &obzenflow_core::event::EdgeLivenessSt
         obzenflow_core::event::EdgeLivenessState::Idle => 0.5,
         obzenflow_core::event::EdgeLivenessState::Suspect => 0.25,
         obzenflow_core::event::EdgeLivenessState::Stalled => 0.0,
-        obzenflow_core::event::EdgeLivenessState::Recovered => 1.0,
     }
 }
 
-fn stage_activity_gauge_value(
-    activity: &obzenflow_core::event::observability::StageActivity,
-) -> u8 {
+fn stage_liveness_state_gauge_value(state: obzenflow_core::event::StageLivenessState) -> f64 {
+    match state {
+        obzenflow_core::event::StageLivenessState::Healthy => 1.0,
+        obzenflow_core::event::StageLivenessState::Suspect => 0.25,
+        obzenflow_core::event::StageLivenessState::Stalled => 0.0,
+    }
+}
+
+fn stage_activity_gauge_value(activity: &StageActivity) -> u8 {
     activity.kind().code()
 }
 
@@ -67,7 +72,11 @@ impl PrometheusProjection {
             self.render_app_metrics(&mut output, snapshot)?;
         }
         if let Some(snapshot) = &view.infra {
-            self.render_infra_metrics(&mut output, snapshot)?;
+            let stage_metadata = view.app.as_deref().map(|app| &app.stage_metadata);
+            self.render_infra_metrics(&mut output, snapshot, stage_metadata)?;
+            if let Some(app) = view.app.as_deref() {
+                render_unit_activity(&mut output, snapshot, app)?;
+            }
         }
 
         Ok(output)
@@ -752,6 +761,8 @@ impl PrometheusProjection {
 
         render_control_metrics(output, snapshot)?;
 
+        render_call_metrics(output, snapshot)?;
+
         render_retry_metrics(output, snapshot)?;
 
         // Backpressure metrics (FLOWIP-086k)
@@ -1207,63 +1218,6 @@ impl PrometheusProjection {
             }
         }
 
-        // Edge liveness (FLOWIP-063e)
-        if !snapshot.edge_liveness_state.is_empty() {
-            writeln!(
-                output,
-                "# HELP obzenflow_edge_liveness_state Edge liveness state per edge (upstream->downstream)"
-            )?;
-            writeln!(output, "# TYPE obzenflow_edge_liveness_state gauge")?;
-
-            for ((upstream, downstream), state) in &snapshot.edge_liveness_state {
-                let value = edge_liveness_state_gauge_value(state);
-                let upstream_id = upstream.to_string();
-                let downstream_id = downstream.to_string();
-
-                let upstream_meta = snapshot.stage_metadata.get(upstream);
-                let downstream_meta = snapshot.stage_metadata.get(downstream);
-
-                let flow_name = upstream_meta
-                    .map(|m| m.flow_name.as_str())
-                    .or_else(|| downstream_meta.map(|m| m.flow_name.as_str()))
-                    .unwrap_or("unknown");
-                let flow_id = upstream_meta
-                    .and_then(|m| m.flow_id)
-                    .or_else(|| downstream_meta.and_then(|m| m.flow_id));
-
-                let upstream_name = upstream_meta.map(|m| m.name.as_str()).unwrap_or("unknown");
-                let downstream_name = downstream_meta
-                    .map(|m| m.name.as_str())
-                    .unwrap_or("unknown");
-
-                if let Some(flow_id) = flow_id {
-                    writeln!(
-                        output,
-                        "obzenflow_edge_liveness_state{{flow=\"{}\",flow_id=\"{}\",upstream_stage_id=\"{}\",downstream_stage_id=\"{}\",upstream=\"{}\",downstream=\"{}\"}} {}",
-                        escape_label(flow_name),
-                        escape_label(&flow_id.to_string()),
-                        escape_label(&upstream_id),
-                        escape_label(&downstream_id),
-                        escape_label(upstream_name),
-                        escape_label(downstream_name),
-                        value
-                    )?;
-                } else {
-                    writeln!(
-                        output,
-                        "obzenflow_edge_liveness_state{{flow=\"{}\",upstream_stage_id=\"{}\",downstream_stage_id=\"{}\",upstream=\"{}\",downstream=\"{}\"}} {}",
-                        escape_label(flow_name),
-                        escape_label(&upstream_id),
-                        escape_label(&downstream_id),
-                        escape_label(upstream_name),
-                        escape_label(downstream_name),
-                        value
-                    )?;
-                }
-            }
-            writeln!(output)?;
-        }
-
         // Contract metrics (FLOWIP-059a)
         if !snapshot.contract_metrics.results_total.is_empty() {
             writeln!(
@@ -1505,6 +1459,30 @@ impl PrometheusProjection {
                         )?;
                     }
                 }
+            }
+            writeln!(output)?;
+        }
+
+        if !snapshot.stage_heartbeat_policy.is_empty() {
+            writeln!(
+                output,
+                "# HELP obzenflow_stage_heartbeat_policy The heartbeat policy of the stage (1 = the current policy of the stage)"
+            )?;
+            writeln!(output, "# TYPE obzenflow_stage_heartbeat_policy gauge")?;
+            let mut stages: Vec<_> = snapshot
+                .stage_heartbeat_policy
+                .iter()
+                .filter_map(|(stage_id, policy)| {
+                    let metadata = snapshot.stage_metadata.get(stage_id)?;
+                    Some((format_stage_labels(stage_id, metadata), policy.label()))
+                })
+                .collect();
+            stages.sort();
+            for (labels, policy) in stages {
+                writeln!(
+                    output,
+                    "obzenflow_stage_heartbeat_policy{{{labels},policy=\"{policy}\"}} 1"
+                )?;
             }
             writeln!(output)?;
         }
@@ -1880,6 +1858,7 @@ impl PrometheusProjection {
         &self,
         output: &mut String,
         snapshot: &InfraMetricsSnapshot,
+        stage_metadata: Option<&HashMap<StageId, StageMetadata>>,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         self.render_journal_metrics(output, &snapshot.journal_metrics)?;
         self.render_reader_positions(output, &snapshot.journal_metrics)?;
@@ -1944,7 +1923,7 @@ impl PrometheusProjection {
         if !snapshot.liveness_metrics.stage_activity.is_empty() {
             writeln!(
                 output,
-                "# HELP obzenflow_stage_activity_state The code of the activity state of the stage (0=polling,1=processing,2=draining,3=completed,4=waiting_on_quiet_input,5=waiting_to_retry,6=waiting_for_limiter,7=backpressured)"
+                "# HELP obzenflow_stage_activity_state The code of the activity state of the stage (0=polling,1=processing,2=draining,3=completed,4=waiting_on_quiet_input,5=waiting_to_retry,6=waiting_for_limiter,7=backpressured,8=calling)"
             )?;
             writeln!(output, "# TYPE obzenflow_stage_activity_state gauge")?;
             for (stage_id, activity) in &snapshot.liveness_metrics.stage_activity {
@@ -1990,6 +1969,70 @@ impl PrometheusProjection {
             writeln!(output)?;
         }
 
+        let edge_labels = |(upstream, downstream): &(StageId, StageId)| {
+            let stages = [upstream, downstream]
+                .map(|id| stage_metadata.and_then(|metadata| metadata.get(id)));
+            let [upstream_name, downstream_name] =
+                stages.map(|stage| escape_label(stage.map_or("unknown", |s| s.name.as_str())));
+            let mut known = stages.into_iter().flatten();
+            let flow_id = known
+                .clone()
+                .find_map(|stage| stage.flow_id)
+                .map(|id| format!("flow_id=\"{}\",", escape_label(&id.to_string())))
+                .unwrap_or_default();
+            let flow = escape_label(known.next().map_or("unknown", |s| s.flow_name.as_str()));
+            format!(
+                "flow=\"{flow}\",{flow_id}upstream_stage_id=\"{upstream}\",downstream_stage_id=\"{downstream}\",upstream=\"{upstream_name}\",downstream=\"{downstream_name}\""
+            )
+        };
+
+        if !snapshot.liveness_metrics.edge_liveness_state.is_empty() {
+            writeln!(
+                output,
+                "# HELP obzenflow_edge_liveness_state Edge liveness state per edge (upstream->downstream)"
+            )?;
+            writeln!(output, "# TYPE obzenflow_edge_liveness_state gauge")?;
+
+            for (edge, state) in &snapshot.liveness_metrics.edge_liveness_state {
+                writeln!(
+                    output,
+                    "obzenflow_edge_liveness_state{{{}}} {}",
+                    edge_labels(edge),
+                    edge_liveness_state_gauge_value(state)
+                )?;
+            }
+            writeln!(output)?;
+        }
+
+        let edges = &snapshot.liveness_metrics.edge_liveness_state;
+        let inputs = |reader: &StageId| edges.keys().filter(|(_, other)| other == reader).count();
+        let mut fan_ins: Vec<_> = edges
+            .keys()
+            .filter(|(_, reader)| inputs(reader) > 1)
+            .collect();
+        if !fan_ins.is_empty() {
+            fan_ins.sort_by_key(|(upstream, reader)| (reader.to_string(), upstream.to_string()));
+            writeln!(
+                output,
+                "# HELP obzenflow_fan_in_waiting 1 when the last heartbeat of the downstream stage found a record of another input that waits for a record of the upstream stage, and 0 otherwise. When the record waits for more than one input, only the first of them reads 1"
+            )?;
+            writeln!(output, "# TYPE obzenflow_fan_in_waiting gauge")?;
+            for edge in fan_ins {
+                let (upstream, reader) = edge;
+                let waits = matches!(
+                    snapshot.liveness_metrics.stage_activity.get(reader),
+                    Some(StageActivity::WaitingOnQuietInput { upstream: Some(quiet) }) if quiet == upstream
+                );
+                writeln!(
+                    output,
+                    "obzenflow_fan_in_waiting{{{}}} {}",
+                    edge_labels(edge),
+                    u8::from(waits)
+                )?;
+            }
+            writeln!(output)?;
+        }
+
         if !snapshot.liveness_metrics.edge_idle_seconds.is_empty() {
             writeln!(
                 output,
@@ -2003,6 +2046,57 @@ impl PrometheusProjection {
                     escape_label(&upstream.to_string()),
                     escape_label(&downstream.to_string()),
                     seconds
+                )?;
+            }
+            writeln!(output)?;
+        }
+
+        let labelled = |stage_id: &StageId| {
+            stage_metadata
+                .and_then(|metadata| metadata.get(stage_id))
+                .map(|metadata| format_stage_labels(stage_id, metadata))
+        };
+
+        if !snapshot.liveness_metrics.stage_liveness_state.is_empty() {
+            writeln!(
+                output,
+                "# HELP obzenflow_stage_liveness_state The liveness verdict of the heartbeat of the stage (1=healthy,0.25=suspect,0=stalled)"
+            )?;
+            writeln!(output, "# TYPE obzenflow_stage_liveness_state gauge")?;
+            let mut stages: Vec<_> = snapshot
+                .liveness_metrics
+                .stage_liveness_state
+                .iter()
+                .filter_map(|(stage_id, state)| Some((labelled(stage_id)?, *state)))
+                .collect();
+            stages.sort_by(|(left, _), (right, _)| left.cmp(right));
+            for (labels, state) in stages {
+                writeln!(
+                    output,
+                    "obzenflow_stage_liveness_state{{{labels}}} {}",
+                    stage_liveness_state_gauge_value(state)
+                )?;
+            }
+            writeln!(output)?;
+        }
+
+        if !snapshot.liveness_metrics.stage_heartbeats.is_empty() {
+            writeln!(
+                output,
+                "# HELP obzenflow_stage_heartbeats_total The number of ticks of the liveness heartbeat of the stage"
+            )?;
+            writeln!(output, "# TYPE obzenflow_stage_heartbeats_total counter")?;
+            let mut stages: Vec<_> = snapshot
+                .liveness_metrics
+                .stage_heartbeats
+                .iter()
+                .filter_map(|(stage_id, count)| Some((labelled(stage_id)?, *count)))
+                .collect();
+            stages.sort_by(|(left, _), (right, _)| left.cmp(right));
+            for (labels, count) in stages {
+                writeln!(
+                    output,
+                    "obzenflow_stage_heartbeats_total{{{labels}}} {count}"
                 )?;
             }
             writeln!(output)?;
@@ -2270,7 +2364,14 @@ impl PrometheusProjection {
             if let Some(flow_id) = flow_id.as_deref() {
                 labels.insert(1, ("flow_id", flow_id));
             }
-            render_histogram(output, metric_name, &labels, histogram)?;
+            render_histogram(
+                output,
+                metric_name,
+                &format_labels(&labels),
+                histogram.buckets,
+                histogram.sum.as_secs_f64(),
+                histogram.count,
+            )?;
         }
         Ok(())
     }
@@ -2279,33 +2380,24 @@ impl PrometheusProjection {
 fn render_histogram(
     output: &mut String,
     metric_name: &str,
-    labels: &[(&str, &str)],
-    histogram: &HistogramSnapshot,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let label_str = format_labels(labels);
-    for (bound, cumulative) in DurationBuckets::BOUNDS.iter().zip(histogram.buckets) {
+    labels: &str,
+    cumulative: [u64; DurationBuckets::LEN],
+    sum_seconds: f64,
+    count: u64,
+) -> std::fmt::Result {
+    for (bound, cumulative) in DurationBuckets::BOUNDS.iter().zip(cumulative) {
         writeln!(
             output,
-            "{metric_name}_bucket{{{label_str},le=\"{}\"}} {cumulative}",
+            "{metric_name}_bucket{{{labels},le=\"{}\"}} {cumulative}",
             bound.as_secs_f64()
         )?;
     }
     writeln!(
         output,
-        "{metric_name}_bucket{{{label_str},le=\"+Inf\"}} {}",
-        histogram.count
+        "{metric_name}_bucket{{{labels},le=\"+Inf\"}} {count}"
     )?;
-    writeln!(
-        output,
-        "{metric_name}_sum{{{label_str}}} {}",
-        histogram.sum.as_secs_f64()
-    )?;
-    writeln!(
-        output,
-        "{metric_name}_count{{{label_str}}} {}",
-        histogram.count
-    )?;
-    Ok(())
+    writeln!(output, "{metric_name}_sum{{{labels}}} {sum_seconds}")?;
+    writeln!(output, "{metric_name}_count{{{labels}}} {count}")
 }
 
 fn journal_kind_label(kind: RunJournalKind) -> &'static str {
@@ -2404,12 +2496,20 @@ fn render_unit_family<V>(
     values: &std::collections::HashMap<ControlUnit, V>,
     value: impl Fn(&V) -> f64,
 ) -> std::fmt::Result {
-    let mut series: Vec<(String, f64)> = values
+    let series: Vec<(String, f64)> = values
         .iter()
         .filter_map(|(unit, measured)| {
             format_unit_labels(unit, snapshot).map(|labels| (labels, value(measured)))
         })
         .collect();
+    write_unit_series(output, family, series)
+}
+
+fn write_unit_series(
+    output: &mut String,
+    family: UnitFamily<'_>,
+    mut series: Vec<(String, f64)>,
+) -> std::fmt::Result {
     if series.is_empty() {
         return Ok(());
     }
@@ -2421,6 +2521,87 @@ fn render_unit_family<V>(
         writeln!(output, "{name}{{{labels}}} {value}")?;
     }
     writeln!(output)
+}
+
+const UNIT_ACTIVITY_FAMILIES: [(UnitActivity, UnitFamily<'static>); 4] = [
+    (
+        UnitActivity::ProbeInProgress,
+        UnitFamily {
+            name: "obzenflow_circuit_breaker_probe_in_progress",
+            help: "1 when the last heartbeat of a stage that calls the unit found a probe of the breaker in progress, and 0 otherwise",
+            kind: "gauge",
+        },
+    ),
+    (
+        UnitActivity::WaitingForBreaker,
+        UnitFamily {
+            name: "obzenflow_circuit_breaker_waiting",
+            help: "1 when the last heartbeat of a stage that calls the unit found a call that waits for the open breaker, and 0 otherwise",
+            kind: "gauge",
+        },
+    ),
+    (
+        UnitActivity::WaitingForLimiter,
+        UnitFamily {
+            name: "obzenflow_rate_limiter_waiting",
+            help: "1 when the last heartbeat of a stage that calls the unit found a call that waits for a permit of the limiter, and 0 otherwise",
+            kind: "gauge",
+        },
+    ),
+    (
+        UnitActivity::WaitingToRetry,
+        UnitFamily {
+            name: "obzenflow_retry_waiting",
+            help: "1 when the last heartbeat of a stage that calls the unit found a call that waits for its next attempt after a failure, and 0 otherwise",
+            kind: "gauge",
+        },
+    ),
+];
+
+fn render_unit_activity(
+    output: &mut String,
+    infra: &InfraMetricsSnapshot,
+    snapshot: &AppMetricsSnapshot,
+) -> std::fmt::Result {
+    for (activity, family) in UNIT_ACTIVITY_FAMILIES {
+        let series = infra
+            .liveness_metrics
+            .unit_activity
+            .iter()
+            .filter(|((_, measured), _)| *measured == activity)
+            .flat_map(|((unit, _), stages)| unit_activity_series(unit, activity, stages, snapshot))
+            .collect();
+        write_unit_series(output, family, series)?;
+    }
+    Ok(())
+}
+
+fn unit_activity_series(
+    unit: &ControlUnit,
+    activity: UnitActivity,
+    stages: &HashMap<StageId, bool>,
+    snapshot: &AppMetricsSnapshot,
+) -> Vec<(String, f64)> {
+    match activity {
+        UnitActivity::WaitingToRetry => stages
+            .iter()
+            .filter_map(|(stage, open)| {
+                format_retry_labels(unit, stage, snapshot)
+                    .map(|labels| (labels, f64::from(u8::from(*open))))
+            })
+            .collect(),
+        UnitActivity::WaitingForLimiter
+        | UnitActivity::WaitingForBreaker
+        | UnitActivity::ProbeInProgress => format_unit_labels(unit, snapshot)
+            .map(|labels| {
+                (
+                    labels,
+                    f64::from(u8::from(stages.values().any(|open| *open))),
+                )
+            })
+            .into_iter()
+            .collect(),
+    }
 }
 
 fn render_control_metrics(output: &mut String, snapshot: &AppMetricsSnapshot) -> std::fmt::Result {
@@ -2626,6 +2807,92 @@ fn render_control_metrics(output: &mut String, snapshot: &AppMetricsSnapshot) ->
     Ok(())
 }
 
+fn render_call_metrics(output: &mut String, snapshot: &AppMetricsSnapshot) -> std::fmt::Result {
+    let mut units: Vec<_> = snapshot
+        .effect_calls
+        .iter()
+        .filter_map(|(unit, calls)| {
+            format_unit_labels(unit, snapshot).map(|labels| (labels, calls))
+        })
+        .collect();
+    if units.is_empty() {
+        return Ok(());
+    }
+    units.sort_by(|left, right| left.0.cmp(&right.0));
+
+    writeln!(
+        output,
+        "# HELP obzenflow_effect_calls_total Physical calls of the unit that ended, by how they ended"
+    )?;
+    writeln!(output, "# TYPE obzenflow_effect_calls_total counter")?;
+    for (labels, calls) in &units {
+        for (outcome, total) in [
+            ("succeeded", calls.succeeded_total),
+            ("failed", calls.failed_total),
+            ("unresolved", calls.unresolved_total),
+        ] {
+            writeln!(
+                output,
+                "obzenflow_effect_calls_total{{{labels},outcome=\"{outcome}\"}} {total}"
+            )?;
+        }
+    }
+    writeln!(output)?;
+
+    writeln!(
+        output,
+        "# HELP obzenflow_effect_in_flight Physical calls of the unit that started and did not end"
+    )?;
+    writeln!(output, "# TYPE obzenflow_effect_in_flight gauge")?;
+    for (labels, calls) in &units {
+        writeln!(
+            output,
+            "obzenflow_effect_in_flight{{{labels}}} {}",
+            calls.in_flight
+        )?;
+    }
+    writeln!(output)?;
+
+    writeln!(
+        output,
+        "# HELP obzenflow_effect_duration_seconds Time from the start of each physical call of the unit to its end, by how the call ended"
+    )?;
+    writeln!(output, "# TYPE obzenflow_effect_duration_seconds histogram")?;
+    for (labels, calls) in &units {
+        let ended = [
+            ("succeeded", calls.succeeded_total, Some(&calls.succeeded)),
+            ("failed", calls.failed_total, calls.failed.as_deref()),
+        ];
+        for (outcome, count, durations) in ended {
+            if let Some(durations) = durations {
+                render_histogram(
+                    output,
+                    "obzenflow_effect_duration_seconds",
+                    &format!("{labels},outcome=\"{outcome}\""),
+                    durations.duration_buckets.cumulative(),
+                    durations.duration_seconds_total,
+                    count,
+                )?;
+            }
+        }
+    }
+    writeln!(output)?;
+
+    writeln!(
+        output,
+        "# HELP obzenflow_effect_wait_seconds_total Time that the calls of the unit waited for a limiter, a retry or an open breaker, also before a refusal"
+    )?;
+    writeln!(output, "# TYPE obzenflow_effect_wait_seconds_total counter")?;
+    for (labels, calls) in &units {
+        writeln!(
+            output,
+            "obzenflow_effect_wait_seconds_total{{{labels}}} {}",
+            calls.wait_seconds_total
+        )?;
+    }
+    writeln!(output)
+}
+
 fn render_retry_metrics(output: &mut String, snapshot: &AppMetricsSnapshot) -> std::fmt::Result {
     let mut units: Vec<_> = snapshot
         .retry_metrics
@@ -2801,7 +3068,8 @@ mod tests {
     use super::*;
     use obzenflow_core::event::context::StageType;
     use obzenflow_core::event::observability::{
-        HttpPullMeasurements, HttpSurfaceRouteMetricsSnapshot,
+        CallDurations, EffectCallMeasurements, HttpPullMeasurements,
+        HttpSurfaceRouteMetricsSnapshot,
     };
     use obzenflow_core::event::payloads::system_payload::{
         ContractName, ContractResultStatusLabel, SystemFeedRole,
@@ -3153,6 +3421,139 @@ mod tests {
         );
     }
 
+    fn digest_calls() -> EffectCallMeasurements {
+        EffectCallMeasurements::new(
+            "digest".into(),
+            ControlSurface::of_call(StageType::Transform, &"obzenflow.ai.chat_completion".into()),
+        )
+    }
+
+    fn call_durations(calls: u64, takes: MetricsDuration) -> CallDurations {
+        let mut duration_buckets = DurationBuckets::default();
+        for _ in 0..calls {
+            duration_buckets.record(takes);
+        }
+        CallDurations {
+            duration_buckets,
+            duration_seconds_total: MetricsDuration::from_nanos(calls * takes.as_nanos())
+                .as_secs_f64(),
+        }
+    }
+
+    fn rendered_calls(calls: EffectCallMeasurements) -> Vec<String> {
+        let mut snapshot = AppMetricsSnapshot::default();
+        snapshot.stage_metadata.insert(
+            StageId::new(),
+            StageMetadata {
+                name: "digest__map".to_string(),
+                flow_name: "hn_ai_digest_demo".to_string(),
+                stage_type: StageType::Transform,
+                reference_mode: None,
+                flow_id: None,
+            },
+        );
+        snapshot.effect_calls.insert(
+            ControlUnit::new(
+                ControlUnitOwner::Composite(calls.unit.clone()),
+                calls.surface.clone(),
+            ),
+            calls,
+        );
+        let view = MetricsReadView {
+            app: Some(Arc::new(snapshot)),
+            ..Default::default()
+        };
+        PrometheusProjection::new()
+            .render(&view)
+            .unwrap()
+            .lines()
+            .filter(|line| line.starts_with("obzenflow_effect_"))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    const DIGEST_LABELS: &str = "flow=\"hn_ai_digest_demo\",stage=\"digest\",surface=\"effect\",\
+                                 effect_type=\"obzenflow.ai.chat_completion\"";
+
+    #[test]
+    fn effect_call_families_carry_unit_labels() {
+        let lines = rendered_calls(EffectCallMeasurements {
+            succeeded_total: 12,
+            failed_total: 3,
+            unresolved_total: 1,
+            in_flight: 1,
+            wait_seconds_total: 0.75,
+            ..digest_calls()
+        });
+
+        let values: Vec<_> = lines
+            .iter()
+            .filter(|line| !line.starts_with("obzenflow_effect_duration_seconds"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            values,
+            [
+                format!("obzenflow_effect_calls_total{{{DIGEST_LABELS},outcome=\"succeeded\"}} 12"),
+                format!("obzenflow_effect_calls_total{{{DIGEST_LABELS},outcome=\"failed\"}} 3"),
+                format!("obzenflow_effect_calls_total{{{DIGEST_LABELS},outcome=\"unresolved\"}} 1"),
+                format!("obzenflow_effect_in_flight{{{DIGEST_LABELS}}} 1"),
+                format!("obzenflow_effect_wait_seconds_total{{{DIGEST_LABELS}}} 0.75"),
+            ]
+        );
+    }
+
+    #[test]
+    fn effect_duration_buckets_render_cumulative_counts() {
+        let mut succeeded = call_durations(10, MetricsDuration::from_micros(900));
+        let past_last_bound = MetricsDuration::from_millis(700_000);
+        succeeded.duration_buckets.record(past_last_bound);
+        succeeded.duration_seconds_total += past_last_bound.as_secs_f64();
+        let lines = rendered_calls(EffectCallMeasurements {
+            succeeded_total: 11,
+            succeeded,
+            failed_total: 1,
+            failed: Some(Box::new(call_durations(
+                1,
+                MetricsDuration::from_micros(400),
+            ))),
+            ..digest_calls()
+        });
+
+        for (series, value) in [
+            ("bucket", "outcome=\"succeeded\",le=\"0.0005\"} 0"),
+            ("bucket", "outcome=\"succeeded\",le=\"0.001\"} 10"),
+            ("bucket", "outcome=\"succeeded\",le=\"600\"} 10"),
+            ("bucket", "outcome=\"succeeded\",le=\"+Inf\"} 11"),
+            ("sum", "outcome=\"succeeded\"} 700.009"),
+            ("count", "outcome=\"succeeded\"} 11"),
+            ("bucket", "outcome=\"failed\",le=\"0.0001\"} 0"),
+            ("bucket", "outcome=\"failed\",le=\"0.0005\"} 1"),
+            ("sum", "outcome=\"failed\"} 0.0004"),
+            ("count", "outcome=\"failed\"} 1"),
+        ] {
+            let line =
+                format!("obzenflow_effect_duration_seconds_{series}{{{DIGEST_LABELS},{value}");
+            assert!(lines.contains(&line), "{line} is not in {lines:#?}");
+        }
+    }
+
+    #[test]
+    fn effect_duration_without_failed_omits_series() {
+        let lines = rendered_calls(EffectCallMeasurements {
+            succeeded_total: 1,
+            succeeded: call_durations(1, MetricsDuration::from_micros(900)),
+            ..digest_calls()
+        });
+
+        let failed: Vec<_> = lines
+            .iter()
+            .filter(|line| line.starts_with("obzenflow_effect_duration_seconds"))
+            .filter(|line| line.contains("outcome=\"failed\""))
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
     #[test]
     fn mode_gauge_rendered_carries_unit_labels() {
         let mut snapshot = AppMetricsSnapshot::default();
@@ -3405,14 +3806,14 @@ mod tests {
             (EdgeLivenessState::Idle, "0.5"),
             (EdgeLivenessState::Suspect, "0.25"),
             (EdgeLivenessState::Stalled, "0"),
-            (EdgeLivenessState::Recovered, "1"),
         ] {
-            let mut snapshot = AppMetricsSnapshot::default();
+            let mut snapshot = InfraMetricsSnapshot::default();
             snapshot
+                .liveness_metrics
                 .edge_liveness_state
                 .insert((upstream, downstream), state);
             let view = MetricsReadView {
-                app: Some(Arc::new(snapshot)),
+                infra: Some(Arc::new(snapshot)),
                 ..Default::default()
             };
             let output = PrometheusProjection::new().render(&view).unwrap();
@@ -3462,6 +3863,285 @@ mod tests {
         }
     }
 
+    fn rendered_activity(
+        activity: obzenflow_core::event::observability::StageActivity,
+    ) -> (StageId, String) {
+        let stage = StageId::new();
+        let mut snapshot = InfraMetricsSnapshot::default();
+        snapshot
+            .liveness_metrics
+            .stage_activity
+            .insert(stage, activity);
+        let view = MetricsReadView {
+            infra: Some(Arc::new(snapshot)),
+            ..Default::default()
+        };
+        (stage, PrometheusProjection::new().render(&view).unwrap())
+    }
+
+    #[test]
+    fn fan_in_wait_names_quiet_input() {
+        use obzenflow_core::event::observability::EdgeLivenessState;
+        let [web, store, validate, authorize] = [(); 4].map(|()| StageId::new());
+        let mut snapshot = InfraMetricsSnapshot::default();
+        let liveness = &mut snapshot.liveness_metrics;
+        for edge in [(web, validate), (store, validate), (validate, authorize)] {
+            liveness
+                .edge_liveness_state
+                .insert(edge, EdgeLivenessState::Healthy);
+        }
+        liveness.stage_activity.insert(
+            validate,
+            StageActivity::WaitingOnQuietInput {
+                upstream: Some(store),
+            },
+        );
+        let view = MetricsReadView {
+            infra: Some(Arc::new(snapshot)),
+            ..Default::default()
+        };
+        let output = PrometheusProjection::new().render(&view).unwrap();
+        let series: Vec<_> = output
+            .lines()
+            .filter(|line| line.starts_with("obzenflow_fan_in_waiting{"))
+            .collect();
+        let line = |upstream: StageId, value: u8| {
+            format!(
+                "obzenflow_fan_in_waiting{{flow=\"unknown\",upstream_stage_id=\"{upstream}\",downstream_stage_id=\"{validate}\",upstream=\"unknown\",downstream=\"unknown\"}} {value}"
+            )
+        };
+        assert_eq!(series.len(), 2, "{output}");
+        assert!(series.contains(&line(store, 1).as_str()), "{output}");
+        assert!(series.contains(&line(web, 0).as_str()), "{output}");
+    }
+
+    #[test]
+    fn calling_activity_renders_code_eight() {
+        use obzenflow_core::event::observability::StageActivity;
+        use obzenflow_core::event::types::{DurationMs, EventId};
+        let (stage, output) = rendered_activity(StageActivity::Calling {
+            event_id: EventId::new(),
+            elapsed_ms: DurationMs(12_000),
+        });
+        assert!(
+            output.lines().any(
+                |line| line == format!("obzenflow_stage_activity_state{{stage=\"{stage}\"}} 8")
+            ),
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn activity_state_help_lists_calling() {
+        use obzenflow_core::event::observability::StageActivity;
+        let (_, output) = rendered_activity(StageActivity::Polling);
+        assert!(
+            output.lines().any(|line| line
+                == "# HELP obzenflow_stage_activity_state The code of the activity state of the stage (0=polling,1=processing,2=draining,3=completed,4=waiting_on_quiet_input,5=waiting_to_retry,6=waiting_for_limiter,7=backpressured,8=calling)"),
+            "{output}"
+        );
+    }
+
+    fn known_stage_view(
+        configure: impl FnOnce(StageId, &mut InfraMetricsSnapshot),
+    ) -> (String, String) {
+        let stage = StageId::new();
+        let flow_id = obzenflow_core::FlowId::new();
+        let mut app = AppMetricsSnapshot::default();
+        app.stage_metadata.insert(
+            stage,
+            StageMetadata {
+                name: "live_tx".to_string(),
+                stage_type: StageType::InfiniteSource,
+                flow_name: "piggy_bank".to_string(),
+                flow_id: Some(flow_id),
+                reference_mode: None,
+            },
+        );
+        let mut infra = InfraMetricsSnapshot::default();
+        configure(stage, &mut infra);
+        let view = MetricsReadView {
+            app: Some(Arc::new(app)),
+            infra: Some(Arc::new(infra)),
+        };
+        let labels = format!(
+            "flow=\"piggy_bank\",flow_id=\"{flow_id}\",stage=\"live_tx\",stage_id=\"{stage}\""
+        );
+        (labels, PrometheusProjection::new().render(&view).unwrap())
+    }
+
+    fn source_unit_view(readings: &[(UnitActivity, bool)]) -> (String, String) {
+        known_stage_view(|stage, infra| {
+            let unit = ControlUnit::new(ControlUnitOwner::Stage(stage), ControlSurface::SourcePoll);
+            for (activity, open) in readings {
+                infra
+                    .liveness_metrics
+                    .unit_activity
+                    .insert((unit.clone(), *activity), HashMap::from([(stage, *open)]));
+            }
+        })
+    }
+
+    fn unit_series_line(family: &str, labels: &str, value: u8) -> String {
+        format!("{family}{{{labels},surface=\"source_poll\",effect_type=\"\"}} {value}\n")
+    }
+
+    #[test]
+    fn unit_activity_open_wait_renders_one() {
+        let (labels, output) = source_unit_view(&[(UnitActivity::WaitingForLimiter, true)]);
+
+        let line = unit_series_line("obzenflow_rate_limiter_waiting", &labels, 1);
+        assert!(output.contains(&line), "{output}");
+    }
+
+    #[test]
+    fn breaker_wait_open_renders_one() {
+        let (labels, output) = source_unit_view(&[(UnitActivity::WaitingForBreaker, true)]);
+
+        let line = unit_series_line("obzenflow_circuit_breaker_waiting", &labels, 1);
+        assert!(output.contains(&line), "{output}");
+    }
+
+    #[test]
+    fn breaker_wait_retry_family_renders_zero() {
+        let (labels, output) = source_unit_view(&[
+            (UnitActivity::WaitingForBreaker, true),
+            (UnitActivity::WaitingToRetry, false),
+        ]);
+
+        let line = unit_series_line("obzenflow_retry_waiting", &labels, 0);
+        assert!(output.contains(&line), "{output}");
+    }
+
+    fn composite_wait_series(activity: UnitActivity, family: &str) -> Vec<String> {
+        let mut app = AppMetricsSnapshot::default();
+        let mut infra = InfraMetricsSnapshot::default();
+        let unit = ControlUnit::new(
+            ControlUnitOwner::Composite("digest".into()),
+            ControlSurface::of_call(StageType::Transform, &"obzenflow.ai.chat_completion".into()),
+        );
+        let mut members = HashMap::new();
+        for (name, open) in [("digest__map", true), ("digest__reduce", false)] {
+            let stage_id = StageId::new();
+            app.stage_metadata.insert(
+                stage_id,
+                StageMetadata {
+                    name: name.to_string(),
+                    flow_name: "hn_ai_digest_demo".to_string(),
+                    stage_type: StageType::Transform,
+                    reference_mode: None,
+                    flow_id: None,
+                },
+            );
+            members.insert(stage_id, open);
+        }
+        infra
+            .liveness_metrics
+            .unit_activity
+            .insert((unit, activity), members);
+        let view = MetricsReadView {
+            app: Some(Arc::new(app)),
+            infra: Some(Arc::new(infra)),
+        };
+        let mut series: Vec<String> = PrometheusProjection::new()
+            .render(&view)
+            .unwrap()
+            .lines()
+            .filter(|line| line.starts_with(&format!("{family}{{")))
+            .map(str::to_owned)
+            .collect();
+        series.sort();
+        series
+    }
+
+    #[test]
+    fn composite_member_breaker_waits_merge_unit() {
+        let family = "obzenflow_circuit_breaker_waiting";
+        assert_eq!(
+            composite_wait_series(UnitActivity::WaitingForBreaker, family),
+            [format!("{family}{{{DIGEST_LABELS}}} 1")]
+        );
+    }
+
+    #[test]
+    fn composite_member_retry_waits_name_member() {
+        let family = "obzenflow_retry_waiting";
+        assert_eq!(
+            composite_wait_series(UnitActivity::WaitingToRetry, family),
+            [
+                format!("{family}{{{DIGEST_LABELS},member=\"digest__map\"}} 1"),
+                format!("{family}{{{DIGEST_LABELS},member=\"digest__reduce\"}} 0"),
+            ]
+        );
+    }
+
+    #[test]
+    fn stage_liveness_known_stage_renders_labels() {
+        use obzenflow_core::event::StageLivenessState;
+        let (labels, output) = known_stage_view(|stage, infra| {
+            infra
+                .liveness_metrics
+                .stage_liveness_state
+                .insert(stage, StageLivenessState::Suspect);
+        });
+        assert!(output.contains("# TYPE obzenflow_stage_liveness_state gauge"));
+        assert!(
+            output
+                .lines()
+                .any(|line| line == format!("obzenflow_stage_liveness_state{{{labels}}} 0.25")),
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn heartbeat_count_known_stage_renders_labels() {
+        let (labels, output) = known_stage_view(|stage, infra| {
+            infra.liveness_metrics.stage_heartbeats.insert(stage, 20);
+        });
+        assert!(output.contains("# TYPE obzenflow_stage_heartbeats_total counter"));
+        assert!(
+            output
+                .lines()
+                .any(|line| line == format!("obzenflow_stage_heartbeats_total{{{labels}}} 20")),
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn dormant_heartbeat_policy_renders_stage_labels() {
+        use obzenflow_core::event::context::HeartbeatExecutionPolicy;
+        let stage = StageId::new();
+        let flow_id = obzenflow_core::FlowId::new();
+        let mut app = AppMetricsSnapshot::default();
+        app.stage_metadata.insert(
+            stage,
+            StageMetadata {
+                name: "authorize_payment".to_string(),
+                stage_type: StageType::Transform,
+                flow_name: "payment_gateway_resilience_demo".to_string(),
+                flow_id: Some(flow_id),
+                reference_mode: None,
+            },
+        );
+        app.stage_heartbeat_policy
+            .insert(stage, HeartbeatExecutionPolicy::DormantUntilLive);
+        let view = MetricsReadView {
+            app: Some(Arc::new(app)),
+            ..Default::default()
+        };
+
+        let output = PrometheusProjection::new().render(&view).unwrap();
+
+        assert!(output.contains("# TYPE obzenflow_stage_heartbeat_policy gauge"));
+        assert!(
+            output.lines().any(|line| line
+                == format!(
+                    "obzenflow_stage_heartbeat_policy{{flow=\"payment_gateway_resilience_demo\",flow_id=\"{flow_id}\",stage=\"authorize_payment\",stage_id=\"{stage}\",policy=\"dormant_until_live\"}} 1"
+                )),
+            "{output}"
+        );
+    }
+
     #[test]
     fn activity_seconds_family_renders_each_state() {
         use obzenflow_core::event::observability::{StageActivityKind, StageActivitySeconds};
@@ -3473,6 +4153,7 @@ mod tests {
             StageActivitySeconds::from_fn(|kind| match kind {
                 StageActivityKind::Processing => 0.69,
                 StageActivityKind::WaitingForLimiter => 4.25,
+                StageActivityKind::Calling => 12.9,
                 _ => 0.0,
             }),
         );
@@ -3496,6 +4177,7 @@ mod tests {
             ("waiting_to_retry", "0"),
             ("waiting_for_limiter", "4.25"),
             ("backpressured", "0"),
+            ("calling", "12.9"),
         ] {
             assert!(
                 output.lines().any(|line| line
@@ -3510,7 +4192,7 @@ mod tests {
             .lines()
             .filter(|line| line.starts_with("obzenflow_stage_activity_seconds_total{"))
             .collect();
-        assert_eq!(series.len(), 14);
+        assert_eq!(series.len(), 16);
         let stages: Vec<_> = series
             .iter()
             .filter_map(|line| line.split(",state=").next())

@@ -76,6 +76,19 @@ impl Supervisor for MetricsAggregatorSupervisor {
         base::register_system(self.system_journal.clone(), self.writer_id(), descriptor)
     }
 
+    fn transition_record(
+        &self,
+        _context: &Self::Context,
+        transition: obzenflow_core::event::payloads::supervisor_transition::SupervisorTransitionFact,
+    ) -> base::TransitionRecord {
+        base::record_system_transition(
+            self.system_journal.clone(),
+            self.writer_id(),
+            self.supervisor_kind(),
+            transition,
+        )
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -419,6 +432,7 @@ mod tests {
             system_id,
             stage_metadata: HashMap::new(),
             composite_boundaries: Vec::new(),
+            execution: None,
         }
         .into();
 

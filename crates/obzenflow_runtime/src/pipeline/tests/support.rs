@@ -11,7 +11,10 @@ use crate::stages::common::stage_handle::{StageError, StageEvent, StageHandle};
 use crate::supervised_base::{ChannelBuilder, StateWatcher, SupervisorHandle};
 use async_trait::async_trait;
 use obzenflow_core::event::context::StageType;
-use obzenflow_core::event::{ChainEvent, JournalEvent, SystemEvent};
+use obzenflow_core::event::payloads::supervisor_transition::{
+    SupervisorEventName, SupervisorStateName,
+};
+use obzenflow_core::event::{ChainEvent, JournalEvent, SystemEvent, SystemPayload};
 use obzenflow_core::id::{FlowId, JournalId, SystemId};
 use obzenflow_core::journal::factory::FlowJournalFactory;
 use obzenflow_core::journal::journal_error::JournalError;
@@ -539,6 +542,26 @@ pub(in crate::pipeline) async fn wait_for_state(
     })
     .await
     .unwrap_or_else(|_| panic!("timeout waiting for {label}"));
+}
+
+pub(in crate::pipeline) fn recorded_transitions(
+    rows: &[JournalRecord<SystemPayload>],
+) -> Vec<(SupervisorEventName, SupervisorStateName)> {
+    let mut state = SupervisorStateName::Created;
+    let mut entered = Vec::new();
+    for row in rows {
+        if let SystemPayload::SupervisorTransition { transition, .. } = &row.payload {
+            assert_eq!(transition.from_state, state, "the facts form one chain");
+            state = transition.to_state;
+            entered.push((transition.event, state));
+        }
+    }
+    assert_eq!(
+        state,
+        SupervisorStateName::PublishingFinalMarker,
+        "the chain ends before the final marker"
+    );
+    entered
 }
 
 pub(in crate::pipeline) fn spawn_supervisor_loop(

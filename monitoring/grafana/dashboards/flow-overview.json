@@ -353,7 +353,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "max(sum by (stage) (rate(obzenflow_stage_activity_seconds_total{state=~\"processing|waiting_for_limiter|waiting_to_retry\"}[1m])))",
+          "expr": "max(sum by (stage) (rate(obzenflow_stage_activity_seconds_total{state=~\"processing|calling|waiting_for_limiter|waiting_to_retry\"}[1m])))",
           "range": true,
           "refId": "A"
         }

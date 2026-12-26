@@ -34,7 +34,7 @@ pub enum ErasedSourceOutcome {
 pub struct ErasedSourceInvocation {
     outcome: ErasedSourceOutcome,
     retry_after: Option<Duration>,
-    found_at: Option<Instant>,
+    held_since: Option<Instant>,
 }
 
 impl ErasedSourceInvocation {
@@ -42,7 +42,7 @@ impl ErasedSourceInvocation {
         Self {
             outcome: ErasedSourceOutcome::Completed(completion),
             retry_after: None,
-            found_at: None,
+            held_since: None,
         }
     }
 
@@ -50,7 +50,7 @@ impl ErasedSourceInvocation {
         Self {
             outcome: ErasedSourceOutcome::HandlerError(error),
             retry_after: None,
-            found_at: None,
+            held_since: None,
         }
     }
 
@@ -58,7 +58,7 @@ impl ErasedSourceInvocation {
         Self {
             outcome: ErasedSourceOutcome::HandlerError(error),
             retry_after,
-            found_at: None,
+            held_since: None,
         }
     }
 
@@ -66,12 +66,12 @@ impl ErasedSourceInvocation {
         Self {
             outcome: ErasedSourceOutcome::Fatal(fatal),
             retry_after: None,
-            found_at: None,
+            held_since: None,
         }
     }
 
-    pub(crate) fn with_found_at(mut self, found_at: Option<Instant>) -> Self {
-        self.found_at = found_at;
+    pub(crate) fn with_held_since(mut self, held_since: Option<Instant>) -> Self {
+        self.held_since = held_since;
         self
     }
 
@@ -79,9 +79,8 @@ impl ErasedSourceInvocation {
         self.retry_after
     }
 
-    /// `ErasedSourceInvocation::found_at` is the time at which a push read found its event.
-    pub fn found_at(&self) -> Option<Instant> {
-        self.found_at
+    pub fn held_since(&self) -> Option<Instant> {
+        self.held_since
     }
 
     pub fn into_outcome(self) -> ErasedSourceOutcome {

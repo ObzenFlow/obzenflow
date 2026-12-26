@@ -7,10 +7,11 @@
 //! These DTOs define the observations published by execution and host samplers,
 //! implementing the dual collection pattern for application and infrastructure metrics.
 
-use crate::event::context::StageType;
+use crate::event::context::{HeartbeatExecutionPolicy, StageType};
 use crate::event::observability::{
-    EdgeLivenessState, HttpPullMeasurements, HttpSurfaceRouteMetricsSnapshot, MeasurementWindow,
-    StageActivity, StageActivitySeconds,
+    EdgeLivenessState, EffectCallMeasurements, HttpPullMeasurements,
+    HttpSurfaceRouteMetricsSnapshot, MeasurementWindow, StageActivity, StageActivitySeconds,
+    StageLivenessState,
 };
 use crate::event::payloads::execution_payload::{CircuitState, RateLimiterMode};
 use crate::event::payloads::system_payload::{
@@ -24,7 +25,7 @@ use crate::metrics::composite::{
     CompositeBoundaryTraffic, CompositeContract, CompositeDurationHistogram,
     CompositeDurationInvalid, CompositeMemberHealth,
 };
-use crate::metrics::control_unit::ControlUnit;
+use crate::metrics::control_unit::{ControlUnit, UnitActivity};
 use crate::metrics::DurationBuckets;
 use crate::time::MetricsDuration;
 use serde::{Deserialize, Serialize};
@@ -108,6 +109,8 @@ pub struct AppMetricsSnapshot {
     pub rate_limiter_bucket_tokens: HashMap<ControlUnit, f64>,
     pub rate_limiter_bucket_capacity: HashMap<ControlUnit, f64>,
 
+    pub effect_calls: HashMap<ControlUnit, EffectCallMeasurements>,
+
     /// Backpressure window per edge (upstream, downstream) (FLOWIP-086k).
     pub backpressure_window: HashMap<(StageId, StageId), u64>,
 
@@ -134,12 +137,6 @@ pub struct AppMetricsSnapshot {
 
     /// Total time spent blocked waiting for downstream credits by stage (seconds; monotonic) (FLOWIP-086k).
     pub backpressure_wait_seconds_total: HashMap<StageId, f64>,
-
-    /// Edge liveness state per edge (upstream, downstream) (FLOWIP-063e).
-    ///
-    /// The latest semantic state from `SystemPayload::EdgeLiveness`.
-    /// Reporting encodings belong to the consuming projection.
-    pub edge_liveness_state: HashMap<(StageId, StageId), EdgeLivenessState>,
 
     /// Contract verification metrics per edge (upstream/downstream)
     pub contract_metrics: ContractMetricsSnapshot,
@@ -168,6 +165,9 @@ pub struct AppMetricsSnapshot {
 
     /// Stage metadata for display and categorization
     pub stage_metadata: HashMap<StageId, StageMetadata>,
+
+    #[serde(default)]
+    pub stage_heartbeat_policy: HashMap<StageId, HeartbeatExecutionPolicy>,
 
     /// First event time for each stage (for rate calculation)
     pub stage_first_event_time: HashMap<StageId, chrono::DateTime<chrono::Utc>>,
@@ -318,6 +318,18 @@ pub struct LivenessMetricsSnapshot {
 
     /// Edge idle time (seconds) per edge (upstream, downstream).
     pub edge_idle_seconds: HashMap<(StageId, StageId), f64>,
+
+    #[serde(default)]
+    pub edge_liveness_state: HashMap<(StageId, StageId), EdgeLivenessState>,
+
+    #[serde(default)]
+    pub stage_liveness_state: HashMap<StageId, StageLivenessState>,
+
+    #[serde(default)]
+    pub stage_heartbeats: HashMap<StageId, u64>,
+
+    #[serde(default)]
+    pub unit_activity: HashMap<(ControlUnit, UnitActivity), HashMap<StageId, bool>>,
 }
 
 /// Current AI chunk planning measurements per stage. Historical fact totals
@@ -595,6 +607,7 @@ impl Default for AppMetricsSnapshot {
             rate_limiter_delay_seconds_total: HashMap::new(),
             rate_limiter_bucket_tokens: HashMap::new(),
             rate_limiter_bucket_capacity: HashMap::new(),
+            effect_calls: HashMap::new(),
             backpressure_window: HashMap::new(),
             backpressure_in_flight: HashMap::new(),
             backpressure_credits: HashMap::new(),
@@ -604,7 +617,6 @@ impl Default for AppMetricsSnapshot {
             backpressure_min_reader_seq: HashMap::new(),
             backpressure_writer_seq: HashMap::new(),
             backpressure_wait_seconds_total: HashMap::new(),
-            edge_liveness_state: HashMap::new(),
             contract_metrics: ContractMetricsSnapshot::default(),
             http_surface_metrics: Vec::new(),
             http_pull_metrics: HashMap::new(),
@@ -613,6 +625,7 @@ impl Default for AppMetricsSnapshot {
             retry_metrics: HashMap::new(),
             flow_metrics: None,
             stage_metadata: HashMap::new(),
+            stage_heartbeat_policy: HashMap::new(),
             stage_first_event_time: HashMap::new(),
             stage_last_event_time: HashMap::new(),
             stage_lifecycle_states: HashMap::new(),

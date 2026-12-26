@@ -3,13 +3,8 @@
 // https://obzenflow.dev
 
 //! Backpressure-aware pending output drain loop
-//!
-//! `drain_one_pending()` handles the full bypass-pulse / reserve-or-requeue /
-//! commit-and-reset cycle for a single pending output event. Supervisors call
-//! this in a `while let` loop to flush their `pending_outputs` queue.
 
 use crate::messaging::DeliveredRecord;
-use crate::stages::common::backpressure_activity_pulse::BackpressureActivityPulse;
 use crate::stages::common::control_strategies::{CreditWaker, WakeOn};
 use crate::stages::common::supervision::suspension::suspend_until;
 use obzenflow_core::event::payloads::execution_payload::{BackpressureFact, ExecutionPayload};
@@ -99,7 +94,6 @@ pub(crate) struct DrainRequest<'a> {
     pub pending_parent: Option<&'a DeliveredRecord<ChainPayload>>,
     pub instrumentation: &'a Arc<StageInstrumentation>,
     pub backpressure_writer: &'a BackpressureWriter,
-    pub backpressure_pulse: &'a mut BackpressureActivityPulse,
     pub backpressure_stall: &'a mut StallEpisode,
     pub output_contract: Option<&'a OutcomeContract>,
     pub pending_outputs: &'a mut VecDeque<PendingOutput>,
@@ -117,7 +111,6 @@ pub(crate) async fn drain_one_pending(
         pending_parent,
         instrumentation,
         backpressure_writer,
-        backpressure_pulse,
         backpressure_stall,
         output_contract,
         pending_outputs,
@@ -131,7 +124,6 @@ pub(crate) async fn drain_one_pending(
         pending_parent,
         instrumentation,
         backpressure_writer,
-        backpressure_pulse: &mut *backpressure_pulse,
         backpressure_stall: &mut *backpressure_stall,
         output_contract,
         pending_outputs: &mut *pending_outputs,
@@ -147,13 +139,6 @@ pub(crate) async fn drain_one_pending(
             let measured = wait_started.elapsed();
             drop(credit);
             backpressure_writer.record_wait(measured);
-            emit_blocked_pulse(
-                measured,
-                instrumentation,
-                backpressure_writer,
-                backpressure_pulse,
-            )
-            .await;
             Ok(DrainOutcome::BackedOff)
         }
     }
@@ -168,7 +153,6 @@ pub(crate) struct DirectFactLeaseRequest<'a> {
     pub flow_context: &'a FlowContext,
     pub data_journal: &'a Arc<dyn Journal<ChainEvent>>,
     pub instrumentation: &'a Arc<StageInstrumentation>,
-    pub backpressure_pulse: &'a mut BackpressureActivityPulse,
     pub backpressure_stall: &'a mut StallEpisode,
     pub heartbeat_state: Option<&'a Arc<HeartbeatState>>,
 }
@@ -183,7 +167,6 @@ pub(crate) async fn acquire_direct_fact_lease(
         flow_context,
         data_journal,
         instrumentation,
-        backpressure_pulse,
         backpressure_stall,
         heartbeat_state,
     } = request;
@@ -240,7 +223,6 @@ pub(crate) async fn acquire_direct_fact_lease(
             let measured = wait_started.elapsed();
             drop(credit);
             writer.record_wait(measured);
-            emit_blocked_pulse(measured, instrumentation, writer, backpressure_pulse).await;
             Ok(None)
         }
     }
@@ -275,7 +257,6 @@ pub(crate) async fn drain_one_pending_resolve(
         pending_parent,
         instrumentation,
         backpressure_writer,
-        backpressure_pulse,
         backpressure_stall,
         output_contract,
         pending_outputs,
@@ -319,10 +300,6 @@ pub(crate) async fn drain_one_pending_resolve(
                 return Err(error);
             }
 
-            // Reconstruction never blocks (FLOWIP-115e): a reconstruction-scoped
-            // output reserves in track mode, so the accounting stays true for the
-            // resume handoff while no wait, ceiling, stall fact, or pulse exists
-            // on this path. The scope is the one frozen at production time.
             if pending.scope.is_deterministic_replay() {
                 let reservation = backpressure_writer.reserve_reconstructed(1);
                 committer
@@ -339,11 +316,6 @@ pub(crate) async fn drain_one_pending_resolve(
                 backpressure_stall.end();
                 return Ok(DrainAttempt::Committed { was_data: true });
             }
-
-            // Debug-only: emit activity pulses even when bypass is enabled, so
-            // operators can see what *would* have blocked (FLOWIP-086k).
-            emit_bypass_pulse_if_needed(instrumentation, backpressure_writer, backpressure_pulse)
-                .await;
 
             let Some(reservation) = backpressure_writer.reserve(1) else {
                 let verdict = backpressure_writer
@@ -438,31 +410,6 @@ pub(crate) async fn drain_one_pending_resolve(
     .await
 }
 
-/// Emit a bypass-mode activity pulse when credit would have been zero.
-async fn emit_bypass_pulse_if_needed(
-    instrumentation: &Arc<StageInstrumentation>,
-    backpressure_writer: &BackpressureWriter,
-    backpressure_pulse: &mut BackpressureActivityPulse,
-) {
-    if !BackpressureWriter::is_bypass_enabled() {
-        return;
-    }
-
-    let Some((min_credit, limiting)) = backpressure_writer.min_downstream_credit_detail() else {
-        return;
-    };
-
-    if min_credit >= 1 {
-        return;
-    }
-
-    backpressure_pulse.record_delay(std::time::Duration::ZERO, Some(min_credit), Some(limiting));
-
-    if let Some(pulse) = backpressure_pulse.maybe_emit() {
-        instrumentation.observe(pulse);
-    }
-}
-
 async fn emit_stalled_fact(
     stage_id: StageId,
     flow_context: &FlowContext,
@@ -538,22 +485,5 @@ async fn emit_poison_eof(
             journal_error = %e,
             "Failed to append backpressure poison EOF"
         );
-    }
-}
-
-pub(crate) async fn emit_blocked_pulse(
-    measured: std::time::Duration,
-    instrumentation: &Arc<StageInstrumentation>,
-    backpressure_writer: &BackpressureWriter,
-    backpressure_pulse: &mut BackpressureActivityPulse,
-) {
-    if let Some((min_credit, limiting)) = backpressure_writer.min_downstream_credit_detail() {
-        backpressure_pulse.record_delay(measured, Some(min_credit), Some(limiting));
-    } else {
-        backpressure_pulse.record_delay(measured, None, None);
-    }
-
-    if let Some(pulse) = backpressure_pulse.maybe_emit() {
-        instrumentation.observe(pulse);
     }
 }

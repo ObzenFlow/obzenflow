@@ -9,10 +9,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use obzenflow_core::event::context::StageType;
-use obzenflow_core::event::observability::{CaptureReason, TimingMeasurements};
+use obzenflow_core::event::observability::{CaptureReason, StageActivityKind, TimingMeasurements};
 use obzenflow_core::event::payloads::execution_payload::{ExecutionPayload, JoinPhaseFact};
 use obzenflow_core::event::payloads::flow_control_payload::{
     EofCause, EofKind, FlowControlPayload,
+};
+use obzenflow_core::event::payloads::supervisor_transition::{
+    SupervisorEventName as V, SupervisorStateName as N, SupervisorTransitionFact,
 };
 use obzenflow_core::event::vector_clock::VectorClock;
 use obzenflow_core::event::{ChainEventFactory, ChainPayload};
@@ -37,14 +40,16 @@ use crate::backpressure::{BackpressurePlan, BackpressureRegistry, BackpressureWr
 use crate::execution::{RuntimeExecution, RuntimeMode};
 use crate::feed_plan::OutcomeContract;
 use crate::message_bus::FsmMessageBus;
-use crate::messaging::upstream_subscription::ReaderFrontier;
+use crate::messaging::upstream_subscription::{
+    ReaderFrontier, ReaderSelectionPolicy, RecordedOrder,
+};
 use crate::messaging::DeliveredRecord;
 use crate::metrics::instrumentation::StageInstrumentation;
-use crate::stages::common::backpressure_activity_pulse::BackpressureActivityPulse;
 use crate::stages::common::control_strategies::JonestownSignalStrategy;
 use crate::stages::common::handler_error::HandlerError;
 use crate::stages::common::handlers::join::TypedJoinHandlerAdapter;
 use crate::stages::common::handlers::{JoinReferenceView, TypedJoinHandler, UnifiedJoinHandler};
+use crate::stages::common::heartbeat::{HeartbeatHandle, HeartbeatState};
 use crate::stages::common::supervision::catch_up::test_support::{
     caught_up_through, context, open_at, RecordingJournal,
 };
@@ -160,7 +165,6 @@ impl Join {
             pending_outputs: VecDeque::new(),
             pending_parent: None,
             pending_subscription_ack: None,
-            backpressure_pulse: BackpressureActivityPulse::new(),
             backpressure_stall: Default::default(),
             heartbeat: None,
             recorded: None,
@@ -421,7 +425,6 @@ async fn enriching_join(copies: usize) -> EnrichingJoin {
         pending_outputs: VecDeque::new(),
         pending_parent: None,
         pending_subscription_ack: None,
-        backpressure_pulse: BackpressureActivityPulse::new(),
         backpressure_stall: Default::default(),
         heartbeat: None,
         recorded: None,
@@ -518,6 +521,106 @@ async fn join_output_credit_wait_counts_duration() {
 }
 
 #[tokio::test]
+async fn join_live_fact_carries_context() {
+    let join = enriching_join(1).await;
+    join.supervisor
+        .transition_record(
+            &join.ctx,
+            SupervisorTransitionFact {
+                from_state: N::Starting,
+                event: V::ActivationCompleted,
+                to_state: N::Hydrating,
+            },
+        )
+        .await
+        .unwrap();
+    let rows = join.data_journal.read_all_unordered().await.unwrap();
+    assert!(rows[0].envelope.observability.is_some());
+}
+
+async fn quiet_input_wait(
+    join: &mut EnrichingJoin,
+    state: &JoinState,
+    heartbeat: &HeartbeatState,
+) -> f64 {
+    use crate::supervised_base::HandlerSupervised;
+    let waited = || {
+        heartbeat
+            .activity_seconds()
+            .get(StageActivityKind::WaitingOnQuietInput)
+    };
+    let before = waited();
+    join.supervisor
+        .dispatch_state(state, &mut join.ctx)
+        .await
+        .expect("dispatch the join");
+    waited() - before
+}
+
+#[tokio::test]
+async fn join_held_record_reports_wait() {
+    for reads in [LiveReads::Canonical, LiveReads::Recorded] {
+        let mut join = enriching_join(1).await;
+        let heartbeat = HeartbeatState::new(vec![join.stream]);
+        let resources = join.ctx.resources_mut().unwrap();
+        for factory in [
+            &mut resources.reference_subscription_factory,
+            &mut resources.stream_subscription_factory,
+        ] {
+            match reads {
+                LiveReads::Recorded => factory.entered_generation = ReaderGeneration(1),
+                _ => factory.reader_selection = ReaderSelectionPolicy::CanonicalMerge,
+            }
+        }
+        resources.recorded_order = matches!(reads, LiveReads::Recorded).then(RecordedOrder::live);
+        resources.heartbeat = Some(HeartbeatHandle::unsampled(heartbeat.clone()));
+        JoinAction::<FanoutHandler>::AllocateResources
+            .execute_resources(resources)
+            .await
+            .expect("allocate the join's subscriptions");
+        let live = JoinState::Live(JoinLive {
+            reading: reading(JoinPlan::new(JoinReferenceMode::Live, None, reads)),
+            reads,
+        });
+
+        let both_idle = quiet_input_wait(&mut join, &live, &heartbeat).await;
+        assert_eq!(both_idle, 0.0, "{reads:?}");
+
+        join.order(1).await;
+        let order_held = quiet_input_wait(&mut join, &live, &heartbeat).await;
+        assert!(order_held > 0.0, "{reads:?}");
+    }
+}
+
+#[tokio::test]
+async fn enriching_held_record_reports_wait() {
+    use crate::stages::source::finite::fsm::tests::TestJournal;
+    use obzenflow_core::journal::journal_owner::JournalOwner;
+
+    let mut join = enriching_join(1).await;
+    let quiet = StageId::new();
+    let quiet_journal: Arc<dyn Journal<ChainEvent>> =
+        Arc::new(TestJournal::new(JournalOwner::stage(quiet)));
+    let heartbeat = HeartbeatState::new(vec![join.stream, quiet]);
+    let resources = join.ctx.resources_mut().unwrap();
+    resources.stream_subscription_factory = SubscriptionFactory::new(HashMap::new()).bind(&[
+        (join.stream, join.stream_journal.clone()),
+        (quiet, quiet_journal),
+    ]);
+    resources.stream_subscription_factory.reader_selection = ReaderSelectionPolicy::CanonicalMerge;
+    resources.heartbeat = Some(HeartbeatHandle::unsampled(heartbeat.clone()));
+    JoinAction::<FanoutHandler>::AllocateResources
+        .execute_resources(resources)
+        .await
+        .expect("allocate the join's subscriptions");
+    let enriching = to_end(plan(JoinReferenceMode::FiniteEof, None));
+
+    join.order(1).await;
+    let order_held = quiet_input_wait(&mut join, &enriching, &heartbeat).await;
+    assert!(order_held > 0.0);
+}
+
+#[tokio::test]
 async fn join_unmatched_row_publishes_duration() {
     let mut join = enriching_join(0).await;
     join.order(1).await;
@@ -573,6 +676,9 @@ fn shape(action: &JoinAction<Handler>) -> String {
         JoinAction::SendCompletion => "completion".to_string(),
         JoinAction::SendFailure { .. } => "failure".to_string(),
         JoinAction::Cleanup => "cleanup".to_string(),
+        JoinAction::Host(SupervisorAction::RecordTransition(fact)) => {
+            format!("record {:?}", fact.to_state)
+        }
         JoinAction::Host(SupervisorAction::CloseMailbox) => "close_mailbox".to_string(),
         JoinAction::Host(SupervisorAction::SettlePublications) => "settle".to_string(),
         JoinAction::Host(SupervisorAction::Emit(event)) => format!("emit {}", event.variant_name()),
@@ -714,7 +820,10 @@ async fn each_plan_opens_on_its_first_phase() {
         ),
     ] {
         let mut join = Join::new(JoinState::Starting(plan), None, Vec::new());
-        assert!(join.send(JoinEvent::ActivationCompleted).await.is_empty());
+        assert_eq!(
+            join.send(JoinEvent::ActivationCompleted).await,
+            [format!("record {opens}")]
+        );
         assert_eq!(join.state().variant_name(), opens, "{plan:?}");
         assert_eq!(reading_of(join.state()).plan, plan);
     }
@@ -754,7 +863,15 @@ async fn hydration_completes_when_every_catalog_witness_ends_naturally_in_either
                 not_crossing(),
             )))
             .await;
-        assert_eq!(completed, ["forward", "heartbeat", "enriching_entered 0"]);
+        assert_eq!(
+            completed,
+            [
+                "record Enriching",
+                "forward",
+                "heartbeat",
+                "enriching_entered 0"
+            ]
+        );
         assert!(matches!(
             join.state(),
             JoinState::Enriching(JoinEnrichment::Holding(_))
@@ -777,7 +894,10 @@ async fn a_plan_with_no_batch_stream_goes_from_hydrating_straight_to_live() {
             not_crossing(),
         )))
         .await;
-    assert_eq!(actions, ["forward", "heartbeat", "live_entered 0"]);
+    assert_eq!(
+        actions,
+        ["record Live", "forward", "heartbeat", "live_entered 0"]
+    );
     assert_eq!(join.state().variant_name(), "Live");
 }
 
@@ -799,7 +919,10 @@ async fn a_hydration_left_open_drains_at_flush_with_no_clock() {
             not_crossing(),
         )))
         .await;
-    assert_eq!(actions, ["forward", "heartbeat", "release"]);
+    assert_eq!(
+        actions,
+        ["record Draining", "forward", "heartbeat", "release"]
+    );
     let drain = draining(join.state());
     assert_eq!(drain.step, DrainStep::Flush);
     assert_eq!(drain.worst_eof, Some(EofKind::Poison));
@@ -843,7 +966,7 @@ async fn a_holding_batch_goes_live_on_its_witnesses_and_drains_when_left_open() 
             not_crossing(),
         )))
         .await;
-    assert_eq!(actions, ["forward", "live_entered 0"]);
+    assert_eq!(actions, ["record Live", "forward", "live_entered 0"]);
     assert_eq!(join.state().variant_name(), "Live");
 
     let mut join = Join::new(holding(plan), Some(witnesses), Vec::new());
@@ -855,7 +978,7 @@ async fn a_holding_batch_goes_live_on_its_witnesses_and_drains_when_left_open() 
             not_crossing(),
         )))
         .await;
-    assert_eq!(actions, ["forward", "release"]);
+    assert_eq!(actions, ["record Draining", "forward", "release"]);
     let drain = draining(join.state());
     assert_eq!(drain.step, DrainStep::Flush);
     assert_eq!(drain.clock, Some(clock_of(orders.stage_id)));
@@ -875,7 +998,7 @@ async fn a_batch_with_no_live_phase_drains_at_finalize_when_its_stream_ends() {
     let ended = eof(orders.stage_id, EofKind::Natural, true, not_crossing());
     let final_eof = ended.envelope.clone();
     let actions = join.send(JoinEvent::StreamEofRead(ended)).await;
-    assert_eq!(actions, ["forward", "release"]);
+    assert_eq!(actions, ["record Draining", "forward", "release"]);
     let drain = draining(join.state());
     assert_eq!(drain.step, DrainStep::Finalize { final_eof });
     assert_eq!(drain.worst_eof, Some(EofKind::Natural));
@@ -890,7 +1013,7 @@ async fn a_batch_with_no_live_phase_drains_at_finalize_when_its_stream_ends() {
             not_crossing(),
         )))
         .await;
-    assert_eq!(actions[0], "failure");
+    assert_eq!(actions[..2], ["record Failing", "failure"]);
     match join.state() {
         JoinState::Failing(cause) => assert_eq!(
             cause,
@@ -924,7 +1047,7 @@ async fn a_finite_eof_batch_reads_its_stream_to_the_end_then_finalizes() {
     let final_eof = ended.envelope.clone();
     assert_eq!(
         join.send(JoinEvent::StreamEofRead(ended)).await,
-        ["forward", "release"]
+        ["record Draining", "forward", "release"]
     );
     let drain = draining(join.state());
     assert_eq!(drain.step, DrainStep::Finalize { final_eof });
@@ -950,7 +1073,7 @@ async fn live_ends_only_on_the_stream_eof_that_ends_its_reads() {
     let final_eof = ended.envelope.clone();
     assert_eq!(
         join.send(JoinEvent::StreamEofRead(ended)).await,
-        ["forward", "release"]
+        ["record Draining", "forward", "release"]
     );
     let drain = draining(join.state());
     assert_eq!(drain.step, DrainStep::Finalize { final_eof });
@@ -979,6 +1102,7 @@ async fn the_drain_runs_its_steps_in_order() {
     assert_eq!(
         actions,
         [
+            "record Finalizing",
             "author_eof Poison",
             "completion",
             "cleanup",
@@ -996,7 +1120,10 @@ async fn the_drain_runs_its_steps_in_order() {
         clock: None,
     };
     let mut join = Join::new(JoinState::Draining(early), None, Vec::new());
-    assert_eq!(join.send(JoinEvent::DrainComplete).await[0], "failure");
+    assert_eq!(
+        join.send(JoinEvent::DrainComplete).await[..2],
+        ["record Failing", "failure"]
+    );
     assert_eq!(join.state().variant_name(), "Failing");
 
     let flushed = JoinDrain {
@@ -1006,7 +1133,10 @@ async fn the_drain_runs_its_steps_in_order() {
         clock: None,
     };
     let mut join = Join::new(JoinState::Draining(flushed), None, Vec::new());
-    assert_eq!(join.send(JoinEvent::DrainStepEnded).await[0], "failure");
+    assert_eq!(
+        join.send(JoinEvent::DrainStepEnded).await[..2],
+        ["record Failing", "failure"]
+    );
     assert_eq!(join.state().variant_name(), "Failing");
 }
 
@@ -1028,13 +1158,13 @@ async fn the_join_authors_its_eof_with_the_clock_of_the_eof_that_ended_its_readi
         .handle(JoinEvent::DrainComplete, &mut join.ctx)
         .await
         .expect("the join drains");
-    match &actions[0] {
+    match &actions[1] {
         JoinAction::AuthorEof { kind, cause, clock } => {
             assert_eq!(*kind, EofKind::Natural);
             assert_eq!(*cause, EofCause::Input);
             assert_eq!(clock.as_ref(), Some(&clock_of(orders)));
         }
-        other => panic!("the join authors its EOF first, found {other:?}"),
+        other => panic!("the join authors its EOF after its record, found {other:?}"),
     }
 }
 
@@ -1100,7 +1230,13 @@ async fn a_stream_eof_that_completes_a_crossing_forwards_after_it_and_drains() {
         .await;
     assert_eq!(
         actions,
-        ["watermarks through 1", "boundary 1", "forward", "release"]
+        [
+            "record Draining",
+            "watermarks through 1",
+            "boundary 1",
+            "forward",
+            "release"
+        ]
     );
     assert_eq!(join.state().variant_name(), "Draining");
 }
@@ -1126,6 +1262,7 @@ async fn a_hold_eof_that_completes_a_crossing_promotes_before_the_forward() {
     assert_eq!(
         actions,
         [
+            "record Enriching",
             "watermarks through 1",
             "boundary 1",
             "promote Stream 1",
@@ -1365,7 +1502,15 @@ async fn each_plan_hydrates_into_the_phase_it_names() {
     let live_only = then_live(vec![prices.clone()], Vec::new(), LiveStream::Present);
 
     let (plan, actions, state) = hydrate(&prices, JoinReferenceMode::FiniteEof, None).await;
-    assert_eq!(actions, ["forward", "heartbeat", "enriching_entered 0"]);
+    assert_eq!(
+        actions,
+        [
+            "record Enriching",
+            "forward",
+            "heartbeat",
+            "enriching_entered 0"
+        ]
+    );
     assert_eq!(
         state,
         JoinState::Enriching(JoinEnrichment::ToEnd(loaded(plan)))
@@ -1374,7 +1519,15 @@ async fn each_plan_hydrates_into_the_phase_it_names() {
     for witnesses in [batch, batch_only] {
         let (plan, actions, state) =
             hydrate(&prices, JoinReferenceMode::FiniteThenLive, Some(witnesses)).await;
-        assert_eq!(actions, ["forward", "heartbeat", "enriching_entered 0"]);
+        assert_eq!(
+            actions,
+            [
+                "record Enriching",
+                "forward",
+                "heartbeat",
+                "enriching_entered 0"
+            ]
+        );
         assert_eq!(
             state,
             JoinState::Enriching(JoinEnrichment::Holding(JoinHold::new(loaded(plan))))
@@ -1383,7 +1536,10 @@ async fn each_plan_hydrates_into_the_phase_it_names() {
 
     let (plan, actions, state) =
         hydrate(&prices, JoinReferenceMode::FiniteThenLive, Some(live_only)).await;
-    assert_eq!(actions, ["forward", "heartbeat", "live_entered 0"]);
+    assert_eq!(
+        actions,
+        ["record Live", "forward", "heartbeat", "live_entered 0"]
+    );
     assert_eq!(
         state,
         JoinState::Live(JoinLive {
@@ -1440,4 +1596,134 @@ async fn live_reads_by_the_policy_its_plan_was_built_with() {
         "{:?}",
         join.state()
     );
+}
+
+async fn transition_facts(join: &mut Join, events: Vec<JoinEvent>) -> Vec<(N, V, N)> {
+    let mut facts = Vec::new();
+    for event in events {
+        let actions = join
+            .machine
+            .handle(event, &mut join.ctx)
+            .await
+            .expect("the join machine handles the fact");
+        facts.extend(actions.iter().filter_map(|action| match action {
+            JoinAction::Host(SupervisorAction::RecordTransition(fact)) => {
+                Some((fact.from_state, fact.event, fact.to_state))
+            }
+            _ => None,
+        }));
+    }
+    facts
+}
+
+#[tokio::test]
+async fn join_transitions_write_ordered_facts() {
+    use crate::stages::common::stage_handle::FORCE_SHUTDOWN_MESSAGE;
+    let (prices, orders) = (witness("prices"), witness("orders"));
+    let witnesses = then_live(
+        vec![prices.clone()],
+        vec![orders.clone()],
+        LiveStream::Present,
+    );
+    let batch = plan(JoinReferenceMode::FiniteThenLive, Some(&witnesses));
+    let mut live_join = Join::new(
+        JoinState::Created(plan(JoinReferenceMode::Live, None)),
+        None,
+        Vec::new(),
+    );
+    let mut facts = transition_facts(
+        &mut live_join,
+        vec![
+            JoinEvent::Initialize,
+            JoinEvent::InitializationCompleted,
+            JoinEvent::Ready,
+            JoinEvent::ActivationCompleted,
+            JoinEvent::StreamEofRead(eof(orders.stage_id, EofKind::Natural, true, not_crossing())),
+            JoinEvent::DrainStepEnded,
+            JoinEvent::DrainComplete,
+            JoinEvent::FinalizationCompleted,
+        ],
+    )
+    .await;
+    assert_eq!(live_join.state().variant_name(), "Drained");
+    let mut batch_join = Join::new(hydrating(batch), Some(witnesses), Vec::new());
+    facts.extend(
+        transition_facts(
+            &mut batch_join,
+            vec![
+                JoinEvent::ReferenceEofRead(eof(
+                    prices.stage_id,
+                    EofKind::Natural,
+                    true,
+                    not_crossing(),
+                )),
+                JoinEvent::StreamEofRead(eof(
+                    orders.stage_id,
+                    EofKind::Natural,
+                    false,
+                    not_crossing(),
+                )),
+                JoinEvent::Error("lost".into()),
+                JoinEvent::TerminationSettled,
+            ],
+        )
+        .await,
+    );
+    let mut cancelled_join = Join::new(
+        to_end(plan(JoinReferenceMode::FiniteEof, None)),
+        None,
+        Vec::new(),
+    );
+    facts.extend(
+        transition_facts(
+            &mut cancelled_join,
+            vec![
+                JoinEvent::Error(FORCE_SHUTDOWN_MESSAGE.into()),
+                JoinEvent::Error(FORCE_SHUTDOWN_MESSAGE.into()),
+                JoinEvent::Error("lost".into()),
+                JoinEvent::TerminationSettled,
+            ],
+        )
+        .await,
+    );
+    assert_eq!(
+        facts,
+        [
+            (N::Created, V::Initialize, N::Initializing),
+            (N::Initializing, V::InitializationCompleted, N::Initialized),
+            (N::Initialized, V::Ready, N::Starting),
+            (N::Starting, V::ActivationCompleted, N::Live),
+            (N::Live, V::StreamEofRead, N::Draining),
+            (N::Draining, V::DrainComplete, N::Finalizing),
+            (N::Hydrating, V::ReferenceEofRead, N::Enriching),
+            (N::Enriching, V::StreamEofRead, N::Live),
+            (N::Live, V::Error, N::Failing),
+            (N::Enriching, V::Error, N::Cancelling),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn join_watermark_crossing_omits_fact() {
+    let witnesses = then_live(
+        vec![witness("prices")],
+        vec![witness("orders")],
+        LiveStream::Present,
+    );
+    let then_live_plan = plan(JoinReferenceMode::FiniteThenLive, Some(&witnesses));
+    for state in [
+        hydrating(then_live_plan),
+        holding(then_live_plan),
+        to_end(plan(JoinReferenceMode::FiniteEof, None)),
+        live(then_live_plan),
+    ] {
+        let mut join = Join::new(state, Some(witnesses.clone()), Vec::new());
+        assert!(transition_facts(&mut join, vec![watermark(1)])
+            .await
+            .is_empty());
+        assert!(matches!(
+            reading_of(join.state()).catch_up,
+            CatchUpState::Reconstructing { .. }
+        ));
+    }
 }

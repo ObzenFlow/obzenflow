@@ -22,6 +22,7 @@ use obzenflow_core::event::observability::ObservationRecorder;
 use obzenflow_core::event::payloads::execution_payload::{
     CircuitBreakerRejectionReason, SourcePollErrorKind,
 };
+use obzenflow_runtime::effects::UnitActivityGuard;
 use obzenflow_runtime::stages::source::strategies::{
     CompletionContext, CompletionDecision, CompletionGate,
 };
@@ -34,6 +35,7 @@ pub(super) struct SourceProbeGuard {
     probe_in_flight: Arc<AtomicU32>,
     source_pending_probe: Arc<Mutex<Option<u64>>>,
     generation: u64,
+    probe: Option<UnitActivityGuard>,
     released: bool,
 }
 
@@ -47,8 +49,14 @@ impl SourceProbeGuard {
             probe_in_flight,
             source_pending_probe,
             generation,
+            probe: None,
             released: false,
         }
+    }
+
+    fn with_probe(mut self, probe: Option<UnitActivityGuard>) -> Self {
+        self.probe = probe;
+        self
     }
 }
 
@@ -115,12 +123,28 @@ impl SourcePolicy for CircuitBreakerSourcePolicy {
                     if let Some(event) = event {
                         ctx.write_control_event(*event);
                     }
+                    let holds = ctx.middleware_context_mut().input_holds();
                     return SourceAdmission::Admit(guard.map(|guard| {
-                        Box::new(guard) as Box<dyn crate::middleware::SourceAdmissionGuard>
+                        let probe = holds.and_then(|holds| {
+                            holds.mark_probe(self.breaker.unit(), self.breaker.surface())
+                        });
+                        Box::new(guard.with_probe(probe))
+                            as Box<dyn crate::middleware::SourceAdmissionGuard>
                     }));
                 }
                 SourceAdmit::Pause(delay) => {
-                    tokio::time::sleep(delay).await;
+                    match ctx.middleware_context_mut().input_holds().cloned() {
+                        Some(holds) => {
+                            holds
+                                .wait_for_breaker(
+                                    self.breaker.unit(),
+                                    self.breaker.surface(),
+                                    delay,
+                                )
+                                .await
+                        }
+                        None => tokio::time::sleep(delay).await,
+                    }
                 }
             }
         }
@@ -283,10 +307,13 @@ impl CircuitBreakerMiddleware {
                 if let Some(event) = transition_event {
                     ctx.write_control_event(event);
                 }
+                ctx.insert::<CircuitBreakerIsProbe>(probe.is_some());
                 if let Some((generation, guard)) = probe {
-                    ctx.insert::<CircuitBreakerIsProbe>(true);
+                    let probe = ctx
+                        .input_holds()
+                        .and_then(|holds| holds.mark_probe(&self.unit, &self.surface));
                     ctx.insert::<CircuitBreakerProbeGeneration>(generation);
-                    ctx.insert::<CircuitBreakerProbeSlot>(guard);
+                    ctx.insert::<CircuitBreakerProbeSlot>(guard.with_probe(probe));
                 }
                 PolicyAdmission::Admit
             }
@@ -505,5 +532,52 @@ mod tests {
         );
 
         assert_eq!(breaker.failures_total.load(Ordering::Relaxed), 1);
+    }
+
+    #[cfg(feature = "test-support")]
+    #[tokio::test(start_paused = true)]
+    async fn source_open_breaker_marks_unit() {
+        use crate::middleware::control::test_support::ticking_stage::{ticks, TickingStage};
+        use obzenflow_core::event::observability::StageActivityKind;
+        use obzenflow_core::metrics::{ControlSurface, UnitActivity};
+
+        let policy = CircuitBreakerSourcePolicy {
+            breaker: Arc::new(CircuitBreakerMiddleware::with_cooldown_for_stage(
+                1,
+                Duration::from_secs(5),
+                StageId::new(),
+                "stage".into(),
+                ControlSurface::SourcePoll,
+            )),
+        };
+        let stage = TickingStage::new();
+        let mut ctx = SourcePolicyCtx::new(WriterId::from(StageId::new()));
+        *ctx.middleware_context_mut() = MiddlewareContext::with_scope(
+            obzenflow_core::MiddlewareExecutionScope::LiveSourceBoundary,
+        )
+        .with_input_holds(stage.holds.clone());
+        policy.observe(
+            &SourcePollOutcome::Failed {
+                error: &SourceError::Transport(SourceDiagnosticReason::InputUnavailable.into()),
+                poll_duration: Duration::from_millis(5),
+            },
+            &mut ctx,
+        );
+        let admitting = tokio::spawn(async move { policy.admit(&mut ctx).await });
+        tokio::task::yield_now().await;
+
+        ticks(2).await;
+        assert_eq!(stage.reading(UnitActivity::WaitingForBreaker), Some(true));
+        assert!(stage.seconds(StageActivityKind::WaitingToRetry) > 0.0);
+
+        ticks(4).await;
+        let admission = admitting.await.expect("the breaker admits a probe");
+        ticks(1).await;
+        assert_eq!(stage.reading(UnitActivity::WaitingForBreaker), Some(false));
+        assert_eq!(stage.reading(UnitActivity::ProbeInProgress), Some(true));
+
+        drop(admission);
+        ticks(1).await;
+        assert_eq!(stage.reading(UnitActivity::ProbeInProgress), Some(false));
     }
 }

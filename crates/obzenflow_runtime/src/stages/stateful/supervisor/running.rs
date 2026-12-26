@@ -79,7 +79,6 @@ pub(super) async fn dispatch_accumulating<
             pending_parent: ctx.last_consumed_envelope.as_ref(),
             instrumentation: &ctx.instrumentation,
             backpressure_writer: &ctx.backpressure_writer,
-            backpressure_pulse: &mut ctx.backpressure_pulse,
             backpressure_stall: &mut ctx.backpressure_stall,
             output_contract: Some(&ctx.output_contract),
             pending_outputs: &mut ctx.pending_outputs,
@@ -293,7 +292,7 @@ pub(super) async fn dispatch_accumulating<
                         .as_ref()
                         .and_then(|subscription| subscription.last_delivered_upstream_stage());
                     if let (Some(heartbeat), Some(upstream)) = (&ctx.heartbeat, upstream_stage) {
-                        heartbeat.state.record_data_read(upstream, event_id);
+                        heartbeat.state.record_data_read(upstream);
                     }
 
                     let heartbeat_state = ctx.heartbeat.as_ref().map(|h| h.state.clone());
@@ -548,11 +547,9 @@ pub(super) async fn dispatch_accumulating<
             Ok(EventLoopDirective::Continue)
         }
         PollResult::NoEvents => {
-            // FLOWIP-095d: a canonical merge that delivered nothing because an
-            // input is quiet is idle-by-rule; name the awaited input.
             crate::stages::common::heartbeat::note_merge_wait(
                 ctx.heartbeat.as_ref(),
-                sup.subscription.as_ref().and_then(|s| s.merge_wait()),
+                sup.subscription.as_ref().and_then(|s| s.held_record_wait()),
             );
 
             // No events available right now.
@@ -659,7 +656,6 @@ pub(super) async fn dispatch_emitting<
                 pending_parent: ctx.last_consumed_envelope.as_ref(),
                 instrumentation: &ctx.instrumentation,
                 backpressure_writer: &ctx.backpressure_writer,
-                backpressure_pulse: &mut ctx.backpressure_pulse,
                 backpressure_stall: &mut ctx.backpressure_stall,
                 output_contract: Some(&ctx.output_contract),
                 pending_outputs: &mut ctx.pending_outputs,

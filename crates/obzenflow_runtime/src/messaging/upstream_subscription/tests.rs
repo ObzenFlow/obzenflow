@@ -3004,6 +3004,28 @@ fn delivered(subscription: &UpstreamSubscription<ChainEvent>) -> Vec<u64> {
 }
 
 #[tokio::test]
+async fn merge_idle_inputs_returns_no_wait() {
+    let (mut subscription, _, _) = canonical_pair("upstream_a", "upstream_b").await;
+
+    let poll = subscription.poll_next_with_state("test_fsm", None).await;
+    assert!(matches!(poll, PollResult::NoEvents));
+    assert!(subscription.merge_wait().is_some());
+    assert!(subscription.held_record_wait().is_none());
+}
+
+#[tokio::test]
+async fn merge_held_eof_returns_no_wait() {
+    let (mut subscription, (stage_a, journal_a), _) =
+        canonical_pair("upstream_a", "upstream_b").await;
+    journal_a.append_with_clock(merge_authored_eof(stage_a), VectorClock::new());
+
+    let poll = subscription.poll_next_with_state("test_fsm", None).await;
+    assert!(matches!(poll, PollResult::NoEvents));
+    assert_eq!(subscription.held_head_count(), 1);
+    assert!(subscription.held_record_wait().is_none());
+}
+
+#[tokio::test]
 async fn canonical_merge_waits_while_any_input_is_quiet() {
     let (mut subscription, (stage_a, journal_a), (stage_b, journal_b)) =
         canonical_pair("upstream_a", "upstream_b").await;

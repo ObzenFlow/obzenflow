@@ -233,7 +233,6 @@ pub(super) async fn flush_pending_outputs<
             pending_parent: ctx.pending_parent.as_ref(),
             instrumentation: &ctx.instrumentation,
             backpressure_writer: &ctx.backpressure_writer,
-            backpressure_pulse: &mut ctx.backpressure_pulse,
             backpressure_stall: &mut ctx.backpressure_stall,
             output_contract: Some(&ctx.output_contract),
             pending_outputs: &mut ctx.pending_outputs,

@@ -140,6 +140,11 @@ pub struct TypedAsyncFiniteSourceHandlerAdapter<H: TypedAsyncFiniteSourceHandler
 
 const SYNC_IDLE_BACKOFF_CAP: Duration = Duration::from_millis(10);
 
+struct PreparedOutput {
+    event: ChainEvent,
+    admission: Option<super::read::Admission>,
+}
+
 struct DrivenReads<Output> {
     read: DrivenRead<Output>,
     deadline: Option<Duration>,
@@ -150,9 +155,10 @@ struct DrivenReads<Output> {
     reproduced: bool,
     replayed: u64,
     recorded: Option<crate::replay::ReplayDriver>,
+    prepared: Option<PreparedOutput>,
     emitted: Option<ChainEvent>,
     held: Option<ChainEvent>,
-    found_at: Option<Instant>,
+    held_since: Option<Instant>,
 }
 
 impl<Output: OneFactOutcome + Send + Sync + 'static> DrivenReads<Output> {
@@ -167,14 +173,15 @@ impl<Output: OneFactOutcome + Send + Sync + 'static> DrivenReads<Output> {
             reproduced: false,
             replayed: 0,
             recorded: None,
+            prepared: None,
             emitted: None,
             held: None,
-            found_at: None,
+            held_since: None,
         }
     }
 
     fn has_pending(&self) -> bool {
-        self.held.is_some() || self.read.has_pending()
+        self.held.is_some() || self.prepared.is_some() || self.read.has_pending()
     }
 
     fn poll_cancelled(&mut self) {
@@ -238,9 +245,9 @@ impl<Output: OneFactOutcome + Send + Sync + 'static> DrivenReads<Output> {
     }
 
     async fn invocation(&mut self) -> ErasedSourceInvocation {
-        self.found_at = None;
+        self.held_since = None;
         let invocation = self.read_invocation().await;
-        invocation.with_found_at(self.found_at.take())
+        invocation.with_held_since(self.held_since.take())
     }
 
     async fn read_invocation(&mut self) -> ErasedSourceInvocation {
@@ -248,6 +255,9 @@ impl<Output: OneFactOutcome + Send + Sync + 'static> DrivenReads<Output> {
         if let Some(event) = self.held.take() {
             self.emitted = Some(event.clone());
             return ErasedSourceInvocation::completed(ErasedSourceCompletion::Batch(vec![event]));
+        }
+        if let Some(prepared) = self.prepared.take() {
+            return self.deliver(prepared).await;
         }
         loop {
             if let Some(end) = self.next_read().await {
@@ -346,14 +356,19 @@ impl<Output: OneFactOutcome + Send + Sync + 'static> DrivenReads<Output> {
             if let Err(error) = effects.cross_to_live().await {
                 return Some(effect_end(effects, &error));
             }
-            if let Err(error) = self.read.ready().await {
+            if let Err(error) = effects
+                .input_holds()
+                .wait_for_event(self.read.ready())
+                .await
+            {
                 return Some(ErasedSourceInvocation::handler_error(error));
             }
-            self.found_at = Some(Instant::now());
+            self.held_since = Some(Instant::now());
         }
-        if let Some(at) = self.retry_at {
-            tokio::time::sleep_until(at).await;
-            self.retry_at = None;
+        let now = tokio::time::Instant::now();
+        if let Some(at) = self.retry_at.take().filter(|at| *at > now) {
+            effects.input_holds().wait_to_retry(at - now, None).await;
+            self.held_since = Some(Instant::now());
         }
         None
     }
@@ -411,37 +426,40 @@ impl<Output: OneFactOutcome + Send + Sync + 'static> DrivenReads<Output> {
             event.ingress_context = Some(context);
             admission
         });
-        match self.preserved(event).await {
-            Ok(event) => {
-                if let Some(admission) = admission {
-                    self.read.admitted(admission, event.id);
-                }
-                if self.reproduced {
-                    self.replayed += 1;
-                }
-                self.emitted = Some(event.clone());
-                ErasedSourceInvocation::completed(ErasedSourceCompletion::Batch(vec![event]))
-            }
-            Err(fatal) => ErasedSourceInvocation::fatal(fatal),
-        }
+        self.deliver(PreparedOutput { event, admission }).await
     }
 
-    async fn preserved(&mut self, event: ChainEvent) -> Result<ChainEvent, StageFatal> {
-        preserve_recorded(&mut self.recorded, self.context.as_ref(), event).await
+    async fn deliver(&mut self, output: PreparedOutput) -> ErasedSourceInvocation {
+        let event = &self.prepared.insert(output).event;
+        let recorded = recorded_copy(&mut self.recorded, self.context.as_ref(), event).await;
+        let PreparedOutput { event, admission } =
+            self.prepared.take().expect("the output is prepared");
+        let event = match recorded {
+            Ok(copy) => copy.unwrap_or(event),
+            Err(fatal) => return ErasedSourceInvocation::fatal(fatal),
+        };
+        if let Some(admission) = admission {
+            self.read.admitted(admission, event.id);
+        }
+        if self.reproduced {
+            self.replayed += 1;
+        }
+        self.emitted = Some(event.clone());
+        ErasedSourceInvocation::completed(ErasedSourceCompletion::Batch(vec![event]))
     }
 }
 
-pub(super) async fn preserve_recorded(
+async fn recorded_copy(
     recorded: &mut Option<crate::replay::ReplayDriver>,
     context: Option<&crate::effects::EffectInvocationContext>,
-    event: ChainEvent,
-) -> Result<ChainEvent, StageFatal> {
+    event: &ChainEvent,
+) -> Result<Option<ChainEvent>, StageFatal> {
     let Some(context) = context else {
-        return Ok(event);
+        return Ok(None);
     };
     let execution = &context.stage.runtime_execution;
     if event.replay_context.is_none() || execution.resume_control().is_none() {
-        return Ok(event);
+        return Ok(None);
     }
     if recorded.is_none() {
         let (Some(archive), Some(flow)) = (
@@ -486,6 +504,7 @@ pub(super) async fn preserve_recorded(
         }
         return replayed
             .admit()
+            .map(Some)
             .map_err(|error| protocol_fatal(error.to_string()));
     }
 }

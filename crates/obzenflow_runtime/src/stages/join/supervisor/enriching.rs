@@ -6,7 +6,7 @@ use crate::messaging::DeliveredRecord;
 use crate::messaging::PollResult;
 use crate::metrics::instrumentation::HeldInput;
 use crate::stages::common::handlers::UnifiedJoinHandler;
-use crate::stages::common::heartbeat::HeartbeatProcessingGuard;
+use crate::stages::common::heartbeat::{note_merge_wait, HeartbeatProcessingGuard};
 use crate::stages::common::supervision::backpressure_drain::{
     drain_one_pending, DrainOutcome, DrainRequest, PendingOutput,
 };
@@ -114,7 +114,7 @@ pub(super) async fn dispatch_enriching<
                     .transpose()?;
 
                     if let Some(heartbeat) = &ctx.heartbeat {
-                        heartbeat.state.record_data_read(source_id, event_id);
+                        heartbeat.state.record_data_read(source_id);
                     }
                     let heartbeat_state = ctx.heartbeat.as_ref().map(|h| h.state.clone());
                     common::observe_join_input(ctx, scope, delivery_snapshot.as_ref(), None)
@@ -289,6 +289,7 @@ pub(super) async fn dispatch_enriching<
                 status.into_result()?;
             }
 
+            note_merge_wait(ctx.heartbeat.as_ref(), subscription.held_record_wait());
             tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
             Ok(EventLoopDirective::Continue)
         }
@@ -347,7 +348,6 @@ async fn write_outputs_and_ack<H: UnifiedJoinHandler>(
             pending_parent,
             instrumentation: &ctx.instrumentation,
             backpressure_writer: &ctx.backpressure_writer,
-            backpressure_pulse: &mut ctx.backpressure_pulse,
             backpressure_stall: &mut ctx.backpressure_stall,
             output_contract: Some(&ctx.output_contract),
             pending_outputs: &mut outputs,

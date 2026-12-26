@@ -19,6 +19,7 @@ use obzenflow_core::journal::Journal;
 use obzenflow_core::web::{
     EndpointError, HttpEndpoint, HttpMethod, ManagedResponse, Request, Response, SseBody,
 };
+use obzenflow_runtime::execution::ReproducedTransition;
 use std::sync::Arc;
 use tokio::sync::watch;
 
@@ -31,6 +32,7 @@ pub(crate) struct StudioUpdatesEndpoint {
     runtime_instance_id: Option<RuntimeInstanceId>,
     closing: watch::Receiver<bool>,
     observation_interval: std::time::Duration,
+    reproduced: ReproducedTransition,
 }
 
 impl StudioUpdatesEndpoint {
@@ -49,6 +51,7 @@ impl StudioUpdatesEndpoint {
             observation_interval: std::time::Duration::from_millis(
                 obzenflow_runtime::runtime_config::schema::DEFAULT_OBSERVATION_EXPORT_INTERVAL_MS,
             ),
+            reproduced: ReproducedTransition::Skip,
         }
     }
 
@@ -67,6 +70,11 @@ impl StudioUpdatesEndpoint {
 
     pub(crate) fn with_observation_interval(mut self, interval: std::time::Duration) -> Self {
         self.observation_interval = interval;
+        self
+    }
+
+    pub(crate) fn with_reproduced_transition(mut self, reproduced: ReproducedTransition) -> Self {
+        self.reproduced = reproduced;
         self
     }
 }
@@ -92,13 +100,7 @@ impl HttpEndpoint for StudioUpdatesEndpoint {
             .find(|(name, _)| name.eq_ignore_ascii_case("last-event-id"))
             .map(|(_, value)| value.as_str());
         Ok(ManagedResponse::Sse(SseBody::new(stream::connection(
-            self.stage_journals.clone(),
-            self.system_journals.clone(),
-            self.projection.clone(),
-            self.runtime_instance_id.clone(),
-            self.closing.clone(),
-            cursor,
-            self.observation_interval,
+            self, cursor,
         ))))
     }
 }

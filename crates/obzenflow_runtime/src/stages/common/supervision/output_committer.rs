@@ -231,16 +231,6 @@ pub(crate) struct CommitOptions {
     pub validate_output_contract: bool,
 }
 
-/// The kind of stage-runtime journal append, used to gate runtime enrichment
-/// and the framework system-journal mirror.
-///
-/// Only the five wired variants exist. Other stage-runtime appends are
-/// out-of-surface raw appends today: error-journal and error-routed-data writes,
-/// backpressure activity pulses, source/stage lifecycle events, ingress refusal facts, and the
-/// `fx.emit` / domain-effect-outcome / framework-effect-record facts (which flow
-/// through `NonDataStageFact`) each append directly to their journal (and mirror
-/// directly where applicable) rather than through this seam. Routing them through
-/// named intents is deferred to a committer-consolidation slice (FLOWIP-120b).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StageAppendIntent {
     NormalStageData,
@@ -843,6 +833,12 @@ impl OutputCommitter<'_> {
             {
                 apply_runtime_journey_identity(&mut event, flow_context, self.observer_scope);
             }
+        }
+
+        if let (ChainPayload::Execution(ExecutionPayload::Recovery(_)), Some(surface)) =
+            (&event.payload, self.recovery_unit)
+        {
+            event.recovery_unit = Some(surface.clone());
         }
 
         if let Some(instrumentation) = self.instrumentation {

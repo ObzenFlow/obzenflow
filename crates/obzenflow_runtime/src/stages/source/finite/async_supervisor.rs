@@ -18,7 +18,7 @@ use crate::stages::source::supervision::{
     around_source_boundary, drain_pending_outputs_async, observe_source_boundary_rejection,
     poll_error_backoff, poll_error_summary, record_source_stage_fatal, source_error_kind,
     source_poll_error_record, stage_boundary_control_events, stage_source_poll_outputs,
-    terminal_poll_failure, PendingFailure, SourceDrain, SourcePollObservation,
+    terminal_poll_failure, PendingFailure, PollDelay, SourceDrain, SourcePollObservation,
 };
 use crate::stages::source::{
     SourceBoundary, SourceBoundaryOutcome, SourcePollCompletion, SourcePollReport, SourcePollResult,
@@ -40,7 +40,7 @@ use obzenflow_fsm::{fsm, EventVariant, FsmError, StateMachine, StateVariant, Tra
 use std::error::Error;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tokio::time;
 
 /// Supervisor for async finite source stages
@@ -70,7 +70,7 @@ pub(crate) struct AsyncFiniteSourceSupervisor<
     pub(crate) idle_backoff: IdleBackoff,
 
     /// Delay scheduled after the completed poll outputs have drained.
-    pub(crate) pending_idle_delay: Option<Duration>,
+    pub(crate) pending_idle_delay: Option<PollDelay>,
 
     /// External control events (Initialize/Ready/Start/BeginDrain).
     pub(crate) external_events: SourceControl<FiniteSourceEvent<H>>,
@@ -125,100 +125,134 @@ impl<H: UnifiedAsyncFiniteSourceHandler + Send + Sync + 'static> Supervisor
             initial: initial_state;
 
             state FiniteSourceState::Created {
-                on FiniteSourceEvent::Initialize => |_state: &FiniteSourceState<H>, _event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: FiniteSourceState::Initializing, actions: vec![FiniteSourceAction::Host(SupervisorAction::Register), FiniteSourceAction::AllocateResources, FiniteSourceAction::Host(SupervisorAction::Emit(FiniteSourceEvent::InitializationCompleted))] }) })
+                on FiniteSourceEvent::Initialize => |state: &FiniteSourceState<H>, event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
+                    let next_state = FiniteSourceState::Initializing;
+                    let record = FiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![FiniteSourceAction::Host(SupervisorAction::Register), record, FiniteSourceAction::AllocateResources, FiniteSourceAction::Host(SupervisorAction::Emit(FiniteSourceEvent::InitializationCompleted))] }) })
                 };
-                on FiniteSourceEvent::BeginDrain => |_state: &FiniteSourceState<H>, _event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: FiniteSourceState::Draining, actions: vec![] }) })
+                on FiniteSourceEvent::BeginDrain => |state: &FiniteSourceState<H>, event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
+                    let next_state = FiniteSourceState::Draining;
+                    let record = FiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record] }) })
                 };
-                on FiniteSourceEvent::Error => |_state: &FiniteSourceState<H>, event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
+                on FiniteSourceEvent::Error => |state: &FiniteSourceState<H>, event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
                     let FiniteSourceEvent::Error(cause) = event else { unreachable!() };
                     let cause = cause.clone();
+                    let next_state = FiniteSourceState::failure(cause.clone());
+                    let record = FiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
                     Box::pin(async move { Ok(Transition {
-                        next_state: FiniteSourceState::failure(cause.clone()),
-                        actions: vec![FiniteSourceAction::SendError { message: cause }, FiniteSourceAction::Cleanup, FiniteSourceAction::Host(SupervisorAction::Cleanup), FiniteSourceAction::Host(SupervisorAction::CloseMailbox), FiniteSourceAction::Host(SupervisorAction::SettlePublications), FiniteSourceAction::Host(SupervisorAction::Emit(FiniteSourceEvent::TerminationSettled))],
+                        next_state,
+                        actions: vec![record, FiniteSourceAction::SendError { message: cause }, FiniteSourceAction::Cleanup, FiniteSourceAction::Host(SupervisorAction::Cleanup), FiniteSourceAction::Host(SupervisorAction::CloseMailbox), FiniteSourceAction::Host(SupervisorAction::SettlePublications), FiniteSourceAction::Host(SupervisorAction::Emit(FiniteSourceEvent::TerminationSettled))],
                     }) })
                 };
             }
 
             state FiniteSourceState::Initializing {
-                on FiniteSourceEvent::InitializationCompleted => |_state: &FiniteSourceState<H>, _event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: FiniteSourceState::Initialized, actions: vec![] }) })
+                on FiniteSourceEvent::InitializationCompleted => |state: &FiniteSourceState<H>, event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
+                    let next_state = FiniteSourceState::Initialized;
+                    let record = FiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record] }) })
                 };
-                on FiniteSourceEvent::BeginDrain => |_state: &FiniteSourceState<H>, _event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: FiniteSourceState::Draining, actions: vec![] }) })
+                on FiniteSourceEvent::BeginDrain => |state: &FiniteSourceState<H>, event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
+                    let next_state = FiniteSourceState::Draining;
+                    let record = FiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record] }) })
                 };
-                on FiniteSourceEvent::Error => |_state: &FiniteSourceState<H>, event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
+                on FiniteSourceEvent::Error => |state: &FiniteSourceState<H>, event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
                     let FiniteSourceEvent::Error(cause) = event else { unreachable!() };
                     let cause = cause.clone();
+                    let next_state = FiniteSourceState::failure(cause.clone());
+                    let record = FiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
                     Box::pin(async move { Ok(Transition {
-                        next_state: FiniteSourceState::failure(cause.clone()),
-                        actions: vec![FiniteSourceAction::SendError { message: cause }, FiniteSourceAction::Cleanup, FiniteSourceAction::Host(SupervisorAction::Cleanup), FiniteSourceAction::Host(SupervisorAction::CloseMailbox), FiniteSourceAction::Host(SupervisorAction::SettlePublications), FiniteSourceAction::Host(SupervisorAction::Emit(FiniteSourceEvent::TerminationSettled))],
+                        next_state,
+                        actions: vec![record, FiniteSourceAction::SendError { message: cause }, FiniteSourceAction::Cleanup, FiniteSourceAction::Host(SupervisorAction::Cleanup), FiniteSourceAction::Host(SupervisorAction::CloseMailbox), FiniteSourceAction::Host(SupervisorAction::SettlePublications), FiniteSourceAction::Host(SupervisorAction::Emit(FiniteSourceEvent::TerminationSettled))],
                     }) })
                 };
             }
 
             state FiniteSourceState::Initialized {
-                on FiniteSourceEvent::Ready => |_state: &FiniteSourceState<H>, _event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: FiniteSourceState::WaitingForGun, actions: vec![] }) })
+                on FiniteSourceEvent::Ready => |state: &FiniteSourceState<H>, event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
+                    let next_state = FiniteSourceState::WaitingForGun;
+                    let record = FiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record] }) })
                 };
-                on FiniteSourceEvent::BeginDrain => |_state: &FiniteSourceState<H>, _event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: FiniteSourceState::Draining, actions: vec![] }) })
+                on FiniteSourceEvent::BeginDrain => |state: &FiniteSourceState<H>, event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
+                    let next_state = FiniteSourceState::Draining;
+                    let record = FiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record] }) })
                 };
-                on FiniteSourceEvent::Error => |_state: &FiniteSourceState<H>, event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
+                on FiniteSourceEvent::Error => |state: &FiniteSourceState<H>, event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
                     let FiniteSourceEvent::Error(cause) = event else { unreachable!() };
                     let cause = cause.clone();
+                    let next_state = FiniteSourceState::failure(cause.clone());
+                    let record = FiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
                     Box::pin(async move { Ok(Transition {
-                        next_state: FiniteSourceState::failure(cause.clone()),
-                        actions: vec![FiniteSourceAction::SendError { message: cause }, FiniteSourceAction::Cleanup, FiniteSourceAction::Host(SupervisorAction::Cleanup), FiniteSourceAction::Host(SupervisorAction::CloseMailbox), FiniteSourceAction::Host(SupervisorAction::SettlePublications), FiniteSourceAction::Host(SupervisorAction::Emit(FiniteSourceEvent::TerminationSettled))],
+                        next_state,
+                        actions: vec![record, FiniteSourceAction::SendError { message: cause }, FiniteSourceAction::Cleanup, FiniteSourceAction::Host(SupervisorAction::Cleanup), FiniteSourceAction::Host(SupervisorAction::CloseMailbox), FiniteSourceAction::Host(SupervisorAction::SettlePublications), FiniteSourceAction::Host(SupervisorAction::Emit(FiniteSourceEvent::TerminationSettled))],
                     }) })
                 };
             }
 
             state FiniteSourceState::Starting {
-                on FiniteSourceEvent::ActivationCompleted => |_state: &FiniteSourceState<H>, _event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: FiniteSourceState::Running, actions: vec![] }) })
+                on FiniteSourceEvent::ActivationCompleted => |state: &FiniteSourceState<H>, event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
+                    let next_state = FiniteSourceState::Running;
+                    let record = FiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record] }) })
                 };
-                on FiniteSourceEvent::BeginDrain => |_state: &FiniteSourceState<H>, _event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: FiniteSourceState::Draining, actions: vec![] }) })
+                on FiniteSourceEvent::BeginDrain => |state: &FiniteSourceState<H>, event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
+                    let next_state = FiniteSourceState::Draining;
+                    let record = FiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record] }) })
                 };
-                on FiniteSourceEvent::Error => |_state: &FiniteSourceState<H>, event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
+                on FiniteSourceEvent::Error => |state: &FiniteSourceState<H>, event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
                     let FiniteSourceEvent::Error(cause) = event else { unreachable!() };
                     let cause = cause.clone();
+                    let next_state = FiniteSourceState::failure(cause.clone());
+                    let record = FiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
                     Box::pin(async move { Ok(Transition {
-                        next_state: FiniteSourceState::failure(cause.clone()),
-                        actions: vec![FiniteSourceAction::SendError { message: cause }, FiniteSourceAction::Cleanup, FiniteSourceAction::Host(SupervisorAction::Cleanup), FiniteSourceAction::Host(SupervisorAction::CloseMailbox), FiniteSourceAction::Host(SupervisorAction::SettlePublications), FiniteSourceAction::Host(SupervisorAction::Emit(FiniteSourceEvent::TerminationSettled))],
+                        next_state,
+                        actions: vec![record, FiniteSourceAction::SendError { message: cause }, FiniteSourceAction::Cleanup, FiniteSourceAction::Host(SupervisorAction::Cleanup), FiniteSourceAction::Host(SupervisorAction::CloseMailbox), FiniteSourceAction::Host(SupervisorAction::SettlePublications), FiniteSourceAction::Host(SupervisorAction::Emit(FiniteSourceEvent::TerminationSettled))],
                     }) })
                 };
             }
 
             state FiniteSourceState::Running {
-                on FiniteSourceEvent::Completed =>|_state: &FiniteSourceState<H>, _event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: FiniteSourceState::Draining, actions: vec![] }) })
+                on FiniteSourceEvent::Completed =>|state: &FiniteSourceState<H>, event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
+                    let next_state = FiniteSourceState::Draining;
+                    let record = FiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record] }) })
                 };
-                on FiniteSourceEvent::BeginDrain => |_state: &FiniteSourceState<H>, _event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: FiniteSourceState::Draining, actions: vec![] }) })
+                on FiniteSourceEvent::BeginDrain => |state: &FiniteSourceState<H>, event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
+                    let next_state = FiniteSourceState::Draining;
+                    let record = FiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record] }) })
                 };
-                on FiniteSourceEvent::Error => |_state: &FiniteSourceState<H>, event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
+                on FiniteSourceEvent::Error => |state: &FiniteSourceState<H>, event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
                     let FiniteSourceEvent::Error(cause) = event else { unreachable!() };
                     let cause = cause.clone();
+                    let next_state = FiniteSourceState::failure(cause.clone());
+                    let record = FiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
                     Box::pin(async move { Ok(Transition {
-                        next_state: FiniteSourceState::failure(cause.clone()),
-                        actions: vec![FiniteSourceAction::SendError { message: cause }, FiniteSourceAction::Cleanup, FiniteSourceAction::Host(SupervisorAction::Cleanup), FiniteSourceAction::Host(SupervisorAction::CloseMailbox), FiniteSourceAction::Host(SupervisorAction::SettlePublications), FiniteSourceAction::Host(SupervisorAction::Emit(FiniteSourceEvent::TerminationSettled))],
+                        next_state,
+                        actions: vec![record, FiniteSourceAction::SendError { message: cause }, FiniteSourceAction::Cleanup, FiniteSourceAction::Host(SupervisorAction::Cleanup), FiniteSourceAction::Host(SupervisorAction::CloseMailbox), FiniteSourceAction::Host(SupervisorAction::SettlePublications), FiniteSourceAction::Host(SupervisorAction::Emit(FiniteSourceEvent::TerminationSettled))],
                     }) })
                 };
             }
 
             state FiniteSourceState::Draining {
-                on FiniteSourceEvent::Completed => |_state: &FiniteSourceState<H>, _event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: FiniteSourceState::Finalizing, actions: vec![FiniteSourceAction::SendEOF, FiniteSourceAction::WriteStageCompleted, FiniteSourceAction::Cleanup, FiniteSourceAction::Host(SupervisorAction::Cleanup), FiniteSourceAction::Host(SupervisorAction::CloseMailbox), FiniteSourceAction::Host(SupervisorAction::SettlePublications), FiniteSourceAction::Host(SupervisorAction::Emit(FiniteSourceEvent::FinalizationCompleted))] }) })
+                on FiniteSourceEvent::Completed => |state: &FiniteSourceState<H>, event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
+                    let next_state = FiniteSourceState::Finalizing;
+                    let record = FiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record, FiniteSourceAction::SendEOF, FiniteSourceAction::WriteStageCompleted, FiniteSourceAction::Cleanup, FiniteSourceAction::Host(SupervisorAction::Cleanup), FiniteSourceAction::Host(SupervisorAction::CloseMailbox), FiniteSourceAction::Host(SupervisorAction::SettlePublications), FiniteSourceAction::Host(SupervisorAction::Emit(FiniteSourceEvent::FinalizationCompleted))] }) })
                 };
-                on FiniteSourceEvent::Error => |_state: &FiniteSourceState<H>, event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
+                on FiniteSourceEvent::Error => |state: &FiniteSourceState<H>, event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
                     let FiniteSourceEvent::Error(cause) = event else { unreachable!() };
                     let cause = cause.clone();
+                    let next_state = FiniteSourceState::failure(cause.clone());
+                    let record = FiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
                     Box::pin(async move { Ok(Transition {
-                        next_state: FiniteSourceState::failure(cause.clone()),
-                        actions: vec![FiniteSourceAction::SendError { message: cause }, FiniteSourceAction::Cleanup, FiniteSourceAction::Host(SupervisorAction::Cleanup), FiniteSourceAction::Host(SupervisorAction::CloseMailbox), FiniteSourceAction::Host(SupervisorAction::SettlePublications), FiniteSourceAction::Host(SupervisorAction::Emit(FiniteSourceEvent::TerminationSettled))],
+                        next_state,
+                        actions: vec![record, FiniteSourceAction::SendError { message: cause }, FiniteSourceAction::Cleanup, FiniteSourceAction::Host(SupervisorAction::Cleanup), FiniteSourceAction::Host(SupervisorAction::CloseMailbox), FiniteSourceAction::Host(SupervisorAction::SettlePublications), FiniteSourceAction::Host(SupervisorAction::Emit(FiniteSourceEvent::TerminationSettled))],
                     }) })
                 };
             }
@@ -282,35 +316,47 @@ impl<H: UnifiedAsyncFiniteSourceHandler + Send + Sync + 'static> Supervisor
             }
 
             state FiniteSourceState::WaitingForGun {
-                on FiniteSourceEvent::Start => |_state: &FiniteSourceState<H>, _event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: FiniteSourceState::AcquiringInput, actions: vec![] }) })
+                on FiniteSourceEvent::Start => |state: &FiniteSourceState<H>, event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
+                    let next_state = FiniteSourceState::AcquiringInput;
+                    let record = FiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record] }) })
                 };
-                on FiniteSourceEvent::BeginDrain => |_state: &FiniteSourceState<H>, _event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: FiniteSourceState::Draining, actions: vec![] }) })
+                on FiniteSourceEvent::BeginDrain => |state: &FiniteSourceState<H>, event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
+                    let next_state = FiniteSourceState::Draining;
+                    let record = FiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record] }) })
                 };
-                on FiniteSourceEvent::Error => |_state: &FiniteSourceState<H>, event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
+                on FiniteSourceEvent::Error => |state: &FiniteSourceState<H>, event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
                     let FiniteSourceEvent::Error(cause) = event else { unreachable!() };
                     let cause = cause.clone();
+                    let next_state = FiniteSourceState::failure(cause.clone());
+                    let record = FiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
                     Box::pin(async move { Ok(Transition {
-                        next_state: FiniteSourceState::failure(cause.clone()),
-                        actions: vec![FiniteSourceAction::SendError { message: cause }, FiniteSourceAction::Cleanup, FiniteSourceAction::Host(SupervisorAction::Cleanup), FiniteSourceAction::Host(SupervisorAction::CloseMailbox), FiniteSourceAction::Host(SupervisorAction::SettlePublications), FiniteSourceAction::Host(SupervisorAction::Emit(FiniteSourceEvent::TerminationSettled))],
+                        next_state,
+                        actions: vec![record, FiniteSourceAction::SendError { message: cause }, FiniteSourceAction::Cleanup, FiniteSourceAction::Host(SupervisorAction::Cleanup), FiniteSourceAction::Host(SupervisorAction::CloseMailbox), FiniteSourceAction::Host(SupervisorAction::SettlePublications), FiniteSourceAction::Host(SupervisorAction::Emit(FiniteSourceEvent::TerminationSettled))],
                     }) })
                 };
             }
 
             state FiniteSourceState::AcquiringInput {
-                on FiniteSourceEvent::InputAcquired => |_state: &FiniteSourceState<H>, _event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: FiniteSourceState::Starting, actions: vec![FiniteSourceAction::PublishRunning, FiniteSourceAction::Host(SupervisorAction::Emit(FiniteSourceEvent::ActivationCompleted))] }) })
+                on FiniteSourceEvent::InputAcquired => |state: &FiniteSourceState<H>, event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
+                    let next_state = FiniteSourceState::Starting;
+                    let record = FiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record, FiniteSourceAction::PublishRunning, FiniteSourceAction::Host(SupervisorAction::Emit(FiniteSourceEvent::ActivationCompleted))] }) })
                 };
-                on FiniteSourceEvent::BeginDrain => |_state: &FiniteSourceState<H>, _event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: FiniteSourceState::Draining, actions: vec![] }) })
+                on FiniteSourceEvent::BeginDrain => |state: &FiniteSourceState<H>, event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
+                    let next_state = FiniteSourceState::Draining;
+                    let record = FiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record] }) })
                 };
-                on FiniteSourceEvent::Error => |_state: &FiniteSourceState<H>, event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
+                on FiniteSourceEvent::Error => |state: &FiniteSourceState<H>, event: &FiniteSourceEvent<H>, _ctx: &mut FiniteSourceContext<H>| {
                     let FiniteSourceEvent::Error(cause) = event else { unreachable!() };
                     let cause = cause.clone();
+                    let next_state = FiniteSourceState::failure(cause.clone());
+                    let record = FiniteSourceAction::Host(SupervisorAction::record(state, event, &next_state));
                     Box::pin(async move { Ok(Transition {
-                        next_state: FiniteSourceState::failure(cause.clone()),
-                        actions: vec![FiniteSourceAction::SendError { message: cause }, FiniteSourceAction::Cleanup, FiniteSourceAction::Host(SupervisorAction::Cleanup), FiniteSourceAction::Host(SupervisorAction::CloseMailbox), FiniteSourceAction::Host(SupervisorAction::SettlePublications), FiniteSourceAction::Host(SupervisorAction::Emit(FiniteSourceEvent::TerminationSettled))],
+                        next_state,
+                        actions: vec![record, FiniteSourceAction::SendError { message: cause }, FiniteSourceAction::Cleanup, FiniteSourceAction::Host(SupervisorAction::Cleanup), FiniteSourceAction::Host(SupervisorAction::CloseMailbox), FiniteSourceAction::Host(SupervisorAction::SettlePublications), FiniteSourceAction::Host(SupervisorAction::Emit(FiniteSourceEvent::TerminationSettled))],
                     }) })
                 };
             }
@@ -345,6 +391,22 @@ impl<H: UnifiedAsyncFiniteSourceHandler + Send + Sync + 'static> Supervisor
             self.flow_context.clone(),
             descriptor,
             self.registered.clone(),
+        )
+    }
+
+    fn transition_record(
+        &self,
+        context: &Self::Context,
+        transition: obzenflow_core::event::payloads::supervisor_transition::SupervisorTransitionFact,
+    ) -> base::TransitionRecord {
+        base::record_stage_transition(
+            self.data_journal.clone(),
+            self.flow_context.clone(),
+            transition,
+            context.instrumentation.journal_capture(
+                None,
+                vec![crate::metrics::instrumentation::CaptureProjection::report()],
+            ),
         )
     }
 
@@ -596,7 +658,6 @@ impl<H: UnifiedAsyncFiniteSourceHandler + Send + Sync + 'static> HandlerSupervis
                         error_journal: &ctx.error_journal,
                         instrumentation: &ctx.instrumentation,
                         backpressure_writer: &ctx.backpressure_writer,
-                        backpressure_pulse: &mut ctx.backpressure_pulse,
                         backpressure_stall: &mut ctx.backpressure_stall,
                         output_contract: Some(&ctx.output_contract),
                     },
@@ -652,6 +713,7 @@ impl<H: UnifiedAsyncFiniteSourceHandler + Send + Sync + 'static> HandlerSupervis
                     self.idle_backoff.reset();
                     self.pending_idle_delay = None;
                 } else if let Some(delay) = self.pending_idle_delay.take() {
+                    let holds = self.reads.input_holds.clone();
                     tokio::select! {
                         biased;
                         maybe_event = self.external_events.recv(|event| !FiniteSourceState::defer_external_event(state, event)) => {
@@ -663,7 +725,7 @@ impl<H: UnifiedAsyncFiniteSourceHandler + Send + Sync + 'static> HandlerSupervis
                                 }),
                             ));
                         }
-                        _ = time::sleep(delay) => {}
+                        _ = delay.wait(holds) => {}
                     }
                     return Ok(EventLoopDirective::Continue);
                 }
@@ -820,7 +882,8 @@ impl<H: UnifiedAsyncFiniteSourceHandler + Send + Sync + 'static> HandlerSupervis
                                     &mut ctx.pending_outputs,
                                 );
                             }
-                            self.pending_idle_delay = Some(self.idle_backoff.next_delay());
+                            self.pending_idle_delay =
+                                Some(PollDelay::Idle(self.idle_backoff.next_delay()));
                             Ok(EventLoopDirective::Continue)
                         }
                         SourcePollResult::Completed(SourcePollCompletion::Eof) => {
@@ -911,10 +974,11 @@ impl<H: UnifiedAsyncFiniteSourceHandler + Send + Sync + 'static> HandlerSupervis
                                 observer_scope,
                                 &mut ctx.pending_outputs,
                             );
-                            self.pending_idle_delay =
-                                poll_error_backoff(&error, &mut self.idle_backoff).map(|delay| {
-                                    poll.retry_after.map_or(delay, |floor| delay.max(floor))
-                                });
+                            self.pending_idle_delay = poll_error_backoff(
+                                &error,
+                                &mut self.idle_backoff,
+                                poll.retry_after,
+                            );
                             Ok(EventLoopDirective::Continue)
                         }
                         SourcePollResult::Fatal(fatal) => {

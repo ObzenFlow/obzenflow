@@ -601,29 +601,6 @@ impl BackpressureWriter {
         })
     }
 
-    pub fn min_downstream_credit_detail(&self) -> Option<(u64, StageId)> {
-        let state = self.state.as_ref()?;
-        if state.downstream_edges.is_empty() {
-            return None;
-        }
-
-        let effective_writer = state.effective_writer.load(Ordering::Acquire);
-
-        state
-            .downstream_edges
-            .iter()
-            .map(|edge| {
-                let window = edge.window();
-                let allowed = edge
-                    .reader_seq
-                    .load(Ordering::Acquire)
-                    .saturating_add(window);
-                let credit = allowed.saturating_sub(effective_writer).min(window);
-                (credit, edge.downstream)
-            })
-            .min_by_key(|(credit, _)| *credit)
-    }
-
     pub fn record_wait(&self, delay: Duration) {
         let Some(state) = &self.state else {
             return;
@@ -1890,7 +1867,8 @@ mod stall_clock_tests {
         let w = writer(&[(1, 30)]);
         fill(&w.writer, 1);
         let holds = crate::effects::InputHolds::new(w.readers.clone(), None);
-        let wait = tokio::spawn(async move { holds.wait_to_retry(Duration::from_secs(90)).await });
+        let wait =
+            tokio::spawn(async move { holds.wait_to_retry(Duration::from_secs(90), None).await });
         let mut episode = StallEpisode::default();
 
         for _ in 0..90 {
@@ -1907,7 +1885,7 @@ mod stall_clock_tests {
     async fn ended_wait_stops_renewals() {
         let w = writer(&[(1, 30)]);
         let holds = crate::effects::InputHolds::new(w.readers.clone(), None);
-        holds.wait_to_retry(Duration::from_secs(5)).await;
+        holds.wait_to_retry(Duration::from_secs(5), None).await;
         let after_wait = renewals(&w.readers[0]);
         assert!(after_wait >= 20, "a wait renews at the control cadence");
 
@@ -1925,7 +1903,8 @@ mod stall_clock_tests {
             w.writer.look(&mut episode, 1, tokio::time::Instant::now()),
             Some(StallVerdict::Wait { relay: false, .. })
         ));
-        let wait = tokio::spawn(async move { holds.wait_to_retry(Duration::from_secs(10)).await });
+        let wait =
+            tokio::spawn(async move { holds.wait_to_retry(Duration::from_secs(10), None).await });
         tokio::time::advance(Duration::from_secs(1)).await;
 
         assert!(matches!(

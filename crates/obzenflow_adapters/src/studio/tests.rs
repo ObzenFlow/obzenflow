@@ -6,9 +6,10 @@ use super::*;
 use obzenflow_core::event::journal_record::{
     ChainJournalRecord, JournalRecord, SystemJournalRecord,
 };
+use obzenflow_core::event::payloads::effect_payload::EffectCursor;
 use obzenflow_core::event::payloads::execution_payload::{
     CircuitBreakerFact, CircuitBreakerOpenTrigger, CircuitState, ExecutionPayload, RateLimiterFact,
-    RateLimiterMode, StageLifecycleFact,
+    RateLimiterMode, RecoveryFact, RetryStopReason, StageLifecycleFact,
 };
 use obzenflow_core::event::provenance::ExecutionAccounting;
 use obzenflow_core::event::provenance::FlowContext;
@@ -284,6 +285,63 @@ fn middleware_rebuild_and_live_projection_use_supplied_time_and_preserve_revisio
     );
 }
 
+#[derive(Debug, Default)]
+struct CountedObservations(std::sync::atomic::AtomicUsize);
+
+impl ObservationSource for CountedObservations {
+    fn active_scope(&self) -> Option<obzenflow_core::event::observability::CaptureScope> {
+        None
+    }
+
+    fn snapshot(&self) -> Vec<ObservabilityContext> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Vec::new()
+    }
+}
+
+#[test]
+fn live_observations_read_once_per_snapshot() {
+    let stage = StageId::new();
+    let source = Arc::new(CountedObservations::default());
+    let mut projection = StudioProjection::new(
+        vec![],
+        ContractBoundaryAliases::default(),
+        Default::default(),
+    )
+    .unwrap()
+    .with_observations(source.clone());
+    projection.rebuild_deferred(
+        &middleware_fact(
+            stage,
+            7,
+            ExecutionPayload::RateLimiter(RateLimiterFact::ModeChange {
+                unit: "worker".into(),
+                surface: ControlSurface::SourcePoll,
+                mode_from: RateLimiterMode::Normal,
+                mode_to: RateLimiterMode::Limiting,
+                limit_rate: 10.0,
+            }),
+        )
+        .into(),
+    );
+    assert!(projection.current_measurements().is_empty());
+    projection.project_deferred(
+        &fact(SystemPayload::PipelineLifecycle(
+            PipelineLifecycleEvent::Running {
+                stage_count: Some(1),
+            },
+        ))
+        .into(),
+    );
+    assert_eq!(
+        projection.current_measurements()[0].event.as_deref(),
+        Some("middleware_state_snapshot")
+    );
+    assert!(projection.current_measurements().is_empty());
+
+    assert_eq!(source.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+}
+
 #[test]
 fn stage_bootstrap_retains_terminal_accounting_after_an_empty_duplicate() {
     let stage = StageId::new();
@@ -333,7 +391,6 @@ fn payload(frame: &SseFrame) -> Value {
 
 #[test]
 fn composite_breaker_facts_from_two_members_are_one_row() {
-    use obzenflow_core::event::observability::*;
     let (map, reduce) = (StageId::new(), StageId::new());
     let member_record = |stage: StageId, name: &str, event_time: u64, payload: ExecutionPayload| {
         let mut event = ChainEventFactory::execution_event(stage.into(), payload)
@@ -353,44 +410,10 @@ fn composite_breaker_facts_from_two_members_are_one_row() {
             ExecutionPayload::StageLifecycle(StageLifecycleFact::Running { stage_id: stage }),
         )
     };
-    let capture_scope = CaptureScope {
-        flow_id: FlowId::new(),
-        resume_generation: Default::default(),
-    };
     let chat = ControlSurface::of_call(
         obzenflow_core::event::context::StageType::Transform,
         &"obzenflow.ai.chat_completion".into(),
     );
-    let summary = |stage: StageId, seq: u64, observed_at_ms: u64, requests: u32| {
-        let mut packet = ObservabilityContext::new(CaptureStamp {
-            capture_scope,
-            observer: stage.into(),
-            capture_seq: CaptureSeq(seq),
-            capture_reason: CaptureReason::Periodic,
-            observed_at_ms,
-        });
-        packet
-            .records
-            .push(ObservationRecord::CircuitBreakerSummary {
-                unit: "digest".into(),
-                surface: chat.clone(),
-                window_duration_s: 10,
-                requests_processed: u64::from(requests),
-                requests_rejected: 0,
-                observed_state: CircuitState::Closed,
-                rejection_rate: 0.0,
-            });
-        packet
-            .records
-            .push(ObservationRecord::RateLimiterUtilisation {
-                unit: "digest".into(),
-                surface: chat.clone(),
-                utilization_percent: f64::from(requests),
-                events_in_window: u64::from(requests),
-                window_size_ms: 1_000,
-            });
-        packet
-    };
     let opened = member_record(
         map,
         "digest__map",
@@ -432,16 +455,6 @@ fn composite_breaker_facts_from_two_members_are_one_row() {
 
     live.project(&running(map, "digest__map").into(), 1);
     live.project(&running(reduce, "digest__reduce").into(), 1);
-    for (stage, seq, observed_at_ms, requests) in [(map, 1, 30, 5), (reduce, 1, 40, 7)] {
-        assert!(live
-            .project_measurements(summary(stage, seq, observed_at_ms, requests))
-            .is_empty());
-    }
-    assert!(
-        live.middleware_snapshot(50).is_none(),
-        "a window record makes no row"
-    );
-
     let frames = live.project(&opened.into(), 100);
     let opening = payload(&frames[0]);
     assert_eq!(opening["unit"], "digest");
@@ -902,23 +915,7 @@ fn middleware_transitions_and_snapshots_survive_every_replay_to_live_boundary() 
         flow_id: FlowId::new(),
         resume_generation: Default::default(),
     };
-    enum Input {
-        Fact(Box<ChainJournalRecord>),
-        Measurement(Box<ObservabilityContext>),
-    }
-    let measured = |seq, record| {
-        let mut packet = ObservabilityContext::new(CaptureStamp {
-            capture_scope,
-            observer: stage.into(),
-            capture_seq: CaptureSeq(seq),
-            capture_reason: CaptureReason::Periodic,
-            observed_at_ms: seq,
-        });
-        packet.records.push(record);
-        Input::Measurement(Box::new(packet))
-    };
-    let factual =
-        |revision, middleware| Input::Fact(Box::new(middleware_fact(stage, revision, middleware)));
+    let factual = |revision, middleware| middleware_fact(stage, revision, middleware);
     let summary = |requests_processed| ObservationRecord::CircuitBreakerSummary {
         unit: "worker".into(),
         surface: ControlSurface::SourcePoll,
@@ -929,7 +926,6 @@ fn middleware_transitions_and_snapshots_survive_every_replay_to_live_boundary() 
         rejection_rate: 0.1,
     };
     let tape = vec![
-        measured(1, summary(18)),
         factual(
             7,
             ExecutionPayload::CircuitBreaker(CircuitBreakerFact::Opened {
@@ -945,7 +941,6 @@ fn middleware_transitions_and_snapshots_survive_every_replay_to_live_boundary() 
                 last_error: Some("timeout".into()),
             }),
         ),
-        measured(2, summary(19)),
         factual(
             8,
             ExecutionPayload::CircuitBreaker(CircuitBreakerFact::HalfOpen {
@@ -963,16 +958,6 @@ fn middleware_transitions_and_snapshots_survive_every_replay_to_live_boundary() 
                 recovery_duration_ms: 250,
             }),
         ),
-        measured(
-            1000,
-            ObservationRecord::RateLimiterUtilisation {
-                unit: "worker".into(),
-                surface: ControlSurface::SourcePoll,
-                utilization_percent: 25.0,
-                events_in_window: 5,
-                window_size_ms: 1000,
-            },
-        ),
         factual(
             7,
             ExecutionPayload::RateLimiter(RateLimiterFact::ModeChange {
@@ -982,18 +967,6 @@ fn middleware_transitions_and_snapshots_survive_every_replay_to_live_boundary() 
                 mode_to: RateLimiterMode::Limiting,
                 limit_rate: 10.0,
             }),
-        ),
-        measured(
-            1001,
-            ObservationRecord::RateLimiterActivity {
-                unit: "worker".into(),
-                surface: ControlSurface::SourcePoll,
-                window_ms: 1000,
-                delayed_events: 3,
-                delay_ms_total: 60,
-                delay_ms_max: 30,
-                limit_rate: 10.0,
-            },
         ),
         factual(
             8,
@@ -1011,40 +984,25 @@ fn middleware_transitions_and_snapshots_survive_every_replay_to_live_boundary() 
         Default::default(),
     )
     .unwrap();
-    let apply = |view: &mut StudioProjection, input: &Input| match input {
-        Input::Fact(record) => view.project(&(**record).clone().into(), 123),
-        Input::Measurement(packet) => view.project_measurements((**packet).clone()),
+    let apply = |view: &mut StudioProjection, record: &ChainJournalRecord| {
+        view.project(&record.clone().into(), 123)
     };
     let mut live = empty.clone();
     let mut frames = Vec::new();
     let mut snapshots = Vec::new();
-    for input in &tape {
-        let projected = apply(&mut live, input);
-        if matches!(input, Input::Measurement(_)) {
-            for frame in &projected {
-                assert!(frame.id.is_none());
-                let body = payload(frame);
-                assert!(body.get("capture").is_some());
-                assert!(body.get("revision").is_none() && body.get("origin").is_none());
-            }
-        }
-        frames.push(projected);
+    for record in &tape {
+        frames.push(apply(&mut live, record));
         snapshots.push(live.middleware_snapshot(456));
     }
-    assert!(snapshots[0].is_none(), "a window record makes no row");
-    assert!(frames
-        .iter()
-        .zip(&tape)
-        .all(|(frames, input)| !matches!(input, Input::Measurement(_)) || frames.is_empty()));
-    assert!(payload(&frames[1][0]).get("state_from").is_none());
-    assert_eq!(payload(&frames[1][0])["state_to"], "open");
-    assert_eq!(payload(&frames[1][0])["context"]["cooldown_ms"], 5_000);
+    assert!(payload(&frames[0][0]).get("state_from").is_none());
+    assert_eq!(payload(&frames[0][0])["state_to"], "open");
+    assert_eq!(payload(&frames[0][0])["context"]["cooldown_ms"], 5_000);
     assert_eq!(
-        payload(snapshots[2].as_ref().unwrap())["middleware"][0]["circuit_breaker"]["state"],
+        payload(snapshots[0].as_ref().unwrap())["middleware"][0]["circuit_breaker"]["state"],
         "open"
     );
-    assert_eq!(payload(&frames[3][0])["state_from"], "open");
-    assert_eq!(payload(&frames[4][0])["state_from"], "half_open");
+    assert_eq!(payload(&frames[1][0])["state_from"], "open");
+    assert_eq!(payload(&frames[2][0])["state_from"], "half_open");
     let final_snapshot = payload(snapshots.last().unwrap().as_ref().unwrap());
     let cb = &final_snapshot["middleware"][0]["circuit_breaker"];
     assert_eq!(cb["state"], "closed");
@@ -1058,17 +1016,12 @@ fn middleware_transitions_and_snapshots_survive_every_replay_to_live_boundary() 
     assert_eq!(final_snapshot["middleware"][0]["effect_type"], "");
     for boundary in 0..=tape.len() {
         let mut resumed = empty.clone();
-        for (index, input) in tape.iter().enumerate() {
+        for (index, record) in tape.iter().enumerate() {
             if index < boundary {
-                match input {
-                    Input::Fact(record) => resumed.rebuild(&(**record).clone().into()),
-                    Input::Measurement(packet) => {
-                        resumed.project_measurements((**packet).clone());
-                    }
-                }
+                resumed.rebuild(&record.clone().into());
             } else {
                 assert_eq!(
-                    apply(&mut resumed, input),
+                    apply(&mut resumed, record),
                     frames[index],
                     "boundary {boundary}, update {index}"
                 );
@@ -1080,27 +1033,28 @@ fn middleware_transitions_and_snapshots_survive_every_replay_to_live_boundary() 
             );
         }
     }
-    assert!(apply(&mut live, &measured(1, summary(999))).is_empty());
     assert_eq!(
         payload(live.middleware_snapshot(456).as_ref().unwrap()),
         final_snapshot
     );
-    let Input::Fact(carrier) = factual(
+    let mut carrier = factual(
         10,
         ExecutionPayload::CircuitBreaker(CircuitBreakerFact::HalfOpen {
             unit: "worker".into(),
             surface: ControlSurface::SourcePoll,
             test_request_count: 1,
         }),
-    ) else {
-        unreachable!()
-    };
-    let Input::Measurement(stale) = measured(1, summary(999)) else {
-        unreachable!()
-    };
-    let mut carrier = carrier;
-    carrier.envelope.observability = Some(*stale);
-    let carrier = Box::new(admit_record(*carrier));
+    );
+    let mut stale = ObservabilityContext::new(CaptureStamp {
+        capture_scope,
+        observer: stage.into(),
+        capture_seq: CaptureSeq(1),
+        capture_reason: CaptureReason::Periodic,
+        observed_at_ms: 1,
+    });
+    stale.records.push(summary(999));
+    carrier.envelope.observability = Some(stale);
+    let carrier = Box::new(admit_record(carrier));
     let frames = live.project(&(*carrier).clone().into(), 789);
     assert_eq!(
         frames.len(),
@@ -1114,122 +1068,6 @@ fn middleware_transitions_and_snapshots_survive_every_replay_to_live_boundary() 
     assert_eq!(cb["state"], "half_open");
     assert_eq!(cb["revision"], 10);
     assert!(cb.get("requests_processed").is_none());
-}
-
-fn unit_packet(
-    stage: StageId,
-    records: Vec<obzenflow_core::event::observability::ObservationRecord>,
-) -> ObservabilityContext {
-    use obzenflow_core::event::observability::*;
-    let mut packet = ObservabilityContext::new(CaptureStamp {
-        capture_scope: CaptureScope {
-            flow_id: FlowId::new(),
-            resume_generation: Default::default(),
-        },
-        observer: stage.into(),
-        capture_seq: CaptureSeq(1),
-        capture_reason: CaptureReason::Record,
-        observed_at_ms: 1,
-    });
-    packet.records = records;
-    packet
-}
-
-#[test]
-fn unit_record_selected_emits_no_frame() {
-    use obzenflow_core::event::observability::*;
-    let stage = StageId::new();
-    let surface = ControlSurface::of_call(
-        obzenflow_core::event::context::StageType::Transform,
-        &"payment.authorize".into(),
-    );
-    let mut projection = StudioProjection::new(
-        vec![],
-        ContractBoundaryAliases::default(),
-        Default::default(),
-    )
-    .unwrap();
-    let frames = projection.project_measurements(unit_packet(
-        stage,
-        vec![
-            ObservationRecord::CircuitBreakerMeasurements(CircuitBreakerMeasurements {
-                unit: "authorize_payment".into(),
-                surface: surface.clone(),
-                capture: None,
-                requests_total: 4,
-                successes_total: 3,
-                failures_total: 1,
-                slow_total: 0,
-                rejections_total: 0,
-                opened_total: 0,
-                consecutive_failures: 1,
-                time_closed_seconds: 1.0,
-                time_open_seconds: 0.0,
-                time_half_open_seconds: 0.0,
-            }),
-            ObservationRecord::RateLimiterMeasurements(RateLimiterMeasurements {
-                unit: "authorize_payment".into(),
-                surface,
-                capture: None,
-                events_total: 4,
-                delayed_total: 1,
-                tokens_consumed_total: 4.0,
-                delay_seconds_total: 0.5,
-                bucket_tokens: 0.0,
-                bucket_capacity: 1.0,
-                utilization: 1.0,
-            }),
-        ],
-    ));
-    assert!(frames.is_empty());
-    assert!(projection.middleware_snapshot(1).is_none());
-}
-
-#[test]
-fn window_record_projected_emits_no_frame() {
-    use obzenflow_core::event::observability::*;
-    let stage = StageId::new();
-    let surface = ControlSurface::of_call(
-        obzenflow_core::event::context::StageType::Transform,
-        &"payment.authorize".into(),
-    );
-    let mut projection = StudioProjection::new(
-        vec![],
-        ContractBoundaryAliases::default(),
-        Default::default(),
-    )
-    .unwrap();
-    let frames = projection.project_measurements(unit_packet(
-        stage,
-        vec![
-            ObservationRecord::CircuitBreakerSummary {
-                unit: "authorize_payment".into(),
-                surface: surface.clone(),
-                window_duration_s: 10,
-                requests_processed: 12,
-                requests_rejected: 2,
-                observed_state: CircuitState::Closed,
-                rejection_rate: 2.0 / 14.0,
-            },
-            ObservationRecord::RateLimiterUtilisation {
-                unit: "authorize_payment".into(),
-                surface: surface.clone(),
-                utilization_percent: 80.0,
-                events_in_window: 4,
-                window_size_ms: 10_000,
-            },
-            ObservationRecord::RateLimiterActivity {
-                unit: "authorize_payment".into(),
-                surface,
-                window_ms: 1_000,
-                delayed_events: 3,
-                delay_ms_total: 2_100,
-                delay_ms_max: 830,
-                limit_rate: 1.0,
-            },
-        ],
-    ));
-    assert!(frames.is_empty());
 }
 
 #[test]
@@ -1270,4 +1108,348 @@ fn delayed_fact_projected_emits_wait_started() {
     assert_eq!(body["effect_type"], "payment.authorize");
     assert_eq!(body["delay_ms"], 830);
     assert_eq!(body["limit_rate"], 1.0);
+}
+
+fn empty_projection() -> StudioProjection {
+    StudioProjection::new(
+        vec![],
+        ContractBoundaryAliases::default(),
+        Default::default(),
+    )
+    .unwrap()
+}
+
+fn stage_record(stage: StageId, event: ChainEvent) -> ChainJournalRecord {
+    stored_record(
+        JournalWriterId::from(JournalId::new()),
+        event.with_flow_context(FlowContext {
+            flow_name: "demo".into(),
+            flow_id: "flow".into(),
+            ..FlowContext::new("worker", stage)
+        }),
+    )
+}
+
+fn transition(
+    from_state: obzenflow_core::event::payloads::supervisor_transition::SupervisorStateName,
+    event: obzenflow_core::event::payloads::supervisor_transition::SupervisorEventName,
+    to_state: obzenflow_core::event::payloads::supervisor_transition::SupervisorStateName,
+) -> ExecutionPayload {
+    ExecutionPayload::SupervisorTransition(
+        obzenflow_core::event::payloads::supervisor_transition::SupervisorTransitionFact {
+            from_state,
+            event,
+            to_state,
+        },
+    )
+}
+
+fn retry_scheduled(stage: StageId) -> ChainJournalRecord {
+    recovery(
+        stage,
+        RecoveryFact::RetryScheduled {
+            cursor: EffectCursor::new("flow", "worker", 1, 0),
+            next_attempt: 2,
+            delay_ms: 250,
+        },
+    )
+}
+
+fn recovery(stage: StageId, fact: RecoveryFact) -> ChainJournalRecord {
+    let mut event =
+        ChainEventFactory::execution_event(stage.into(), ExecutionPayload::Recovery(fact));
+    event.recovery_unit = Some(ControlSurface::of_call(
+        obzenflow_core::event::context::StageType::Transform,
+        &"payment.authorize".into(),
+    ));
+    stage_record(stage, event)
+}
+
+#[test]
+fn phase_fact_projected_emits_stage_phase() {
+    use obzenflow_core::event::payloads::execution_payload::JoinPhaseFact;
+    let stage = StageId::new();
+    let envelope = execution(
+        stage,
+        ExecutionPayload::JoinPhase(JoinPhaseFact::LiveEntered {
+            generation: 1,
+            ended_by: vec!["customers".into()],
+        }),
+    );
+    let frames = empty_projection().project(&envelope.into(), 1);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].event.as_deref(), Some("stage_phase"));
+    let body = payload(&frames[0]);
+    assert_eq!(body["stage_id"], stage.to_string());
+    assert_eq!(body["phase"], "live_entered");
+    assert_eq!(body["generation"], 1);
+    assert_eq!(body["ended_by"], json!(["customers"]));
+}
+
+#[test]
+fn catch_up_marker_projected_emits_stage_phase() {
+    let stage = StageId::new();
+    let envelope = stage_record(
+        stage,
+        ChainEventFactory::catch_up_complete_event(
+            stage.into(),
+            obzenflow_core::ReaderGeneration(2),
+            "worker".into(),
+        ),
+    );
+    let frames = empty_projection().project(&envelope.into(), 1);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].event.as_deref(), Some("stage_phase"));
+    let body = payload(&frames[0]);
+    assert_eq!(body["stage_id"], stage.to_string());
+    assert_eq!(body["phase"], "catch_up_completed");
+}
+
+#[test]
+fn transition_fact_projected_copies_typed_fields() {
+    use obzenflow_core::event::payloads::supervisor_transition::{
+        SupervisorEventName, SupervisorStateName,
+    };
+    let stage = StageId::new();
+    let envelope = execution(
+        stage,
+        transition(
+            SupervisorStateName::Accumulating,
+            SupervisorEventName::ShouldEmit,
+            SupervisorStateName::Emitting,
+        ),
+    );
+    let frames = empty_projection().project(&envelope.clone().into(), 1);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].event.as_deref(), Some("supervisor_transition"));
+    let body = payload(&frames[0]);
+    assert_eq!(body["stage_id"], stage.to_string());
+    assert_eq!(
+        body["event_type"],
+        envelope.envelope.provenance.event.event_type
+    );
+    assert_eq!(body["from_state"], "accumulating");
+    assert_eq!(body["event"], "should_emit");
+    assert_eq!(body["to_state"], "emitting");
+}
+
+#[test]
+fn live_transition_frame_omits_context() {
+    use obzenflow_core::event::observability::{
+        CaptureReason, CaptureScope, CaptureSeq, CaptureStamp, ObservabilityContext,
+    };
+    use obzenflow_core::event::payloads::supervisor_transition::{
+        SupervisorEventName, SupervisorStateName,
+    };
+    let stage = StageId::new();
+    let context = ObservabilityContext::new(CaptureStamp {
+        capture_scope: CaptureScope {
+            flow_id: FlowId::new(),
+            resume_generation: Default::default(),
+        },
+        observer: SystemId::new().into(),
+        capture_seq: CaptureSeq(4),
+        capture_reason: CaptureReason::Periodic,
+        observed_at_ms: 1000,
+    });
+    let mut envelope = execution(
+        stage,
+        transition(
+            SupervisorStateName::Accumulating,
+            SupervisorEventName::ShouldEmit,
+            SupervisorStateName::Emitting,
+        ),
+    );
+    envelope.envelope.observability = Some(context);
+    let envelope = admit_record(envelope);
+    assert!(envelope.envelope.observability.is_some());
+    let frames = empty_projection().project(&envelope.into(), 1);
+    let body = payload(&frames[0]);
+    let keys: std::collections::BTreeSet<&str> = body
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "commitment",
+            "event",
+            "event_type",
+            "from_state",
+            "stage_id",
+            "system_event_type",
+            "timestamp_ms",
+            "to_state",
+            "vector_clock",
+        ]
+        .into()
+    );
+}
+
+#[test]
+fn connect_snapshot_running_stage_sends_transition() {
+    use obzenflow_core::event::payloads::supervisor_transition::{
+        SupervisorEventName, SupervisorStateName,
+    };
+    let stage = StageId::new();
+    let latest = execution(
+        stage,
+        transition(
+            SupervisorStateName::Accumulating,
+            SupervisorEventName::ShouldEmit,
+            SupervisorStateName::Emitting,
+        ),
+    );
+    let mut projection = empty_projection();
+    for record in [
+        execution(
+            stage,
+            ExecutionPayload::StageLifecycle(StageLifecycleFact::Running { stage_id: stage }),
+        ),
+        execution(
+            stage,
+            transition(
+                SupervisorStateName::Starting,
+                SupervisorEventName::ActivationCompleted,
+                SupervisorStateName::Accumulating,
+            ),
+        ),
+        latest.clone(),
+    ] {
+        projection.rebuild(&record.into());
+    }
+    let snapshots = projection.snapshots();
+    let events: Vec<_> = snapshots
+        .iter()
+        .map(|frame| frame.event.as_deref())
+        .collect();
+    assert_eq!(
+        events,
+        [Some("stage_lifecycle"), Some("supervisor_transition")]
+    );
+    let live = empty_projection().project(&latest.into(), 1).remove(0);
+    assert_eq!(payload(&snapshots[1]), payload(&live));
+    assert!(snapshots[1].id.is_none());
+}
+
+#[test]
+fn connect_snapshot_stalled_writer_sends_stall() {
+    use obzenflow_core::event::payloads::execution_payload::BackpressureFact;
+    let writer = StageId::new();
+    let reader = StageId::new();
+    let stalled = execution(
+        writer,
+        ExecutionPayload::Backpressure(BackpressureFact::Stalled {
+            upstream: writer,
+            downstream: reader,
+            window: 4,
+            stall_timeout_ms: 30_000,
+            elapsed_ms: 30_012,
+            in_flight: 4,
+        }),
+    );
+    let mut projection = empty_projection();
+    for record in [
+        execution(
+            writer,
+            ExecutionPayload::StageLifecycle(StageLifecycleFact::Running { stage_id: writer }),
+        ),
+        stalled.clone(),
+        execution(
+            writer,
+            ExecutionPayload::StageLifecycle(StageLifecycleFact::Failed {
+                stage_id: writer,
+                error: "stalled".into(),
+                recoverable: Some(false),
+                accounting: None,
+                causal_event_id: None,
+            }),
+        ),
+    ] {
+        projection.rebuild(&record.into());
+    }
+    let snapshots = projection.snapshots();
+    let events: Vec<_> = snapshots
+        .iter()
+        .map(|frame| frame.event.as_deref())
+        .collect();
+    assert_eq!(
+        events,
+        [Some("stage_lifecycle"), Some("middleware_lifecycle")]
+    );
+    let body = payload(&snapshots[1]);
+    assert_eq!(body["middleware"], "backpressure");
+    assert_eq!(body["event_type"], "stall_detected");
+    assert_eq!(body["stage_id"], writer.to_string());
+    assert_eq!(body["upstream"], writer.to_string());
+    assert_eq!(body["downstream"], reader.to_string());
+    assert_eq!(body["window"], 4);
+    assert_eq!(body["in_flight"], 4);
+    assert_eq!(body["stall_timeout_ms"], 30_000);
+    assert_eq!(body["elapsed_ms"], 30_012);
+    let live = empty_projection().project(&stalled.into(), 1).remove(0);
+    assert_eq!(payload(&live), body);
+}
+
+#[test]
+fn retry_record_frame_copies_recovery_unit() {
+    let stage = StageId::new();
+    let frames = empty_projection().project(&retry_scheduled(stage).into(), 1);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].event.as_deref(), Some("middleware_lifecycle"));
+    let body = payload(&frames[0]);
+    assert_eq!(body["middleware"], "retry");
+    assert_eq!(body["event_type"], "scheduled");
+    assert_eq!(body["unit"], "worker");
+    assert_eq!(body["surface"], "effect");
+    assert_eq!(body["effect_type"], "payment.authorize");
+    assert_eq!(body["next_attempt"], 2);
+    assert_eq!(body["delay_ms"], 250);
+}
+
+#[test]
+fn retry_end_frame_copies_attempts() {
+    let cursor = || EffectCursor::new("flow", "worker", 1, 0);
+    for (fact, event_type) in [
+        (
+            RecoveryFact::RetrySucceeded {
+                cursor: cursor(),
+                total_attempts: 3,
+            },
+            "succeeded",
+        ),
+        (
+            RecoveryFact::RetryExhausted {
+                cursor: cursor(),
+                total_attempts: 3,
+                reason: RetryStopReason::AttemptLimit,
+            },
+            "exhausted",
+        ),
+        (
+            RecoveryFact::RetryStoppedNonRetryable {
+                cursor: cursor(),
+                total_attempts: 3,
+            },
+            "stopped_non_retryable",
+        ),
+    ] {
+        let frames = empty_projection().project(&recovery(StageId::new(), fact).into(), 1);
+        let body = payload(&frames[0]);
+        assert_eq!(body["event_type"], event_type);
+        assert_eq!(body["total_attempts"], 3, "{event_type}");
+    }
+}
+
+#[test]
+fn composite_member_retry_frame_names_composite() {
+    let member = StageId::new();
+    let mut projection = empty_projection()
+        .with_member_units([(member, obzenflow_core::StageKey::from("summarize"))].into());
+    let frames = projection.project(&retry_scheduled(member).into(), 1);
+    let body = payload(&frames[0]);
+    assert_eq!(body["middleware"], "retry");
+    assert_eq!(body["unit"], "summarize");
 }

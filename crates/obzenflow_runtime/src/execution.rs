@@ -111,15 +111,7 @@ pub enum SourceExecutionPhase {
     Replaying,
 }
 
-/// Whether a stage's heartbeat task should run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HeartbeatExecutionPolicy {
-    Active,
-    Suppressed,
-    /// Resume catch-up: spawn the task but emit nothing until the stage's
-    /// frontier crosses to live (FLOWIP-120n). The runner re-queries per tick.
-    DormantUntilLive,
-}
+pub use obzenflow_core::event::context::HeartbeatExecutionPolicy;
 
 /// What a cursor without any recorded attempt means at a position
 /// (FLOWIP-134i B13).
@@ -156,14 +148,15 @@ pub enum EndOfRecording {
     Hold,
 }
 
-/// `ReproducedTransition` tells what the metrics supervisor does with a breaker
-/// transition fact or a limiter mode fact that the run reproduces.
+/// `ReproducedTransition` is the mode of a journal reader for a fact that the run reproduces.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ReproducedTransition {
-    /// The supervisor skips the fact, so the state starts from the seed of the process.
+    /// `Skip` is the mode in which the reader skips the fact. The state of the reader starts from
+    /// the seed of the process.
     #[default]
     Skip,
-    /// The supervisor folds the fact, so the state is the state that the recording records.
+    /// `Keep` is the mode in which the reader takes the fact. The state of the reader is the
+    /// state in the recording.
     Keep,
 }
 
