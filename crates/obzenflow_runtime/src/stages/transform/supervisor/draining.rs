@@ -155,9 +155,7 @@ async fn dispatch_draining_inner<
 
             if let (Some(heartbeat), Some(upstream)) = (&ctx.heartbeat, upstream_stage) {
                 if envelope.consumes_data_credit() {
-                    heartbeat
-                        .state
-                        .record_data_read(upstream, envelope.envelope.provenance.event.id);
+                    heartbeat.state.record_data_read(upstream);
                 }
             }
 

@@ -38,6 +38,7 @@ impl LedgerPort for SlowRefusingLedger {
 
 #[derive(Clone, Copy)]
 enum PolicyWait {
+    AtSinkAdmission,
     BeforeCall,
     BetweenAttempts,
     BeforeRefusal,
@@ -47,6 +48,27 @@ struct WaitingBoundary(PolicyWait);
 
 #[async_trait]
 impl EffectBoundary for WaitingBoundary {
+    fn supports_sink_groups(&self) -> bool {
+        true
+    }
+
+    async fn admit_sink_request(
+        &self,
+        identity: &EffectIdentity,
+        _: &ChainEvent,
+        holds: InputHolds,
+    ) -> SinkAdmission {
+        let surface = ControlSurface::of_call(StageType::Sink, &identity.effect_type.into());
+        holds
+            .wait_for_limiter(&"effect_stage".into(), &surface, tokio::time::sleep(WAIT))
+            .await;
+        SinkAdmission::Admitted(SinkPermit {
+            closes_group: false,
+            started: None,
+            finished: None,
+        })
+    }
+
     async fn around_repeatable_effect(
         &self,
         identity: &EffectIdentity,
@@ -57,6 +79,9 @@ impl EffectBoundary for WaitingBoundary {
         let surface = ControlSurface::of_call(StageType::Transform, &identity.effect_type.into());
         let holds = operation.input_holds();
         let outcome = match self.0 {
+            PolicyWait::AtSinkAdmission => {
+                EffectBoundaryOutcome::Executed(operation.execute().await)
+            }
             PolicyWait::BeforeCall => {
                 holds
                     .wait_for_limiter(&unit, &surface, tokio::time::sleep(WAIT))
@@ -254,25 +279,32 @@ async fn call_without_policy_counts_succeeded() {
         .await
         .expect("the ledger replies");
 
-    let stage = StageId::new();
-    let mut ctx = transactional_invocation_context_with_mode(
-        Arc::new(MemoryJournal::new(JournalOwner::stage(stage))),
-        parent_envelope(WriterId::from(stage)),
-        None,
-        EffectRuntimeMode::Live,
-        EffectPortRegistry::new(),
-        &transactional_ledger(Arc::new(TransactionalCountingPort {
-            calls: Arc::default(),
-            commit: true,
-        })),
-    );
-    let transactional = count_calls(&mut ctx);
-    EffectsCore::new(ctx)
-        .call_request(TransactionalCounting { value: 7 })
-        .await
-        .expect("the transaction commits");
+    let calls = latest_calls(&repeatable).expect("the call offers the counts");
+    assert_eq!((calls.started(), calls.succeeded_total), (1, 1));
+}
 
-    for execution in [repeatable, transactional] {
+#[tokio::test]
+async fn transactional_call_counts_succeeded() {
+    for boundary in [None, Some(test_allow_all_effect_boundary())] {
+        let stage = StageId::new();
+        let mut ctx = transactional_invocation_context_with_mode(
+            Arc::new(MemoryJournal::new(JournalOwner::stage(stage))),
+            parent_envelope(WriterId::from(stage)),
+            None,
+            EffectRuntimeMode::Live,
+            EffectPortRegistry::new(),
+            &transactional_ledger(Arc::new(TransactionalCountingPort {
+                calls: Arc::default(),
+                commit: true,
+            })),
+        );
+        ctx.effect_boundary = boundary;
+        let execution = count_calls(&mut ctx);
+        EffectsCore::new(ctx)
+            .call_request(TransactionalCounting { value: 7 })
+            .await
+            .expect("the transaction commits");
+
         let calls = latest_calls(&execution).expect("the call offers the counts");
         assert_eq!((calls.started(), calls.succeeded_total), (1, 1));
     }
@@ -294,6 +326,46 @@ async fn effect_duration_sub_millisecond_keeps_nanos() {
         succeeded.duration_buckets.counts(),
         &bucket_of(Duration::from_millis(1))
     );
+}
+
+#[test]
+fn call_duration_held_map_excludes_offer() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    let clock = runtime.handle().clone();
+    let (mut fx, heartbeat, execution) = runtime.block_on(async {
+        let system: Port<dyn LedgerPort> = Port::to(Arc::new(QuickLedger));
+        let (mut ctx, heartbeat) =
+            calling_context(declaration_for::<Call<LedgerWrite>, _>(&system), None);
+        let execution = count_calls(&mut ctx);
+        (LedgerEffects::new(ctx), heartbeat, execution)
+    });
+    let held = execution.observations().hold_map();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let calling = std::thread::spawn(move || {
+        runtime
+            .block_on(fx.call(LedgerWrite { value: 4 }))
+            .expect("the quick ledger replies");
+        tx.send(heartbeat.activity_seconds()).unwrap();
+    });
+    assert!(
+        rx.recv_timeout(Duration::from_millis(100)).is_err(),
+        "the start of the call waits for the map"
+    );
+    {
+        let _clock = clock.enter();
+        futures::executor::block_on(tokio::time::advance(Duration::from_secs(1)));
+    }
+
+    drop(held);
+    calling.join().unwrap();
+
+    let calls = latest_calls(&execution).expect("the call offers the counts");
+    assert_eq!(calls.succeeded.duration_seconds_total, 0.0009);
+    assert_eq!(rx.recv().unwrap().get(StageActivityKind::Calling), 0.0009);
 }
 
 #[tokio::test(start_paused = true)]
@@ -341,6 +413,35 @@ async fn effect_wait_refused_call_counts_seconds() {
     let calls = latest_calls(&execution).expect("the wait offers the counts");
     assert_eq!(calls.started(), 0);
     assert_eq!(calls.wait_seconds_total, WAIT.as_secs_f64());
+}
+
+#[tokio::test(start_paused = true)]
+async fn sink_limiter_wait_counts_seconds() {
+    let stage = StageId::new();
+    let port = Port::to(CountWrites(Arc::default()));
+    let declaration = declaration_for::<Call<SinkWrite>, _>(&port);
+    let registry = EffectPortRegistry::collect_from_declarations([&declaration])
+        .expect("the registration of the system collects")
+        .into_run_registry();
+    let mut ctx = ledger_context(
+        Arc::new(MemoryJournal::new(JournalOwner::stage(stage))),
+        stage,
+        registry,
+        vec![declaration.runtime_projection()],
+        None,
+    );
+    let execution = count_calls(&mut ctx);
+    let role = perform(|row: &LedgerWritten| SinkWrite { value: row.value }).through(port);
+    let mut group = Box::new(crate::effects::runtime::SinkGroup::new(
+        Arc::new(role),
+        Arc::new(WaitingBoundary(PolicyWait::AtSinkAdmission)),
+    ));
+
+    admit_ledger_rows(group.as_mut(), &ctx, stage, 2).await;
+    group.finish().await.expect("the sink delivers");
+
+    let calls = latest_calls(&execution).expect("the waits offer the counts");
+    assert_eq!(calls.wait_seconds_total, 2.0 * WAIT.as_secs_f64());
 }
 
 #[tokio::test(start_paused = true)]

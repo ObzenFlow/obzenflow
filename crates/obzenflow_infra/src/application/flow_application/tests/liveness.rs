@@ -57,6 +57,10 @@ fn infra_snapshot_live_stage_copies_liveness() {
         snapshot.liveness_metrics.stage_liveness_state.get(&stage),
         Some(&StageLivenessState::Suspect)
     );
+    assert_eq!(
+        snapshot.liveness_metrics.stage_heartbeats.get(&stage),
+        Some(&20)
+    );
 }
 
 fn member_snapshot(

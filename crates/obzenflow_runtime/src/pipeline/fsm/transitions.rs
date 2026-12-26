@@ -345,11 +345,7 @@ fn fail_children(
     };
     ctx.cleanup_deadline = Some(ctx.cleanup_deadline.map_or(bound, |at| at.min(bound)));
     let next_state = S::FailingChildren { cause };
-    let mut actions = Vec::new();
-    if !matches!(state, S::PublishingFinalMarker) {
-        actions.push(record(state, event, &next_state));
-    }
-    actions.push(A::CancelChildren);
+    let actions = vec![record(state, event, &next_state), A::CancelChildren];
     change(next_state, actions)
 }
 pub(super) fn failure<'a>(state: &'a S, event: &'a E, ctx: &'a mut C) -> Decision<'a> {

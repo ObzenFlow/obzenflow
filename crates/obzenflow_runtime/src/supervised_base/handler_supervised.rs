@@ -35,6 +35,26 @@ pub enum SupervisorAction<E> {
     Emit(E),
 }
 
+#[cfg(test)]
+impl<E> SupervisorAction<E> {
+    pub(crate) fn recorded_first(
+        plan: impl IntoIterator<Item = Option<Self>>,
+    ) -> Option<SupervisorTransitionFact> {
+        let mut plan = plan
+            .into_iter()
+            .skip_while(|action| matches!(action, Some(Self::Register)));
+        let first = plan.next().flatten();
+        assert!(
+            !plan.any(|action| matches!(action, Some(Self::RecordTransition(_)))),
+            "the record stands before each action except the registration"
+        );
+        match first {
+            Some(Self::RecordTransition(fact)) => Some(fact),
+            _ => None,
+        }
+    }
+}
+
 impl<E> SupervisorAction<E> {
     pub(crate) fn record<S>(from: &S, event: &E, to: &S) -> Self
     where

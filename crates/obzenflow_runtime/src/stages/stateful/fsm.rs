@@ -695,8 +695,6 @@ pub struct StatefulResources<H: UnifiedStatefulHandler> {
     /// Upstream stage awaiting a consumption ack once pending outputs are drained.
     pub(crate) pending_ack_upstream: Option<StageId>,
 
-    /// Backpressure activity pulse accumulator (Hz UI animation driver).
-
     /// Start of the current backpressure stall episode; anchored at the
     /// first credit miss, cleared on successful reserve (FLOWIP-115e).
     pub(crate) backpressure_stall: crate::backpressure::StallEpisode,

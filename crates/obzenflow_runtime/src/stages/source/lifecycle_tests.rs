@@ -6,6 +6,7 @@ use super::finite::fsm::tests::TestJournal;
 use super::*;
 use crate::effects::{EffectDeclaration, EffectPortRegistry};
 use crate::events::{source_channel, Events};
+use crate::execution::{RuntimeExecution, RuntimeMode};
 use crate::id_conversions::StageIdExt;
 use crate::queries::FiniteRead;
 use crate::stages::common::handlers::source::prepared::{AdmitSource, AdmittedSource};
@@ -269,6 +270,19 @@ fn facts(rows: &Rows) -> usize {
     rows.iter()
         .filter(|row| matches!(row.payload, ChainPayload::Fact(_)))
         .count()
+}
+
+fn transitions_carry_context(rows: &Rows) -> bool {
+    let mut transitions = rows
+        .iter()
+        .filter(|row| {
+            matches!(
+                row.payload,
+                ChainPayload::Execution(ExecutionPayload::SupervisorTransition(_))
+            )
+        })
+        .peekable();
+    transitions.peek().is_some() && transitions.all(|row| row.envelope.observability.is_some())
 }
 
 fn source_failures(rows: &Rows) -> Vec<(EventId, &ExecutionPayload)> {
@@ -633,6 +647,7 @@ async fn port_read_records_each_answer() {
     assert_eq!(attempt_starts(&data), 0, "a query starts no attempt");
     assert_eq!(facts(&data), 1);
     assert!(has_eof(&data));
+    assert!(transitions_carry_context(&data));
 }
 
 #[tokio::test]
@@ -1422,12 +1437,62 @@ async fn held_append_past_deadline_commits_once() {
 }
 
 struct RecordedArchive {
-    journal: Arc<TestJournal<ChainEvent>>,
+    journal: Arc<dyn Journal<ChainEvent>>,
     flow_id: String,
     stage: StageId,
+    ancestors: Vec<Arc<dyn ReplayArchive>>,
+    second_fact_held: Option<Arc<Notify>>,
+}
+
+struct HeldReader {
+    inner: Box<dyn JournalReader<ChainEvent>>,
+    next: Option<JournalRecord<ChainPayload>>,
+    facts: usize,
+    held: Option<Arc<Notify>>,
+}
+
+#[async_trait]
+impl obzenflow_core::journal::JournalStorageReader<ChainEvent> for HeldReader {
+    async fn storage_next(
+        &mut self,
+    ) -> Result<Option<JournalRecord<ChainPayload>>, obzenflow_core::JournalError> {
+        if self.next.is_none() {
+            self.next = self.inner.next().await?;
+            self.facts += usize::from(matches!(
+                self.next.as_ref().map(|row| &row.payload),
+                Some(ChainPayload::Fact(_))
+            ));
+        }
+        if self.facts == 2 {
+            if let Some(held) = self.held.take() {
+                held.notify_one();
+                std::future::pending::<()>().await;
+            }
+        }
+        Ok(self.next.take())
+    }
+
+    fn storage_position(&self) -> u64 {
+        self.inner.position()
+    }
 }
 
 impl RecordedArchive {
+    async fn of(journal: Arc<dyn Journal<ChainEvent>>) -> Self {
+        let rows = journal.read_all_unordered().await.unwrap();
+        Self {
+            flow_id: query_rows(&rows)[0]
+                .record
+                .cursor
+                .recorded_flow_id
+                .to_string(),
+            stage: rows[0].envelope.provenance.event.flow_context.stage_id,
+            journal,
+            ancestors: Vec::new(),
+            second_fact_held: None,
+        }
+    }
+
     async fn reader(&self) -> Result<Box<dyn JournalReader<ChainEvent>>, ReplayError> {
         self.journal
             .reader()
@@ -1445,7 +1510,16 @@ impl ReplayArchive for RecordedArchive {
         _: &str,
         _: StageType,
     ) -> Result<Box<dyn JournalReader<ChainEvent>>, ReplayError> {
-        self.reader().await
+        Ok(Box::new(HeldReader {
+            inner: self.reader().await?,
+            next: None,
+            facts: 0,
+            held: self.second_fact_held.clone(),
+        }))
+    }
+
+    fn ancestors(&self) -> Vec<Arc<dyn ReplayArchive>> {
+        self.ancestors.clone()
     }
 
     async fn open_effect_history(
@@ -1502,18 +1576,8 @@ impl ReplayArchive for RecordedArchive {
 
 #[tokio::test(start_paused = true)]
 async fn held_append_replay_calls_no_supplier() {
-    let (recorded, stage) = held_answer_run(&Answered::default()).await;
-    let rows = recorded.read_all_unordered().await.unwrap();
-    let flow_id = query_rows(&rows)[0]
-        .record
-        .cursor
-        .recorded_flow_id
-        .to_string();
-    let archive = Arc::new(RecordedArchive {
-        journal: recorded,
-        flow_id,
-        stage,
-    });
+    let (recorded, _) = held_answer_run(&Answered::default()).await;
+    let archive = Arc::new(RecordedArchive::of(recorded).await);
 
     let replayed = Answered::default();
     let (source, ports, declarations) =
@@ -1533,6 +1597,45 @@ async fn held_append_replay_calls_no_supplier() {
     let rows = journals.data.read_all_unordered().await.unwrap();
     assert_eq!(facts(&rows), 1, "the replay publishes the recorded record");
     assert!(has_eof(&rows));
+}
+
+#[tokio::test]
+async fn resumed_page_drain_publishes_each_row() {
+    let rows = || {
+        let script = Script(Arc::new(vec![vec![Marker::Row; 3]]));
+        admitted::<dyn UnifiedAsyncFiniteSourceHandler, _>(ScriptedRows(Port::to(script)))
+    };
+    let (source, ports, declarations) = rows();
+    let recorded = run_finite(source, ports, declarations).await.data;
+    for torn_head in [false, true] {
+        let reading = Arc::new(Notify::new());
+        let mut archive = RecordedArchive::of(recorded.clone()).await;
+        archive.second_fact_held = Some(reading.clone());
+        if torn_head {
+            let ancestor = Arc::new(archive);
+            archive = RecordedArchive::of(recorded.clone()).await;
+            archive.ancestors = vec![ancestor];
+        }
+        let archive = Arc::new(archive);
+        let (source, ports, declarations) = rows();
+        let (stage, mut resources, journals) =
+            resources_with(ports, declarations, Some(archive.clone())).await;
+        resources.runtime_execution = RuntimeExecution::new(RuntimeMode::Resume, Some(archive));
+        let handle = start_finite(source, stage, resources).await;
+
+        notified(&reading).await;
+        handle
+            .send_event(finite::FiniteSourceEvent::BeginDrain)
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), handle.wait_for_completion())
+            .await
+            .expect("source terminates")
+            .expect("the source drains");
+        let rows = journals.data.read_all_unordered().await.unwrap();
+        assert_eq!(facts(&rows), 3);
+    }
 }
 
 #[tokio::test]
@@ -1644,6 +1747,7 @@ async fn held_member_past_deadline_commits_once() {
         .count();
     assert_eq!(members, 1, "the held member commits once");
     assert_eq!(facts(&rows), 1, "the held member advances to its record");
+    assert!(transitions_carry_context(&rows));
 }
 
 async fn channel_source(

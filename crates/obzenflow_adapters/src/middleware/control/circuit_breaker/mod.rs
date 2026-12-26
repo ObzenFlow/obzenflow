@@ -2063,9 +2063,8 @@ mod tests {
     #[test]
     fn settle_contended_lock_offers_requests_total() {
         let breaker = CircuitBreakerMiddleware::new(2);
-        let records = UnitRecords::new();
-        let stage_id = StageId::new();
-        breaker.install_observation_recorder(records.recorder(stage_id));
+        let offered = Arc::new(OfferedRecords::default());
+        breaker.install_observation_recorder(offered.clone());
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let contending = {
             let stats = breaker.stats.clone();
@@ -2077,18 +2076,20 @@ mod tests {
             })
         };
 
-        for _ in 0..1_000 {
+        for _ in 0..500 {
             breaker.settle_cancelled_in_flight();
+            breaker.settle_classified_call(&FailureClassification::Success, &mut live_context());
         }
         stop.store(true, Ordering::Relaxed);
         contending.join().unwrap();
 
-        assert_eq!(
-            records
-                .breaker(stage_id)
-                .map(|reading| reading.requests_total),
-            Some(1_000)
-        );
+        let totals: Vec<u64> = offered
+            .breakers()
+            .iter()
+            .map(|reading| reading.requests_total)
+            .filter(|total| *total > 0)
+            .collect();
+        assert_eq!(totals, (1..=1_000).collect::<Vec<_>>());
     }
 
     #[test]

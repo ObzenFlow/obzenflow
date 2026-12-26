@@ -28,12 +28,13 @@ struct UnitWait {
 }
 
 pub(crate) struct CallMark {
-    _calling: Option<CallGuard>,
+    calling: Option<CallGuard>,
     counted: Option<CountedCall>,
 }
 
 impl CallMark {
     pub(crate) fn end(self, outcome: PhysicalCallOutcome, elapsed: Duration) {
+        drop(self.calling);
         if let Some(counted) = self.counted {
             counted.end(outcome, elapsed);
         }
@@ -98,9 +99,10 @@ impl InputHolds {
     }
 
     pub(crate) fn mark_call(&self) -> CallMark {
+        let counted = self.counter.as_ref().map(CallCounter::start_call);
         CallMark {
-            _calling: self.heartbeat.clone().map(CallGuard::new),
-            counted: self.counter.as_ref().map(CallCounter::start_call),
+            calling: self.heartbeat.clone().map(CallGuard::new),
+            counted,
         }
     }
 

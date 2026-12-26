@@ -307,11 +307,11 @@ impl CircuitBreakerMiddleware {
                 if let Some(event) = transition_event {
                     ctx.write_control_event(event);
                 }
+                ctx.insert::<CircuitBreakerIsProbe>(probe.is_some());
                 if let Some((generation, guard)) = probe {
                     let probe = ctx
                         .input_holds()
                         .and_then(|holds| holds.mark_probe(&self.unit, &self.surface));
-                    ctx.insert::<CircuitBreakerIsProbe>(true);
                     ctx.insert::<CircuitBreakerProbeGeneration>(generation);
                     ctx.insert::<CircuitBreakerProbeSlot>(guard.with_probe(probe));
                 }
@@ -532,5 +532,52 @@ mod tests {
         );
 
         assert_eq!(breaker.failures_total.load(Ordering::Relaxed), 1);
+    }
+
+    #[cfg(feature = "test-support")]
+    #[tokio::test(start_paused = true)]
+    async fn source_open_breaker_marks_unit() {
+        use crate::middleware::control::test_support::ticking_stage::{ticks, TickingStage};
+        use obzenflow_core::event::observability::StageActivityKind;
+        use obzenflow_core::metrics::{ControlSurface, UnitActivity};
+
+        let policy = CircuitBreakerSourcePolicy {
+            breaker: Arc::new(CircuitBreakerMiddleware::with_cooldown_for_stage(
+                1,
+                Duration::from_secs(5),
+                StageId::new(),
+                "stage".into(),
+                ControlSurface::SourcePoll,
+            )),
+        };
+        let stage = TickingStage::new();
+        let mut ctx = SourcePolicyCtx::new(WriterId::from(StageId::new()));
+        *ctx.middleware_context_mut() = MiddlewareContext::with_scope(
+            obzenflow_core::MiddlewareExecutionScope::LiveSourceBoundary,
+        )
+        .with_input_holds(stage.holds.clone());
+        policy.observe(
+            &SourcePollOutcome::Failed {
+                error: &SourceError::Transport(SourceDiagnosticReason::InputUnavailable.into()),
+                poll_duration: Duration::from_millis(5),
+            },
+            &mut ctx,
+        );
+        let admitting = tokio::spawn(async move { policy.admit(&mut ctx).await });
+        tokio::task::yield_now().await;
+
+        ticks(2).await;
+        assert_eq!(stage.reading(UnitActivity::WaitingForBreaker), Some(true));
+        assert!(stage.seconds(StageActivityKind::WaitingToRetry) > 0.0);
+
+        ticks(4).await;
+        let admission = admitting.await.expect("the breaker admits a probe");
+        ticks(1).await;
+        assert_eq!(stage.reading(UnitActivity::WaitingForBreaker), Some(false));
+        assert_eq!(stage.reading(UnitActivity::ProbeInProgress), Some(true));
+
+        drop(admission);
+        ticks(1).await;
+        assert_eq!(stage.reading(UnitActivity::ProbeInProgress), Some(false));
     }
 }

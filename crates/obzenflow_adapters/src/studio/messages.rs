@@ -5,7 +5,6 @@
 //! JSON payloads and event names for Studio's `/api/flow/events` stream.
 
 use super::contracts::ContractBoundaryAlias;
-use obzenflow_core::event::observability::CaptureStamp;
 use obzenflow_core::event::payloads::execution_payload::{
     CircuitBreakerOpenTrigger, RetryStopReason, StageLifecycleFact,
 };
@@ -218,8 +217,6 @@ pub(super) struct Observation<'a> {
     pub timestamp_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vector_clock: Option<&'a VectorClock>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub capture: Option<CaptureStamp>,
 }
 
 #[derive(Serialize)]

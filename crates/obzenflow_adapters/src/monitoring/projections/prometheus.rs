@@ -3505,9 +3505,13 @@ mod tests {
 
     #[test]
     fn effect_duration_buckets_render_cumulative_counts() {
+        let mut succeeded = call_durations(10, MetricsDuration::from_micros(900));
+        let past_last_bound = MetricsDuration::from_millis(700_000);
+        succeeded.duration_buckets.record(past_last_bound);
+        succeeded.duration_seconds_total += past_last_bound.as_secs_f64();
         let lines = rendered_calls(EffectCallMeasurements {
-            succeeded_total: 10,
-            succeeded: call_durations(10, MetricsDuration::from_micros(900)),
+            succeeded_total: 11,
+            succeeded,
             failed_total: 1,
             failed: Some(Box::new(call_durations(
                 1,
@@ -3520,9 +3524,9 @@ mod tests {
             ("bucket", "outcome=\"succeeded\",le=\"0.0005\"} 0"),
             ("bucket", "outcome=\"succeeded\",le=\"0.001\"} 10"),
             ("bucket", "outcome=\"succeeded\",le=\"600\"} 10"),
-            ("bucket", "outcome=\"succeeded\",le=\"+Inf\"} 10"),
-            ("sum", "outcome=\"succeeded\"} 0.009"),
-            ("count", "outcome=\"succeeded\"} 10"),
+            ("bucket", "outcome=\"succeeded\",le=\"+Inf\"} 11"),
+            ("sum", "outcome=\"succeeded\"} 700.009"),
+            ("count", "outcome=\"succeeded\"} 11"),
             ("bucket", "outcome=\"failed\",le=\"0.0001\"} 0"),
             ("bucket", "outcome=\"failed\",le=\"0.0005\"} 1"),
             ("sum", "outcome=\"failed\"} 0.0004"),
@@ -4009,8 +4013,7 @@ mod tests {
         assert!(output.contains(&line), "{output}");
     }
 
-    #[test]
-    fn composite_member_breaker_waits_merge_unit() {
+    fn composite_wait_series(activity: UnitActivity, family: &str) -> Vec<String> {
         let mut app = AppMetricsSnapshot::default();
         let mut infra = InfraMetricsSnapshot::default();
         let unit = ControlUnit::new(
@@ -4035,23 +4038,39 @@ mod tests {
         infra
             .liveness_metrics
             .unit_activity
-            .insert((unit, UnitActivity::WaitingForBreaker), members);
+            .insert((unit, activity), members);
         let view = MetricsReadView {
             app: Some(Arc::new(app)),
             infra: Some(Arc::new(infra)),
         };
-
-        let output = PrometheusProjection::new().render(&view).unwrap();
-
-        let series: Vec<&str> = output
+        let mut series: Vec<String> = PrometheusProjection::new()
+            .render(&view)
+            .unwrap()
             .lines()
-            .filter(|line| line.starts_with("obzenflow_circuit_breaker_waiting{"))
+            .filter(|line| line.starts_with(&format!("{family}{{")))
+            .map(str::to_owned)
             .collect();
+        series.sort();
+        series
+    }
+
+    #[test]
+    fn composite_member_breaker_waits_merge_unit() {
+        let family = "obzenflow_circuit_breaker_waiting";
         assert_eq!(
-            series,
+            composite_wait_series(UnitActivity::WaitingForBreaker, family),
+            [format!("{family}{{{DIGEST_LABELS}}} 1")]
+        );
+    }
+
+    #[test]
+    fn composite_member_retry_waits_name_member() {
+        let family = "obzenflow_retry_waiting";
+        assert_eq!(
+            composite_wait_series(UnitActivity::WaitingToRetry, family),
             [
-                "obzenflow_circuit_breaker_waiting{flow=\"hn_ai_digest_demo\",stage=\"digest\",\
-              surface=\"effect\",effect_type=\"obzenflow.ai.chat_completion\"} 1"
+                format!("{family}{{{DIGEST_LABELS},member=\"digest__map\"}} 1"),
+                format!("{family}{{{DIGEST_LABELS},member=\"digest__reduce\"}} 0"),
             ]
         );
     }

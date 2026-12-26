@@ -6,7 +6,7 @@ use crate::messaging::DeliveredRecord;
 use crate::messaging::PollResult;
 use crate::metrics::instrumentation::HeldInput;
 use crate::stages::common::handlers::UnifiedJoinHandler;
-use crate::stages::common::heartbeat::HeartbeatProcessingGuard;
+use crate::stages::common::heartbeat::{note_merge_wait, HeartbeatProcessingGuard};
 use crate::stages::common::supervision::backpressure_drain::{
     drain_one_pending, DrainOutcome, DrainRequest, PendingOutput,
 };
@@ -26,7 +26,9 @@ use std::time::Instant;
 
 use super::common::{self, FlushOutcome};
 use super::JoinSupervisor;
-use crate::messaging::upstream_subscription::{selection_failure, NamedHead, RecordedStep};
+use crate::messaging::upstream_subscription::{
+    selection_failure, MergeWaitState, NamedHead, RecordedStep,
+};
 use crate::stages::join::fsm::{
     JoinEvent, JoinResources, JoinState, JoinSubscriptionSide, LiveReads, PendingSubscriptionAck,
 };
@@ -211,7 +213,7 @@ async fn handle_reference_envelope<
                 })
                 .transpose()?;
             if let Some(heartbeat) = &ctx.heartbeat {
-                heartbeat.state.record_data_read(source_id, event_id);
+                heartbeat.state.record_data_read(source_id);
             }
             let heartbeat_state = ctx.heartbeat.as_ref().map(|h| h.state.clone());
             common::observe_join_input(ctx, scope, delivery_snapshot.as_ref(), None).await?;
@@ -427,7 +429,7 @@ async fn handle_stream_envelope<
                 .transpose()?;
 
             if let Some(heartbeat) = &ctx.heartbeat {
-                heartbeat.state.record_data_read(source_id, event_id);
+                heartbeat.state.record_data_read(source_id);
             }
             let heartbeat_state = ctx.heartbeat.as_ref().map(|h| h.state.clone());
             common::observe_join_input(ctx, scope, delivery_snapshot.as_ref(), None).await?;
@@ -629,6 +631,21 @@ fn recorded_rank<'a>(
     (meta.generation, *side, meta.ordinal, meta.key)
 }
 
+fn note_held_wait<H: UnifiedJoinHandler + Clone + std::fmt::Debug + Send + Sync + 'static>(
+    sup: &JoinSupervisor<H>,
+    ctx: &JoinResources<H>,
+    wait: Option<&MergeWaitState>,
+) {
+    let holds_record = [
+        sup.reference_subscription.as_ref(),
+        sup.stream_subscription.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|side| side.holds_data_record());
+    note_merge_wait(ctx.heartbeat.as_ref(), wait.filter(|_| holds_record));
+}
+
 async fn run_live_contract_ticks<
     H: UnifiedJoinHandler + Clone + std::fmt::Debug + Send + Sync + 'static,
 >(
@@ -721,17 +738,15 @@ async fn dispatch_live_canonical<
         }
     }
 
-    let sides = [
+    let blocking_wait = [
         sup.reference_subscription.as_ref(),
         sup.stream_subscription.as_ref(),
-    ];
-    let blocking_wait = sides.iter().flatten().find_map(|side| side.merge_wait());
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|side| side.merge_wait());
     if let Some(wait) = blocking_wait {
-        let holds_record = sides.iter().flatten().any(|side| side.holds_data_record());
-        crate::stages::common::heartbeat::note_merge_wait(
-            ctx.heartbeat.as_ref(),
-            holds_record.then_some(wait),
-        );
+        note_held_wait(sup, ctx, Some(wait));
         run_live_contract_ticks(sup, ctx).await?;
         tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
         return Ok(EventLoopDirective::Continue);
@@ -1021,10 +1036,7 @@ async fn follow_recorded<
         Ok(NamedHead::Waiting) => {
             let wait = side_subscription(sup, side)
                 .and_then(|subscription| subscription.merge_wait().cloned());
-            crate::stages::common::heartbeat::note_merge_wait(
-                ctx.heartbeat.as_ref(),
-                wait.as_ref(),
-            );
+            note_held_wait(sup, ctx, wait.as_ref());
             run_live_contract_ticks(sup, ctx).await?;
             tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
             return Ok(EventLoopDirective::Continue);
@@ -1124,10 +1136,10 @@ async fn select_and_record<
     .flat_map(|subscription| subscription.pre_crossing_quiet_inputs())
     .collect();
     if !waiting.is_empty() {
-        let wait = crate::messaging::upstream_subscription::MergeWaitState {
+        let wait = MergeWaitState {
             quiet_inputs: waiting,
         };
-        crate::stages::common::heartbeat::note_merge_wait(ctx.heartbeat.as_ref(), Some(&wait));
+        note_held_wait(sup, ctx, Some(&wait));
         run_live_contract_ticks(sup, ctx).await?;
         tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
         return Ok(EventLoopDirective::Continue);

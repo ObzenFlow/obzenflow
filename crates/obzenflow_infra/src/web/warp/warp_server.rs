@@ -1257,6 +1257,48 @@ fn validate_cors_origin(raw: &str, index: usize) -> Result<(), ManagedWebHostErr
     Ok(())
 }
 
+fn refuse_cross_origin_control(
+    routes: BoxedFilter<(Box<dyn Reply>,)>,
+) -> BoxedFilter<(Box<dyn Reply>,)> {
+    warp::method()
+        .and(warp::path::full())
+        .and(warp::header::headers_cloned())
+        .and_then(
+            |method: warp::http::Method,
+             path: warp::path::FullPath,
+             headers: warp::http::HeaderMap| async move {
+                if method.is_safe()
+                    || !is_control_plane_path(path.as_str())
+                    || !is_cross_origin(&headers)
+                {
+                    return Err(warp::reject::not_found());
+                }
+                reply_from_response(
+                    Response::new(403).with_text("CORS request forbidden: origin not allowed"),
+                )
+            },
+        )
+        .or(routes)
+        .unify()
+        .boxed()
+}
+
+fn is_cross_origin(headers: &warp::http::HeaderMap) -> bool {
+    if let Some(site) = headers.get("sec-fetch-site") {
+        return site != "same-origin" && site != "none";
+    }
+    let Some(origin) = headers.get("origin") else {
+        return false;
+    };
+    let authority = origin
+        .to_str()
+        .ok()
+        .and_then(|origin| origin.split_once("://"))
+        .map(|(_, authority)| authority);
+    let host = headers.get("host").and_then(|host| host.to_str().ok());
+    authority.is_none() || authority != host
+}
+
 impl WarpWebHost {
     /// Validate all route policy and bind the real socket before returning success.
     pub(crate) async fn bind(
@@ -1286,11 +1328,8 @@ impl WarpWebHost {
         }
 
         // Add CORS support (configurable).
-        //
-        // Note: `HostCorsMode::SameOrigin` means "do not add CORS headers"; browsers will enforce
-        // the same-origin policy by default.
         let routes_with_cors = if matches!(&cors_mode, HostCorsMode::SameOrigin) {
-            routes
+            refuse_cross_origin_control(routes)
         } else {
             let mut cors = warp::cors();
             cors = match cors_mode {

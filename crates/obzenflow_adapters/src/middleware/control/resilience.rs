@@ -1579,15 +1579,14 @@ impl EffectResilienceMiddleware {
             let admitted = recovery
                 .initial_epoch()
                 .expect("a breaker attempt captures its epoch");
-            if breaker.is_effect_probe(ctx) {
-                if self.max_outage_wait().is_none()
-                    || !breaker.effect_probe_left_half_open(admitted)
-                {
+            if !breaker.effect_recovery_epoch_is_current(admitted) {
+                let waits_half_open = breaker.is_effect_probe(ctx)
+                    && self.max_outage_wait().is_some()
+                    && breaker.effect_probe_left_half_open(admitted);
+                if !waits_half_open {
                     return AfterCall::BreakerExit;
                 }
                 breaker_during_backoff = BreakerDuringBackoff::HalfOpen;
-            } else if !breaker.effect_recovery_epoch_is_current(admitted) {
-                return AfterCall::BreakerExit;
             }
         }
 

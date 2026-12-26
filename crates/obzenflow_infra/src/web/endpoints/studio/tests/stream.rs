@@ -821,6 +821,7 @@ async fn clean_cancellation_and_contradictory_history_surface_at_the_route() {
 }
 
 struct ScriptedReader {
+    read_takes: Duration,
     pending_read: Option<Arc<PendingOpen>>,
     pending_read_from: usize,
     reads: Arc<AtomicUsize>,
@@ -840,6 +841,9 @@ impl Drop for ScriptedReader {
 impl obzenflow_core::journal::JournalStorageReader<SystemEvent> for ScriptedReader {
     async fn storage_next(&mut self) -> Result<Option<SystemJournalRecord>, JournalError> {
         self.reads.fetch_add(1, Ordering::SeqCst);
+        if !self.read_takes.is_zero() {
+            tokio::time::sleep(self.read_takes).await;
+        }
         if let Some(probe) = self
             .pending_read
             .as_ref()
@@ -902,6 +906,7 @@ async fn dropping_studio_response_cancels_pending_journal_open() {
 }
 
 pub(crate) struct ScriptedJournal {
+    read_takes: Duration,
     pending_read: Option<Arc<PendingOpen>>,
     pending_read_from: usize,
     pub(crate) reads: Arc<AtomicUsize>,
@@ -919,6 +924,7 @@ impl ScriptedJournal {
         Self {
             reads: Arc::new(AtomicUsize::new(0)),
             opens: Arc::new(AtomicUsize::new(0)),
+            read_takes: Duration::ZERO,
             pending_read: None,
             pending_read_from: 0,
             inner: MemoryJournal::with_owner(JournalOwner::system(system_id)),
@@ -941,6 +947,7 @@ impl ScriptedJournal {
             return Err(JournalError::SubscriptionClosed);
         }
         let reader = Box::new(ScriptedReader {
+            read_takes: self.read_takes,
             pending_read: self.pending_read.clone(),
             pending_read_from: self.pending_read_from,
             reads: self.reads.clone(),
@@ -2380,6 +2387,44 @@ async fn ready_records_are_delivered_before_a_later_pending_read_settles() {
     drop(body);
     probe.dropped.notified().await;
     reader_dropped.notified().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn quiet_journal_beside_backlog_sends_frame() {
+    let system = SystemId::new();
+    let stage = StageId::new();
+    let mut backlog = ScriptedJournal::new(system);
+    backlog.read_takes = Duration::from_millis(10);
+    for _ in 0..100 {
+        append(
+            &backlog,
+            system.into(),
+            SystemPayload::PipelineLifecycle(PipelineLifecycleEvent::Starting),
+        )
+        .await;
+    }
+    let journals = TestJournals {
+        system: Arc::new(backlog),
+        ..TestJournals::new(system, &[stage])
+    };
+    let (endpoint, _closing) = endpoint(journals.clone(), vec![]);
+    let mut body = open(&endpoint, Some("jr1:{}")).await;
+    for _ in 0..3 {
+        body.next().await.unwrap();
+    }
+
+    append_stage(
+        journals.stage(stage),
+        stage,
+        ExecutionPayload::StageLifecycle(StageLifecycleFact::Running { stage_id: stage }),
+    )
+    .await;
+    let frame = tokio::time::timeout(Duration::from_millis(150), async {
+        while body.next().await.unwrap().event.as_deref() != Some("stage_lifecycle") {}
+    })
+    .await;
+
+    assert!(frame.is_ok(), "the stream reads the quiet journal again");
 }
 
 async fn reproduced_fact_frames(reproduced: ReproducedTransition) -> Vec<SseFrame> {

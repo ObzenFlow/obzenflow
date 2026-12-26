@@ -255,8 +255,6 @@ pub(crate) fn poll_error_summary(stage_name: &str, error: &SourceError) -> Strin
     }
 }
 
-/// Record-local rejections advanced the reader and terminal reports end it, so
-/// neither earns an idle backoff.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PollDelay {
     Idle(Duration),
@@ -272,6 +270,8 @@ impl PollDelay {
     }
 }
 
+/// Record-local rejections advanced the reader and terminal reports end it, so
+/// neither earns an idle backoff.
 pub(crate) fn poll_error_backoff(
     error: &SourceError,
     backoff: &mut IdleBackoff,

@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use obzenflow_core::event::observability::StageActivity;
 use obzenflow_core::event::payloads::execution_payload::{ExecutionPayload, StageLifecycleFact};
 use obzenflow_core::event::payloads::flow_control_payload::FlowControlPayload;
 use obzenflow_core::event::payloads::supervisor_transition::{
@@ -26,15 +27,23 @@ use super::config::StatefulConfig;
 use super::fsm::{StatefulEvent, StatefulState};
 use super::handle::{StatefulHandle, StatefulHandleExt};
 use crate::backpressure::BackpressurePlan;
+use crate::commands::AnswersEffect;
+use crate::effects::{Call, EffectError};
 use crate::id_conversions::StageIdExt;
+use crate::messaging::upstream_subscription::ReaderSelectionPolicy;
+use crate::metrics::instrumentation::StageInstrumentation;
 use crate::stages::common::handlers::{
     StatefulEmission, TypedStatefulHandler, TypedStatefulHandlerAdapter,
 };
+use crate::stages::common::heartbeat::LivenessSnapshots;
 use crate::stages::common::stage_handle::FORCE_SHUTDOWN_MESSAGE;
 use crate::stages::common::stage_lifecycle::{LifecycleExit, StageMilestone};
-use crate::stages::resources_builder::StageResourcesBuilder;
+use crate::stages::resources_builder::{
+    StageResources, StageResourcesBuilder, SubscriptionFactory,
+};
 use crate::stages::source::finite::fsm::tests::TestJournal;
 use crate::supervised_base::{SupervisorBuilder, SupervisorHandle};
+use crate::systems::Port;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Reading {
@@ -95,8 +104,24 @@ enum Row {
     Transition(N, V, N),
 }
 
+#[derive(Clone, Debug, Serialize)]
+struct Audit;
+
+struct AuditLog;
+
+#[obzenflow_runtime::effects::port]
+impl AuditLog {
+    #[effect(type = "stateful_lifecycle.audit", exactly_once, records = reply)]
+    fn call(&self, _: &Audit) -> Result<(), EffectError> {
+        Ok(())
+    }
+}
+
 struct Fixture {
     handle: StatefulHandle<TypedStatefulHandlerAdapter<Totals>>,
+    instrumentation: Arc<StageInstrumentation>,
+    heartbeats: LivenessSnapshots,
+    stage: StageId,
     input: StageId,
     input_journal: Arc<dyn Journal<ChainEvent>>,
     written: AtomicU64,
@@ -105,6 +130,10 @@ struct Fixture {
 
 impl Fixture {
     async fn new(window: Option<NonZeroU64>) -> Self {
+        Self::with(window, |_| {}).await
+    }
+
+    async fn with(window: Option<NonZeroU64>, adjust: impl FnOnce(&mut StageResources)) -> Self {
         let mut topology = obzenflow_topology::TopologyBuilder::new();
         let input = StageId::from_topology_id(topology.add_stage(Some("input".into())));
         let stage = StageId::from_topology_id(topology.add_stage(Some("total".into())));
@@ -143,17 +172,26 @@ impl Fixture {
         .await
         .unwrap();
         let input_journal = resources.take_stage_resources(input).unwrap().data_journal;
-        let resources = resources.take_stage_resources(stage).unwrap();
+        let mut resources = resources.take_stage_resources(stage).unwrap();
+        resources.effect_declarations =
+            vec![AnswersEffect::<Call<Audit>>::declaration(&Port::to(AuditLog)).unwrap()];
+        adjust(&mut resources);
+        let heartbeats = resources.liveness_snapshots.clone();
+        let instrumentation = Arc::new(StageInstrumentation::new());
         let handle = StatefulBuilder::new(
             TypedStatefulHandlerAdapter::new(Totals),
             StatefulConfig::new(stage, "total", "lifecycle", vec![input]),
             resources,
         )
+        .with_instrumentation(instrumentation.clone())
         .build()
         .await
         .unwrap();
         Self {
             handle,
+            instrumentation,
+            heartbeats,
+            stage,
             input,
             input_journal,
             written: AtomicU64::new(0),
@@ -216,6 +254,8 @@ impl Fixture {
             .filter_map(|record| match &record.payload {
                 ChainPayload::Fact(_) => Some(Row::Output),
                 ChainPayload::Execution(ExecutionPayload::SupervisorTransition(fact)) => {
+                    assert_eq!(record.event_type(), "supervisor.stage.total.transitioned");
+                    assert!(record.envelope.observability.is_some());
                     Some(Row::Transition(fact.from_state, fact.event, fact.to_state))
                 }
                 _ => None,
@@ -277,6 +317,44 @@ async fn emission_facts_per_input_bracket_outputs() {
             accepted,
         ]
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn stateful_held_record_reports_wait() {
+    let quiet = StageId::new();
+    let fixture = Fixture::with(None, |resources| {
+        let mut journals = resources.upstream_journals.clone();
+        journals.push((
+            quiet,
+            Arc::new(TestJournal::new(JournalOwner::stage(quiet))),
+        ));
+        let mut inputs = SubscriptionFactory::new(HashMap::new()).bind(&journals);
+        inputs.reader_selection = ReaderSelectionPolicy::CanonicalMerge;
+        resources.upstream_subscription_factory = inputs;
+    })
+    .await;
+    let waits = || {
+        fixture
+            .heartbeats
+            .get(fixture.stage)
+            .map(|tick| matches!(tick.activity, StageActivity::WaitingOnQuietInput { .. }))
+    };
+    fixture.start().await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(waits(), Some(false), "both inputs are idle");
+
+    fixture.read(3).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(waits(), Some(true), "one input holds a record");
+}
+
+#[tokio::test]
+async fn stateful_build_binds_unit_calls() {
+    let fixture = Fixture::new(None).await;
+    assert!(fixture
+        .instrumentation
+        .call_counter("stateful_lifecycle.audit")
+        .is_some());
 }
 
 #[tokio::test(start_paused = true)]

@@ -4,18 +4,15 @@
 
 use super::support::*;
 use crate::middleware::control::resilience::EffectPlanFactory;
+use crate::middleware::control::test_support::ticking_stage::{ticks, TickingStage};
 use crate::middleware::control::{
     circuit_breaker, rate_limit, retry, CircuitBreaker, OnRefusal, Retry,
 };
 use crate::middleware::MiddlewareFactory;
-use obzenflow_core::metrics::UnitActivity;
+use obzenflow_core::metrics::{ControlUnitOwner, UnitActivity};
 use obzenflow_runtime::backpressure::{BackpressurePlan, BackpressureRegistry};
 use obzenflow_runtime::effects::InputHolds;
-use obzenflow_runtime::execution::{RuntimeExecution, RuntimeMode};
-use obzenflow_runtime::metrics::instrumentation::StageInstrumentation;
 use obzenflow_runtime::runtime_config::{CIRCUIT_BREAKER_OPEN_FOR_MODE_KEY, RETRY_ON_REFUSAL_KEY};
-use obzenflow_runtime::stages::{new_liveness_snapshots, HeartbeatConfig, LivenessSnapshots};
-use obzenflow_runtime::testing::{spawn_heartbeat, HeartbeatHandle, HeartbeatState};
 use tokio::time::Instant;
 
 fn breaker(open_for_ms: u64) -> CircuitBreaker {
@@ -463,6 +460,51 @@ async fn rate_limited_probe_waits_retry_after() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn probe_after_sibling_close_backs_off() {
+    for probes in [1, 2] {
+        let (_, _, map_boundary, _, reduce_boundary) =
+            composite_members(plan(breaker(10).probes(probes), quick_retry()).as_ref());
+        open_breaker(&map_boundary, 1).await;
+        tokio::time::advance(Duration::from_millis(10)).await;
+        let started = Instant::now();
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let answer = Arc::new(tokio::sync::Notify::new());
+        let throttled = {
+            let (calls, answer) = (calls.clone(), answer.clone());
+            RepeatableEffectOperation::new(move || {
+                let mut calls = calls.lock().unwrap();
+                calls.push(started.elapsed().as_millis());
+                let (call, answer) = (calls.len(), answer.clone());
+                async move {
+                    match call {
+                        1 => {
+                            answer.notified().await;
+                            Err(EffectError::RateLimited {
+                                message: "slow down".to_string(),
+                                retry_after: Duration::from_millis(50),
+                            })
+                        }
+                        2 => Err(timeout()),
+                        _ => Ok(Vec::new()),
+                    }
+                }
+            })
+        };
+        let throttled = tokio::spawn(async move { call(&map_boundary, 2, throttled).await });
+        if probes == 1 {
+            answer.notify_one();
+        }
+        tokio::task::yield_now().await;
+        assert!(call(&reduce_boundary, 3, ok_execute()).await.succeeded());
+        answer.notify_one();
+
+        assert!(throttled.await.expect("the throttled call").succeeded());
+
+        assert_eq!(*calls.lock().unwrap(), [0, 50, 60], "{probes} probes");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn closed_breaker_backoff_commits_one_group() {
     let boundary = waiting_boundary(circuit_breaker().consecutive_failures(5), quick_retry());
 
@@ -875,54 +917,6 @@ async fn fixed_mode_config_disables_growth() {
     assert_eq!(waited.cooldowns(), [10, 10]);
 }
 
-struct TickingStage {
-    stage: StageId,
-    snapshots: LivenessSnapshots,
-    holds: InputHolds,
-    _heartbeat: HeartbeatHandle,
-}
-
-impl TickingStage {
-    fn new() -> Self {
-        let stage = StageId::new();
-        let snapshots = new_liveness_snapshots();
-        let state = HeartbeatState::new(Vec::new());
-        let heartbeat = spawn_heartbeat(
-            stage,
-            "stage".to_string(),
-            Arc::new(StageInstrumentation::new()),
-            snapshots.clone(),
-            state.clone(),
-            HeartbeatConfig {
-                interval: Duration::from_secs(1),
-                ..HeartbeatConfig::default()
-            },
-            RuntimeExecution::new(RuntimeMode::Live, None),
-        );
-        Self {
-            stage,
-            snapshots,
-            holds: InputHolds::new(Vec::new(), Some(state)),
-            _heartbeat: heartbeat,
-        }
-    }
-
-    fn reading(&self, activity: UnitActivity) -> Option<bool> {
-        self.snapshots
-            .get(self.stage)?
-            .unit_activity
-            .iter()
-            .find_map(|((_, measured), open)| (*measured == activity).then_some(*open))
-    }
-}
-
-async fn ticks(count: u32) {
-    for _ in 0..count {
-        tokio::time::advance(Duration::from_secs(1)).await;
-        tokio::task::yield_now().await;
-    }
-}
-
 fn held_probe(release: Arc<tokio::sync::Notify>) -> RepeatableEffectOperation {
     RepeatableEffectOperation::new(move || {
         let release = release.clone();
@@ -1017,6 +1011,10 @@ async fn breaker_change_during_wait_ends_mark() {
         reduce.reading(UnitActivity::WaitingForBreaker),
         Some(true),
         "the call waits behind the probe"
+    );
+    assert_eq!(
+        reduce.unit_owner(UnitActivity::WaitingForBreaker),
+        Some(ControlUnitOwner::Composite("digest".into()))
     );
 
     release.notify_one();

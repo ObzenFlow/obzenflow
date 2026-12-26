@@ -97,12 +97,9 @@ impl UnitCalls {
         stage_type: StageType,
         declarations: &[EffectDeclaration],
     ) -> Vec<Arc<CallCounter>> {
-        if stage_type.is_source() {
-            return Vec::new();
-        }
         declarations
             .iter()
-            .filter(|declaration| declaration.port().is_some() && declaration.system().is_some())
+            .filter(|declaration| declaration.port().is_some())
             .map(|declaration| self.counter(owner, stage_type, declaration.effect_type()))
             .collect()
     }
@@ -273,6 +270,58 @@ mod tests {
         assert_eq!((calls.in_flight, calls.unresolved_total), (0, 1));
         assert_eq!(calls.succeeded.duration_buckets.total(), 1);
         assert_eq!(calls.failed, None);
+    }
+
+    #[tokio::test]
+    async fn composite_members_count_in_one_unit() {
+        use crate::id_conversions::StageIdExt;
+        use crate::stages::resources_builder::StageResourcesBuilder;
+        use crate::stages::source::finite::fsm::tests::TestJournal;
+        use obzenflow_core::journal::{journal_owner::JournalOwner, Journal};
+        use obzenflow_core::{ChainEvent, SystemId};
+        use obzenflow_topology::{
+            DirectedEdge, EdgeKind, StageInfo, StageSubgraphMembership,
+            StageType as TopologyStageType, Topology,
+        };
+
+        let members = [(1_u128, "map"), (2, "reduce")].map(|(id, role)| {
+            StageInfo::new(
+                obzenflow_topology::StageId::from_bytes(id.to_be_bytes()),
+                format!("digest__{role}"),
+                TopologyStageType::Transform,
+            )
+            .with_subgraph(StageSubgraphMembership::new(
+                "digest", "ai", "digest", role, 0, false, false,
+            ))
+        });
+        let ids = members
+            .clone()
+            .map(|member| StageId::from_topology_id(member.id));
+        let edge = DirectedEdge::new(members[0].id, members[1].id, EdgeKind::Forward);
+        let topology = Topology::new_unvalidated(members.into(), vec![edge]).unwrap();
+        let journals = || {
+            ids.map(|id| {
+                let journal: Arc<dyn Journal<ChainEvent>> =
+                    Arc::new(TestJournal::new(JournalOwner::stage(id)));
+                (id, journal)
+            })
+            .into()
+        };
+        let mut resources = StageResourcesBuilder::new(
+            FlowId::new(),
+            SystemId::new(),
+            Arc::new(topology),
+            Arc::new(TestJournal::new(JournalOwner::stage(ids[0]))),
+            journals(),
+            journals(),
+        )
+        .build()
+        .await
+        .unwrap();
+
+        let [map, reduce] = ids.map(|id| resources.take_stage_resources(id).unwrap().unit_calls);
+
+        assert!(Arc::ptr_eq(&map.by_surface, &reduce.by_surface));
     }
 
     #[test]

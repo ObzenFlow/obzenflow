@@ -1223,7 +1223,7 @@ async fn atomic_group_accounts_every_member_in_its_owned_history() {
         previous_capture = Some(snapshot.capture.capture_seq);
         let accounting = &row.runtime.as_ref().unwrap().accounting;
         assert_eq!(accounting.events_emitted_total, index.min(2) as u64);
-        selected.select_recorded(packet.clone()).unwrap();
+        selected.offer_recorded(packet);
     }
     let snapshot = selected
         .snapshot()

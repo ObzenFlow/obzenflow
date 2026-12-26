@@ -63,18 +63,14 @@ impl Default for HeartbeatConfig {
 #[derive(Debug)]
 struct EdgeProgress {
     upstream: StageId,
-    reader_seq: AtomicU64,
     last_read_offset_ms: AtomicU64,
-    last_event_id: Mutex<Option<EventId>>,
 }
 
 impl EdgeProgress {
     fn new(upstream: StageId) -> Self {
         Self {
             upstream,
-            reader_seq: AtomicU64::new(0),
             last_read_offset_ms: AtomicU64::new(0),
-            last_event_id: Mutex::new(None),
         }
     }
 }
@@ -444,16 +440,13 @@ impl HeartbeatState {
         })
     }
 
-    pub fn record_data_read(&self, upstream: StageId, event_id: EventId) {
+    pub fn record_data_read(&self, upstream: StageId) {
         let Some(index) = self.edge_index.get(&upstream).copied() else {
             return;
         };
-        let edge = &self.edges[index];
-
-        edge.reader_seq.fetch_add(1, Ordering::Relaxed);
-        edge.last_read_offset_ms
+        self.edges[index]
+            .last_read_offset_ms
             .store(self.now_offset_ms(), Ordering::Relaxed);
-        *edge.last_event_id.lock().expect("last_event_id lock") = Some(event_id);
     }
 
     pub fn record_last_consumed(&self, event_id: EventId) {
@@ -547,17 +540,6 @@ impl HeartbeatState {
             .last_read_offset_ms
             .load(Ordering::Relaxed);
         DurationMs(self.now_offset_ms().saturating_sub(last))
-    }
-
-    fn edge_reader_seq(&self, index: usize) -> SeqNo {
-        SeqNo(self.edges[index].reader_seq.load(Ordering::Relaxed))
-    }
-
-    fn edge_last_event_id(&self, index: usize) -> Option<EventId> {
-        *self.edges[index]
-            .last_event_id
-            .lock()
-            .expect("last_event_id lock")
     }
 }
 
@@ -662,8 +644,6 @@ pub struct EdgeLivenessSnapshot {
     pub reader: StageId,
     pub state: EdgeLivenessState,
     pub idle_ms: DurationMs,
-    pub last_reader_seq: SeqNo,
-    pub last_event_id: Option<EventId>,
 }
 
 #[derive(Clone, Debug)]
@@ -896,8 +876,6 @@ pub fn spawn_heartbeat(
                         .enumerate()
                         .map(|(index, edge)| {
                             let idle_ms = state_for_task.edge_idle_ms(index);
-                            let last_reader_seq = state_for_task.edge_reader_seq(index);
-                            let last_event_id = state_for_task.edge_last_event_id(index);
 
                             let state_for_registry = if let Some(state) = stable_state_for_tick {
                                 state
@@ -917,8 +895,6 @@ pub fn spawn_heartbeat(
                                 reader: stage_id,
                                 state: state_for_registry,
                                 idle_ms,
-                                last_reader_seq,
-                                last_event_id,
                             }
                         })
                         .collect();
@@ -1168,7 +1144,7 @@ mod tests {
         tokio::task::yield_now().await;
 
         let event_id = EventId::new();
-        state.record_data_read(upstream, event_id);
+        state.record_data_read(upstream);
         let _processing = HeartbeatProcessingGuard::new(state.clone(), Some(upstream), event_id);
 
         // Advance past idle_threshold but stay under warn threshold.
@@ -1429,7 +1405,7 @@ mod tests {
         );
         tokio::task::yield_now().await;
         let event_id = EventId::new();
-        state.record_data_read(upstream, event_id);
+        state.record_data_read(upstream);
         let _processing = HeartbeatProcessingGuard::new(state.clone(), Some(upstream), event_id);
         let holds = crate::effects::InputHolds::new(Vec::new(), Some(state.clone()));
         let wait =
@@ -1554,7 +1530,7 @@ mod tests {
         );
         tokio::task::yield_now().await;
         let event_id = EventId::new();
-        state.record_data_read(upstream, event_id);
+        state.record_data_read(upstream);
         let _processing = HeartbeatProcessingGuard::new(state.clone(), Some(upstream), event_id);
         let _calling = CallGuard::new(state.clone());
 
@@ -1656,7 +1632,7 @@ mod tests {
         );
         tokio::task::yield_now().await;
         let event_id = EventId::new();
-        state.record_data_read(upstream, event_id);
+        state.record_data_read(upstream);
         let processing = HeartbeatProcessingGuard::new(state.clone(), Some(upstream), event_id);
         let edge_state = || snapshots.get(stage_id).expect("liveness snapshot").edges[0].state;
         let mut states = Vec::new();
@@ -1666,7 +1642,7 @@ mod tests {
             states.push(edge_state());
         }
         drop(processing);
-        state.record_data_read(upstream, EventId::new());
+        state.record_data_read(upstream);
         tokio::time::advance(Duration::from_secs(1)).await;
         tokio::task::yield_now().await;
         states.push(edge_state());
@@ -2117,6 +2093,7 @@ mod tests {
 
     #[test]
     fn end_wait_concurrent_tick_excludes_wait() {
+        let started = std::time::Instant::now();
         let state = HeartbeatState::new(Vec::new());
         let _poll = HeartbeatProcessingGuard::source_poll(state.clone());
         let retry = PolicyWaitGuard::new(state.clone(), PolicyWait::Retry);
@@ -2137,7 +2114,10 @@ mod tests {
         let held = state
             .handler_blocked_ms()
             .expect("the poll holds its input");
-        assert!(held < DurationMs(50), "{held:?}");
+        assert!(
+            Duration::from_millis(held.0 + 70) <= started.elapsed(),
+            "{held:?}"
+        );
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]

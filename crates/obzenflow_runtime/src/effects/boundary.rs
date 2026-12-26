@@ -160,11 +160,12 @@ impl PhysicalCallLifecycle {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if matches!(*state, PhysicalCallState::Prepared) {
+            let mark = self.holds.mark_call();
             *state = PhysicalCallState::Started { at: Instant::now() };
             *self
                 .calling
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(self.holds.mark_call());
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(mark);
         }
     }
 

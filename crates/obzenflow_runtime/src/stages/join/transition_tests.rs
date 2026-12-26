@@ -9,13 +9,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use obzenflow_core::event::context::StageType;
-use obzenflow_core::event::observability::{CaptureReason, TimingMeasurements};
+use obzenflow_core::event::observability::{CaptureReason, StageActivityKind, TimingMeasurements};
 use obzenflow_core::event::payloads::execution_payload::{ExecutionPayload, JoinPhaseFact};
 use obzenflow_core::event::payloads::flow_control_payload::{
     EofCause, EofKind, FlowControlPayload,
 };
 use obzenflow_core::event::payloads::supervisor_transition::{
-    SupervisorEventName as V, SupervisorStateName as N,
+    SupervisorEventName as V, SupervisorStateName as N, SupervisorTransitionFact,
 };
 use obzenflow_core::event::vector_clock::VectorClock;
 use obzenflow_core::event::{ChainEventFactory, ChainPayload};
@@ -40,13 +40,16 @@ use crate::backpressure::{BackpressurePlan, BackpressureRegistry, BackpressureWr
 use crate::execution::{RuntimeExecution, RuntimeMode};
 use crate::feed_plan::OutcomeContract;
 use crate::message_bus::FsmMessageBus;
-use crate::messaging::upstream_subscription::ReaderFrontier;
+use crate::messaging::upstream_subscription::{
+    ReaderFrontier, ReaderSelectionPolicy, RecordedOrder,
+};
 use crate::messaging::DeliveredRecord;
 use crate::metrics::instrumentation::StageInstrumentation;
 use crate::stages::common::control_strategies::JonestownSignalStrategy;
 use crate::stages::common::handler_error::HandlerError;
 use crate::stages::common::handlers::join::TypedJoinHandlerAdapter;
 use crate::stages::common::handlers::{JoinReferenceView, TypedJoinHandler, UnifiedJoinHandler};
+use crate::stages::common::heartbeat::{HeartbeatHandle, HeartbeatState};
 use crate::stages::common::supervision::catch_up::test_support::{
     caught_up_through, context, open_at, RecordingJournal,
 };
@@ -518,49 +521,103 @@ async fn join_output_credit_wait_counts_duration() {
 }
 
 #[tokio::test]
-async fn join_held_record_reports_wait() {
-    use crate::messaging::upstream_subscription::ReaderSelectionPolicy;
-    use crate::stages::common::heartbeat::{HeartbeatHandle, HeartbeatState};
+async fn join_live_fact_carries_context() {
+    let join = enriching_join(1).await;
+    join.supervisor
+        .transition_record(
+            &join.ctx,
+            SupervisorTransitionFact {
+                from_state: N::Starting,
+                event: V::ActivationCompleted,
+                to_state: N::Hydrating,
+            },
+        )
+        .await
+        .unwrap();
+    let rows = join.data_journal.read_all_unordered().await.unwrap();
+    assert!(rows[0].envelope.observability.is_some());
+}
+
+async fn quiet_input_wait(
+    join: &mut EnrichingJoin,
+    state: &JoinState,
+    heartbeat: &HeartbeatState,
+) -> f64 {
     use crate::supervised_base::HandlerSupervised;
-    use obzenflow_core::event::observability::StageActivityKind;
+    let waited = || {
+        heartbeat
+            .activity_seconds()
+            .get(StageActivityKind::WaitingOnQuietInput)
+    };
+    let before = waited();
+    join.supervisor
+        .dispatch_state(state, &mut join.ctx)
+        .await
+        .expect("dispatch the join");
+    waited() - before
+}
+
+#[tokio::test]
+async fn join_held_record_reports_wait() {
+    for reads in [LiveReads::Canonical, LiveReads::Recorded] {
+        let mut join = enriching_join(1).await;
+        let heartbeat = HeartbeatState::new(vec![join.stream]);
+        let resources = join.ctx.resources_mut().unwrap();
+        for factory in [
+            &mut resources.reference_subscription_factory,
+            &mut resources.stream_subscription_factory,
+        ] {
+            match reads {
+                LiveReads::Recorded => factory.entered_generation = ReaderGeneration(1),
+                _ => factory.reader_selection = ReaderSelectionPolicy::CanonicalMerge,
+            }
+        }
+        resources.recorded_order = matches!(reads, LiveReads::Recorded).then(RecordedOrder::live);
+        resources.heartbeat = Some(HeartbeatHandle::unsampled(heartbeat.clone()));
+        JoinAction::<FanoutHandler>::AllocateResources
+            .execute_resources(resources)
+            .await
+            .expect("allocate the join's subscriptions");
+        let live = JoinState::Live(JoinLive {
+            reading: reading(JoinPlan::new(JoinReferenceMode::Live, None, reads)),
+            reads,
+        });
+
+        let both_idle = quiet_input_wait(&mut join, &live, &heartbeat).await;
+        assert_eq!(both_idle, 0.0, "{reads:?}");
+
+        join.order(1).await;
+        let order_held = quiet_input_wait(&mut join, &live, &heartbeat).await;
+        assert!(order_held > 0.0, "{reads:?}");
+    }
+}
+
+#[tokio::test]
+async fn enriching_held_record_reports_wait() {
+    use crate::stages::source::finite::fsm::tests::TestJournal;
+    use obzenflow_core::journal::journal_owner::JournalOwner;
 
     let mut join = enriching_join(1).await;
-    let state = HeartbeatState::new(vec![join.stream]);
+    let quiet = StageId::new();
+    let quiet_journal: Arc<dyn Journal<ChainEvent>> =
+        Arc::new(TestJournal::new(JournalOwner::stage(quiet)));
+    let heartbeat = HeartbeatState::new(vec![join.stream, quiet]);
     let resources = join.ctx.resources_mut().unwrap();
-    resources.reference_subscription_factory.reader_selection =
-        ReaderSelectionPolicy::CanonicalMerge;
+    resources.stream_subscription_factory = SubscriptionFactory::new(HashMap::new()).bind(&[
+        (join.stream, join.stream_journal.clone()),
+        (quiet, quiet_journal),
+    ]);
     resources.stream_subscription_factory.reader_selection = ReaderSelectionPolicy::CanonicalMerge;
-    resources.heartbeat = Some(HeartbeatHandle::unsampled(state.clone()));
+    resources.heartbeat = Some(HeartbeatHandle::unsampled(heartbeat.clone()));
     JoinAction::<FanoutHandler>::AllocateResources
         .execute_resources(resources)
         .await
         .expect("allocate the join's subscriptions");
-    let live = JoinState::Live(JoinLive {
-        reading: reading(JoinPlan::new(
-            JoinReferenceMode::Live,
-            None,
-            LiveReads::Canonical,
-        )),
-        reads: LiveReads::Canonical,
-    });
-    let waited = || {
-        state
-            .activity_seconds()
-            .get(StageActivityKind::WaitingOnQuietInput)
-    };
-
-    join.supervisor
-        .dispatch_state(&live, &mut join.ctx)
-        .await
-        .expect("dispatch with both sides idle");
-    assert_eq!(waited(), 0.0);
+    let enriching = to_end(plan(JoinReferenceMode::FiniteEof, None));
 
     join.order(1).await;
-    join.supervisor
-        .dispatch_state(&live, &mut join.ctx)
-        .await
-        .expect("dispatch with the reference side quiet");
-    assert!(waited() > 0.0);
+    let order_held = quiet_input_wait(&mut join, &enriching, &heartbeat).await;
+    assert!(order_held > 0.0);
 }
 
 #[tokio::test]

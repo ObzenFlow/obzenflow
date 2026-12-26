@@ -145,7 +145,6 @@ impl StageLifecycleView {
                             commitment: Some(latest.commitment),
                             timestamp_ms: latest.timestamp_ms,
                             vector_clock: Some(&latest.vector_clock),
-                            capture: None,
                         },
                     }
                     .frame(None),

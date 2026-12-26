@@ -185,7 +185,7 @@ pub(super) async fn dispatch_draining<
 
                     if let (Some(heartbeat), Some(upstream)) = (&ctx.heartbeat, upstream_stage) {
                         if envelope.consumes_data_credit() {
-                            heartbeat.state.record_data_read(upstream, event_id);
+                            heartbeat.state.record_data_read(upstream);
                         }
                     }
                     let heartbeat_state = ctx.heartbeat.as_ref().map(|h| h.state.clone());

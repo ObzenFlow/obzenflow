@@ -182,7 +182,7 @@ async fn liveness_emits_stalled_transition_without_aborting_pipeline() {
 
     assert!(
         saw_stalled,
-        "expected EdgeLiveness Stalled during 130s handler call"
+        "expected a stalled edge during the 130 s handler call"
     );
     assert!(
         recovered,

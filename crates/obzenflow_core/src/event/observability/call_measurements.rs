@@ -182,6 +182,16 @@ mod tests {
     }
 
     #[test]
+    fn call_measurements_longer_wait_supersedes() {
+        let waited = EffectCallMeasurements {
+            wait_seconds_total: 4.0,
+            ..record()
+        };
+        assert!(waited.supersedes(&record()));
+        assert!(!record().supersedes(&waited));
+    }
+
+    #[test]
     fn call_measurements_json_matches_literal() {
         let mut buckets = [0; DurationBuckets::LEN];
         buckets[14] = 1;

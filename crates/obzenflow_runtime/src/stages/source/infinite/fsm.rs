@@ -430,8 +430,6 @@ pub struct InfiniteSourceResources<H> {
     pub(crate) pending_outputs:
         VecDeque<crate::stages::common::supervision::backpressure_drain::PendingOutput>,
 
-    /// Backpressure activity pulse accumulator (Hz UI animation driver).
-
     /// Start of the current backpressure stall episode; anchored at the
     /// first credit miss, cleared on successful reserve (FLOWIP-115e).
     pub(crate) backpressure_stall: crate::backpressure::StallEpisode,

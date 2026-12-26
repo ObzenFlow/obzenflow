@@ -63,7 +63,7 @@ impl Contention {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 struct View {
     active_scope: Option<CaptureScope>,
     latest: HashMap<Key, ObservabilityContext>,
@@ -190,6 +190,13 @@ impl ObservationRegistry {
     }
 }
 
+#[cfg(test)]
+impl ObservationRegistry {
+    pub(crate) fn hold_map(&self) -> impl Drop + '_ {
+        self.latest.view.lock().unwrap()
+    }
+}
+
 impl ObservationSink for ObservationRegistry {
     fn offer(&self, observation: ObservabilityContext) -> ObservationOffer {
         self.latest.offer(observation)
@@ -235,8 +242,8 @@ impl LatestObservationMap {
             Err(dropped) => return dropped,
             Ok(true) => {}
         }
-        match self.select_inner(observation, false, false, contention) {
-            Ok(_) => ObservationOffer::Accepted,
+        match self.retain(observation, false, contention) {
+            Ok(()) => ObservationOffer::Accepted,
             Err(dropped) => dropped,
         }
     }
@@ -248,9 +255,7 @@ impl LatestObservationMap {
             .could_update(packet, true, Contention::DropSample)
             .unwrap_or(false)
         {
-            if let Err(offer) =
-                self.select_inner(packet.clone(), true, false, Contention::DropSample)
-            {
+            if let Err(offer) = self.retain(packet.clone(), true, Contention::DropSample) {
                 tracing::trace!(?offer, "recorded observation was not selected");
             }
         }
@@ -300,42 +305,12 @@ impl LatestObservationMap {
         );
     }
 
-    /// An independent copy of the retained values and active scope.
-    pub fn retained_copy(&self) -> Self {
-        let view = self
-            .view
-            .lock()
-            .map(|view| view.clone())
-            .unwrap_or_default();
-        Self {
-            view: Mutex::new(view),
-            ..Default::default()
-        }
-    }
-
-    /// Select the changed families for an existing backend consumer. All
-    /// callers use the same scope and per-subject ordering rule.
-    pub fn select(
-        &self,
-        observation: ObservabilityContext,
-    ) -> Result<Vec<ObservabilityContext>, ObservationOffer> {
-        self.select_inner(observation, false, true, Contention::DropSample)
-    }
-
-    pub fn select_recorded(
-        &self,
-        observation: ObservabilityContext,
-    ) -> Result<Vec<ObservabilityContext>, ObservationOffer> {
-        self.select_inner(observation, true, true, Contention::DropSample)
-    }
-
-    fn select_inner(
+    fn retain(
         &self,
         observation: ObservabilityContext,
         recorded: bool,
-        include_deltas: bool,
         contention: Contention,
-    ) -> Result<Vec<ObservabilityContext>, ObservationOffer> {
+    ) -> Result<(), ObservationOffer> {
         let Some(observation) = observation.validated() else {
             return Err(self.drop_sample());
         };
@@ -343,7 +318,6 @@ impl LatestObservationMap {
             return Err(self.drop_sample());
         };
         let mut view = self.lock_view(contention)?;
-        let mut selected = Vec::new();
         let mut retained = false;
         let mut capacity_dropped = false;
         for (kind, packet) in families {
@@ -361,9 +335,6 @@ impl LatestObservationMap {
                 capacity_dropped = true;
                 continue;
             }
-            if include_deltas {
-                selected.push(packet.clone());
-            }
             retained = true;
             if first && matches!(packet.records.as_slice(), [record] if is_unit_measurement(record))
             {
@@ -377,7 +348,7 @@ impl LatestObservationMap {
         if !retained && capacity_dropped {
             Err(ObservationOffer::Dropped)
         } else {
-            Ok(selected)
+            Ok(())
         }
     }
 }
@@ -755,10 +726,8 @@ mod tests {
             },
             fsm_state: "Running".into(),
         });
-        assert_eq!(
-            observations.select_recorded(carrier.clone()).unwrap().len(),
-            2
-        );
+        observations.offer_recorded(&carrier);
+        assert_eq!(observations.snapshot().len(), 2);
         let first = observations
             .snapshot()
             .into_iter()
@@ -775,9 +744,15 @@ mod tests {
             .capture
             .capture_seq = CaptureSeq(4);
         carrier.runtime_snapshot.as_mut().unwrap().fsm_state = "Created".into();
-        let selected = observations.select_recorded(carrier).unwrap();
-        assert_eq!(selected.len(), 1);
-        assert!(selected[0].runtime_snapshot.is_none());
+        observations.offer_recorded(&carrier);
+        let retained = observations.snapshot();
+        assert!(retained
+            .iter()
+            .any(|packet| packet.capture.capture_seq == CaptureSeq(101)));
+        assert!(retained
+            .iter()
+            .filter_map(|packet| packet.runtime_snapshot.as_ref())
+            .all(|snapshot| snapshot.capture == local_stamp));
 
         let mut newer = ObservabilityContext::new(local_stamp);
         newer.runtime_snapshot = Some(RuntimeSnapshot {
@@ -788,14 +763,7 @@ mod tests {
             progress: ExecutionProgress::default(),
             fsm_state: "Drained".into(),
         });
-        assert_eq!(
-            observations.select_recorded(newer.clone()).unwrap().len(),
-            1
-        );
-        assert!(observations
-            .select_recorded(newer.clone())
-            .unwrap()
-            .is_empty());
+        observations.offer_recorded(&newer);
         let latest = observations
             .snapshot()
             .into_iter()
@@ -811,11 +779,10 @@ mod tests {
             ..scope
         };
         observations.activate_scope(resumed);
-        assert!(observations.select(newer.clone()).unwrap().is_empty());
         let snapshot = newer.runtime_snapshot.as_mut().unwrap();
         snapshot.capture.capture_scope = resumed;
         snapshot.capture.capture_seq = CaptureSeq(1);
-        assert_eq!(observations.select(newer).unwrap().len(), 1);
+        observations.offer(newer);
         let latest = observations
             .snapshot()
             .into_iter()
@@ -870,22 +837,18 @@ mod tests {
             resume_generation: ReaderGeneration(0),
         };
         let writer = WriterId::from(StageId::new());
-        observations.activate_scope(scope);
-        assert_eq!(
+        let in_flight = || {
             observations
-                .select(packet(scope, writer, 10, 4))
-                .unwrap()
-                .len(),
-            1
-        );
-        assert!(observations
-            .select(packet(scope, writer, 9, 9))
-            .unwrap()
-            .is_empty());
-        assert!(observations
-            .select(packet(scope, writer, 10, 9))
-            .unwrap()
-            .is_empty());
+                .snapshot()
+                .iter()
+                .filter_map(|packet| packet.runtime.as_ref()?.in_flight)
+                .collect::<Vec<_>>()
+        };
+        observations.activate_scope(scope);
+        for (sequence, sampled) in [(10, 4), (9, 9), (10, 9)] {
+            observations.offer(packet(scope, writer, sequence, sampled));
+        }
+        assert_eq!(in_flight(), [4]);
         let mut timing = packet(scope, writer, 3, 0);
         timing.runtime.as_mut().unwrap().in_flight = None;
         timing.runtime.as_mut().unwrap().timing = Some(TimingMeasurements {
@@ -896,43 +859,24 @@ mod tests {
                 ended_at_ms: 3,
             },
         });
-        assert_eq!(observations.select(timing).unwrap().len(), 1);
+        observations.offer(timing);
         assert_eq!(observations.snapshot().len(), 2);
         let resumed = CaptureScope {
             resume_generation: ReaderGeneration(1),
             ..scope
         };
-        assert!(
-            observations
-                .select(packet(resumed, StageId::new().into(), 1, 2))
-                .unwrap()
-                .is_empty(),
-            "an unknown owner cannot activate a future generation"
+        for owner in [StageId::new().into(), writer] {
+            observations.offer(packet(resumed, owner, 1, 2));
+        }
+        assert_eq!(
+            in_flight(),
+            [4],
+            "an offer cannot activate a future generation"
         );
-        assert!(observations
-            .select(packet(resumed, writer, 1, 2))
-            .unwrap()
-            .is_empty());
         observations.activate_scope(resumed);
-        assert_eq!(
-            observations
-                .select(packet(resumed, writer, 1, 2))
-                .unwrap()
-                .len(),
-            1
-        );
-        assert!(observations
-            .select(packet(scope, writer, 100, 9))
-            .unwrap()
-            .is_empty());
-        assert_eq!(
-            observations
-                .snapshot()
-                .iter()
-                .filter_map(|packet| packet.runtime.as_ref()?.in_flight)
-                .collect::<Vec<_>>(),
-            vec![2]
-        );
+        observations.offer(packet(resumed, writer, 1, 2));
+        observations.offer(packet(scope, writer, 100, 9));
+        assert_eq!(in_flight(), [2]);
         assert!(
             observations
                 .snapshot()
@@ -1067,7 +1011,7 @@ mod tests {
         observations: &ObservationRegistry,
         step: impl FnOnce() -> T + Send + 'static,
     ) -> T {
-        let held = observations.latest.view.lock().unwrap();
+        let held = observations.hold_map();
         let (tx, rx) = std::sync::mpsc::channel();
         let running = std::thread::spawn(move || tx.send(step()).unwrap());
         assert!(
@@ -1151,7 +1095,7 @@ mod tests {
         let stage = bound_stage(&execution, FlowId::new());
         let recorder = stage.observation_recorder();
         let observations = execution.observations();
-        let held = observations.latest.view.lock().unwrap();
+        let held = observations.hold_map();
         let (tx, rx) = std::sync::mpsc::channel();
         let offering = std::thread::spawn(move || {
             recorder.observe_with_reason(limiter_record("payment.authorize"), CaptureReason::Final);

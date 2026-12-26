@@ -292,7 +292,7 @@ pub(super) async fn dispatch_accumulating<
                         .as_ref()
                         .and_then(|subscription| subscription.last_delivered_upstream_stage());
                     if let (Some(heartbeat), Some(upstream)) = (&ctx.heartbeat, upstream_stage) {
-                        heartbeat.state.record_data_read(upstream, event_id);
+                        heartbeat.state.record_data_read(upstream);
                     }
 
                     let heartbeat_state = ctx.heartbeat.as_ref().map(|h| h.state.clone());

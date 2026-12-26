@@ -1939,11 +1939,29 @@ impl History {
                     "{name} {dir}: {handoff:?}"
                 );
             }
-            for (stage, facts) in archive.transitions() {
+            let transitions = archive.transitions();
+            let writers: BTreeSet<_> = archive
+                .records
+                .iter()
+                .filter_map(|record| record.journal.stage.as_ref())
+                .map(|stage| &stage.key)
+                .collect();
+            assert_eq!(
+                transitions.keys().collect::<BTreeSet<_>>(),
+                writers,
+                "{name} {dir}: each stage writes transition facts"
+            );
+            for (stage, facts) in transitions {
                 assert_eq!(
                     facts.first().map(|fact| fact.event),
                     Some(SupervisorEventName::Initialize),
                     "{name} {dir}: {stage} opens on a transition fact of its own run"
+                );
+                assert!(
+                    facts
+                        .windows(2)
+                        .all(|pair| pair[0].to_state == pair[1].from_state),
+                    "{name} {dir}: the transition facts of {stage} form one chain"
                 );
                 assert_eq!(
                     facts

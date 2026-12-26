@@ -305,6 +305,5 @@ fn observation<P: obzenflow_core::JournalPayload>(
         commitment: Some(envelope.commitment()),
         timestamp_ms,
         vector_clock: Some(&envelope.envelope.provenance.journal.vector_clock),
-        capture: None,
     }
 }

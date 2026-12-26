@@ -275,6 +275,7 @@ struct Connection {
     observation_interval: Duration,
     next_observation: Option<Instant>,
     read_since_observation: bool,
+    tail_due: Instant,
 }
 
 pub(super) fn connection(
@@ -327,6 +328,7 @@ pub(super) fn connection(
         observation_interval: endpoint.observation_interval,
         next_observation: None,
         read_since_observation: false,
+        tail_due: Instant::now() + TAIL_INTERVAL,
     };
     futures::stream::unfold(state, |mut state| async move {
         state.next_frame().await.map(|frame| (frame, state))
@@ -411,9 +413,7 @@ impl Connection {
             self.read_since_observation = true;
             let wake_at = self
                 .next_observation
-                .map_or(Instant::now() + TAIL_INTERVAL, |at| {
-                    at.min(Instant::now() + TAIL_INTERVAL)
-                });
+                .map_or(self.tail_due, |at| at.min(self.tail_due));
             let positions = match &self.phase {
                 Phase::Resume(positions) => Some(positions),
                 _ => None,
@@ -479,8 +479,10 @@ impl Connection {
                 }
                 None => {
                     self.physical_end = self.readers.is_at_end();
-                    // Recheck live tails on the next bounded polling turn.
-                    self.readers.reconfirm_ends();
+                    if !self.closing_reconciled {
+                        self.readers.reconfirm_ends();
+                    }
+                    self.tail_due = Instant::now() + TAIL_INTERVAL;
                 }
             }
         }

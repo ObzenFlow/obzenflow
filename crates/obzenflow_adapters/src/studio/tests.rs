@@ -6,9 +6,10 @@ use super::*;
 use obzenflow_core::event::journal_record::{
     ChainJournalRecord, JournalRecord, SystemJournalRecord,
 };
+use obzenflow_core::event::payloads::effect_payload::EffectCursor;
 use obzenflow_core::event::payloads::execution_payload::{
     CircuitBreakerFact, CircuitBreakerOpenTrigger, CircuitState, ExecutionPayload, RateLimiterFact,
-    RateLimiterMode, StageLifecycleFact,
+    RateLimiterMode, RecoveryFact, RetryStopReason, StageLifecycleFact,
 };
 use obzenflow_core::event::provenance::ExecutionAccounting;
 use obzenflow_core::event::provenance::FlowContext;
@@ -282,6 +283,63 @@ fn middleware_rebuild_and_live_projection_use_supplied_time_and_preserve_revisio
         serde_json::from_str::<Value>(&frames[1].data).unwrap()["timestamp_ms"],
         789
     );
+}
+
+#[derive(Debug, Default)]
+struct CountedObservations(std::sync::atomic::AtomicUsize);
+
+impl ObservationSource for CountedObservations {
+    fn active_scope(&self) -> Option<obzenflow_core::event::observability::CaptureScope> {
+        None
+    }
+
+    fn snapshot(&self) -> Vec<ObservabilityContext> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Vec::new()
+    }
+}
+
+#[test]
+fn live_observations_read_once_per_snapshot() {
+    let stage = StageId::new();
+    let source = Arc::new(CountedObservations::default());
+    let mut projection = StudioProjection::new(
+        vec![],
+        ContractBoundaryAliases::default(),
+        Default::default(),
+    )
+    .unwrap()
+    .with_observations(source.clone());
+    projection.rebuild_deferred(
+        &middleware_fact(
+            stage,
+            7,
+            ExecutionPayload::RateLimiter(RateLimiterFact::ModeChange {
+                unit: "worker".into(),
+                surface: ControlSurface::SourcePoll,
+                mode_from: RateLimiterMode::Normal,
+                mode_to: RateLimiterMode::Limiting,
+                limit_rate: 10.0,
+            }),
+        )
+        .into(),
+    );
+    assert!(projection.current_measurements().is_empty());
+    projection.project_deferred(
+        &fact(SystemPayload::PipelineLifecycle(
+            PipelineLifecycleEvent::Running {
+                stage_count: Some(1),
+            },
+        ))
+        .into(),
+    );
+    assert_eq!(
+        projection.current_measurements()[0].event.as_deref(),
+        Some("middleware_state_snapshot")
+    );
+    assert!(projection.current_measurements().is_empty());
+
+    assert_eq!(source.0.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
 
 #[test]
@@ -1087,16 +1145,19 @@ fn transition(
 }
 
 fn retry_scheduled(stage: StageId) -> ChainJournalRecord {
-    use obzenflow_core::event::payloads::effect_payload::EffectCursor;
-    use obzenflow_core::event::payloads::execution_payload::RecoveryFact;
-    let mut event = ChainEventFactory::execution_event(
-        stage.into(),
-        ExecutionPayload::Recovery(RecoveryFact::RetryScheduled {
+    recovery(
+        stage,
+        RecoveryFact::RetryScheduled {
             cursor: EffectCursor::new("flow", "worker", 1, 0),
             next_attempt: 2,
             delay_ms: 250,
-        }),
-    );
+        },
+    )
+}
+
+fn recovery(stage: StageId, fact: RecoveryFact) -> ChainJournalRecord {
+    let mut event =
+        ChainEventFactory::execution_event(stage.into(), ExecutionPayload::Recovery(fact));
     event.recovery_unit = Some(ControlSurface::of_call(
         obzenflow_core::event::context::StageType::Transform,
         &"payment.authorize".into(),
@@ -1278,23 +1339,24 @@ fn connect_snapshot_stalled_writer_sends_stall() {
     use obzenflow_core::event::payloads::execution_payload::BackpressureFact;
     let writer = StageId::new();
     let reader = StageId::new();
+    let stalled = execution(
+        writer,
+        ExecutionPayload::Backpressure(BackpressureFact::Stalled {
+            upstream: writer,
+            downstream: reader,
+            window: 4,
+            stall_timeout_ms: 30_000,
+            elapsed_ms: 30_012,
+            in_flight: 4,
+        }),
+    );
     let mut projection = empty_projection();
     for record in [
         execution(
             writer,
             ExecutionPayload::StageLifecycle(StageLifecycleFact::Running { stage_id: writer }),
         ),
-        execution(
-            writer,
-            ExecutionPayload::Backpressure(BackpressureFact::Stalled {
-                upstream: writer,
-                downstream: reader,
-                window: 4,
-                stall_timeout_ms: 30_000,
-                elapsed_ms: 30_012,
-                in_flight: 4,
-            }),
-        ),
+        stalled.clone(),
         execution(
             writer,
             ExecutionPayload::StageLifecycle(StageLifecycleFact::Failed {
@@ -1327,6 +1389,8 @@ fn connect_snapshot_stalled_writer_sends_stall() {
     assert_eq!(body["in_flight"], 4);
     assert_eq!(body["stall_timeout_ms"], 30_000);
     assert_eq!(body["elapsed_ms"], 30_012);
+    let live = empty_projection().project(&stalled.into(), 1).remove(0);
+    assert_eq!(payload(&live), body);
 }
 
 #[test]
@@ -1343,6 +1407,40 @@ fn retry_record_frame_copies_recovery_unit() {
     assert_eq!(body["effect_type"], "payment.authorize");
     assert_eq!(body["next_attempt"], 2);
     assert_eq!(body["delay_ms"], 250);
+}
+
+#[test]
+fn retry_end_frame_copies_attempts() {
+    let cursor = || EffectCursor::new("flow", "worker", 1, 0);
+    for (fact, event_type) in [
+        (
+            RecoveryFact::RetrySucceeded {
+                cursor: cursor(),
+                total_attempts: 3,
+            },
+            "succeeded",
+        ),
+        (
+            RecoveryFact::RetryExhausted {
+                cursor: cursor(),
+                total_attempts: 3,
+                reason: RetryStopReason::AttemptLimit,
+            },
+            "exhausted",
+        ),
+        (
+            RecoveryFact::RetryStoppedNonRetryable {
+                cursor: cursor(),
+                total_attempts: 3,
+            },
+            "stopped_non_retryable",
+        ),
+    ] {
+        let frames = empty_projection().project(&recovery(StageId::new(), fact).into(), 1);
+        let body = payload(&frames[0]);
+        assert_eq!(body["event_type"], event_type);
+        assert_eq!(body["total_attempts"], 3, "{event_type}");
+    }
 }
 
 #[test]

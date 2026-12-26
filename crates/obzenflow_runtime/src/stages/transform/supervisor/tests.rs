@@ -3033,12 +3033,12 @@ async fn transform_transitions_write_ordered_facts() {
         let mut machine = supervisor.build_state_machine(initial);
         for event in events {
             let actions = machine.handle(event, &mut ctx).await.unwrap();
-            facts.extend(actions.iter().filter_map(|action| match action {
-                TransformAction::Host(SupervisorAction::RecordTransition(fact)) => {
-                    Some((fact.from_state, fact.event, fact.to_state))
-                }
-                _ => None,
-            }));
+            let recorded =
+                SupervisorAction::recorded_first(actions.into_iter().map(|action| match action {
+                    TransformAction::Host(host) => Some(host),
+                    _ => None,
+                }));
+            facts.extend(recorded.map(|fact| (fact.from_state, fact.event, fact.to_state)));
         }
     }
     assert_eq!(

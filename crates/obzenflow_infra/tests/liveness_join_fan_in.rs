@@ -218,8 +218,8 @@ async fn liveness_join_keeps_active_edge_healthy_while_other_edge_idles() {
             tokio::select! {
                 result = &mut run_handle => break result,
                 _ = tokio::time::sleep(Duration::from_millis(10)) => {
-                    liveness.capture();
                     if !released {
+                        liveness.capture();
                         let observed_idle = stage_ids.lock().unwrap().get("joiner").is_some_and(|joiner| {
                             liveness.states.iter().any(|(_, reader, state)| {
                                 reader == joiner && *state == EdgeLivenessState::Idle
@@ -238,8 +238,6 @@ async fn liveness_join_keeps_active_edge_healthy_while_other_edge_idles() {
     .expect("flow did not complete within timeout")
     .expect("flow task join")
     .expect("flow should complete successfully");
-
-    liveness.capture();
 
     let stage_journals = stage_journals_slot
         .lock()

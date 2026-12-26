@@ -609,17 +609,15 @@ mod tests {
 
     #[test]
     fn test_token_bucket_basic() {
-        let mut bucket = TokenBucket::new(10.0, 5.0, Instant::now()); // 10 capacity, 5/sec refill
+        let start = Instant::now();
+        let mut bucket = TokenBucket::new(10.0, 5.0, start);
+        assert!(bucket.try_consume(5.0, start));
+        assert!(bucket.try_consume(5.0, start));
+        assert!(!bucket.try_consume(5.0, start));
 
-        // Should start full
-        assert!(bucket.try_consume(5.0, Instant::now()));
-        assert!(bucket.try_consume(5.0, Instant::now()));
-        assert!(!bucket.try_consume(5.0, Instant::now())); // Should fail
-
-        // Wait a bit and check refill
-        std::thread::sleep(Duration::from_millis(200)); // 0.2 sec = 1 token
-        assert!(bucket.try_consume(1.0, Instant::now())); // Should succeed
-        assert!(!bucket.try_consume(1.0, Instant::now())); // Should fail again
+        let one_token_later = start + Duration::from_millis(200);
+        assert!(bucket.try_consume(1.0, one_token_later));
+        assert!(!bucket.try_consume(1.0, one_token_later));
     }
 
     #[test]

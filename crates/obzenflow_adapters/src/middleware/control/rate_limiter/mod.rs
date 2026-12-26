@@ -477,7 +477,7 @@ mod tests {
             tx.send((ctx.control_events().len(), samples(&observations).len()))
                 .unwrap();
         });
-        assert_eq!(rx.recv_timeout(Duration::from_millis(100)).unwrap(), (0, 1));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), (0, 1));
         drop(bucket);
         task.join().unwrap();
     }

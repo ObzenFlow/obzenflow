@@ -580,6 +580,39 @@ mod tests {
     }
 
     #[test]
+    fn member_units_name_composite_binding() {
+        use obzenflow_topology::{
+            DirectedEdge, EdgeKind, StageInfo, StageType as TopologyStageType,
+        };
+
+        let ids =
+            [1_u128, 2].map(|value| obzenflow_topology::StageId::from_bytes(value.to_be_bytes()));
+        let topology = Topology::new_unvalidated(
+            vec![
+                StageInfo::new(ids[0], "digest__map", TopologyStageType::Transform).with_subgraph(
+                    StageSubgraphMembership::new(
+                        "ai:digest",
+                        "ai",
+                        "digest",
+                        "map",
+                        0,
+                        false,
+                        false,
+                    ),
+                ),
+                StageInfo::new(ids[1], "authorize_payment", TopologyStageType::Transform),
+            ],
+            vec![DirectedEdge::new(ids[0], ids[1], EdgeKind::Forward)],
+        )
+        .unwrap();
+
+        assert_eq!(
+            member_units_from_topology(&topology),
+            [(StageId::from_ulid(ids[0].ulid()), StageKey::from("digest"))].into()
+        );
+    }
+
+    #[test]
     fn several_callers_counts_calling_stages() {
         use obzenflow_core::event::context::StageType;
         use obzenflow_core::metrics::{ControlSurface, ControlUnitOwner};

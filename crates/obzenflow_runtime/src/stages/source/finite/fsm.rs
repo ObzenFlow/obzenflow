@@ -424,8 +424,6 @@ pub struct FiniteSourceResources<H> {
     pub(crate) pending_outputs:
         VecDeque<crate::stages::common::supervision::backpressure_drain::PendingOutput>,
 
-    /// Backpressure activity pulse accumulator (Hz UI animation driver).
-
     /// Start of the current backpressure stall episode; anchored at the
     /// first credit miss, cleared on successful reserve (FLOWIP-115e).
     pub(crate) backpressure_stall: crate::backpressure::StallEpisode,
@@ -1287,15 +1285,13 @@ pub(crate) mod tests {
     fn recorded<S: crate::supervised_base::HandlerSupervised>(
         source: &S,
         actions: &[S::Action],
-    ) -> Vec<obzenflow_core::event::payloads::supervisor_transition::SupervisorTransitionFact> {
-        use crate::supervised_base::handler_supervised::SupervisorAction;
-        actions
-            .iter()
-            .filter_map(|action| match source.supervisor_action(action) {
-                Some(SupervisorAction::RecordTransition(fact)) => Some(fact),
-                _ => None,
-            })
-            .collect()
+    ) -> Option<obzenflow_core::event::payloads::supervisor_transition::SupervisorTransitionFact>
+    {
+        crate::supervised_base::handler_supervised::SupervisorAction::recorded_first(
+            actions
+                .iter()
+                .map(|action| source.supervisor_action(action)),
+        )
     }
 
     #[tokio::test]

@@ -1044,12 +1044,13 @@ mod tests {
             let mut machine = supervisor.build_state_machine(initial);
             for event in events {
                 let actions = machine.handle(event, &mut context).await.unwrap();
-                facts.extend(actions.iter().filter_map(|action| match action {
-                    StatefulAction::Host(SupervisorAction::RecordTransition(fact)) => {
-                        Some((fact.from_state, fact.event, fact.to_state))
-                    }
-                    _ => None,
-                }));
+                let recorded = SupervisorAction::recorded_first(actions.into_iter().map(
+                    |action| match action {
+                        StatefulAction::Host(host) => Some(host),
+                        _ => None,
+                    },
+                ));
+                facts.extend(recorded.map(|fact| (fact.from_state, fact.event, fact.to_state)));
             }
         }
         assert_eq!(

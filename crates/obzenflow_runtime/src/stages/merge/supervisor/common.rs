@@ -121,7 +121,7 @@ fn queue_row(
     );
     let event_id = *envelope.id();
     if let (Some(heartbeat), Some(upstream)) = (&ctx.heartbeat, upstream) {
-        heartbeat.state.record_data_read(upstream, event_id);
+        heartbeat.state.record_data_read(upstream);
         heartbeat.state.record_last_consumed(event_id);
     }
     let output = merged_output(ctx, envelope.view())?;

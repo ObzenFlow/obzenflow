@@ -691,8 +691,6 @@ pub struct JoinResources<H: UnifiedJoinHandler> {
     /// once pending outputs are drained.
     pub(crate) pending_subscription_ack: Option<PendingSubscriptionAck>,
 
-    /// Backpressure activity pulse accumulator (Hz UI animation driver).
-
     /// Start of the current backpressure stall episode; anchored at the
     /// first credit miss, cleared on successful reserve (FLOWIP-115e).
     pub(crate) backpressure_stall: crate::backpressure::StallEpisode,

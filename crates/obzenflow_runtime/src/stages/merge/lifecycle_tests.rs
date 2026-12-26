@@ -553,6 +553,29 @@ mod measurements {
     }
 
     #[tokio::test]
+    async fn merge_live_fact_carries_context() {
+        use crate::supervised_base::base::Supervisor;
+        use obzenflow_core::event::payloads::supervisor_transition::{
+            SupervisorEventName, SupervisorStateName, SupervisorTransitionFact,
+        };
+        let merge = merge_stage(4, Duration::from_secs(30)).await;
+        merge
+            .supervisor
+            .transition_record(
+                &merge.ctx,
+                SupervisorTransitionFact {
+                    from_state: SupervisorStateName::Starting,
+                    event: SupervisorEventName::ActivationCompleted,
+                    to_state: SupervisorStateName::Running,
+                },
+            )
+            .await
+            .unwrap();
+        let rows = merge.data.read_all_unordered().await.unwrap();
+        assert!(rows[0].envelope.observability.is_some());
+    }
+
+    #[tokio::test]
     async fn merge_stage_held_record_reports_wait() {
         let mut merge = merge_stage(4, Duration::from_secs(30)).await;
         let other_id = StageId::new();

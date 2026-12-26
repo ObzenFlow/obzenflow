@@ -33,7 +33,6 @@ use obzenflow_core::event::{PipelineLifecycleEvent, SystemPayload};
 use obzenflow_core::journal::read::RunRecordData;
 use obzenflow_core::metrics::ControlUnit;
 use obzenflow_core::{web::SseFrame, EventId, StageId, StageKey};
-use obzenflow_runtime::metrics::observations::LatestObservationMap;
 use stages::StageLifecycleView;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -47,6 +46,7 @@ enum ObservedFlowState {
 }
 
 /// Current state and message builder for one Studio connection.
+#[derive(Clone)]
 pub struct StudioProjection {
     stages: StageLifecycleView,
     composites: CompositeLifecycleView,
@@ -55,29 +55,10 @@ pub struct StudioProjection {
     flow_state: ObservedFlowState,
     pipeline_facts: Vec<obzenflow_core::event::journal_record::SystemJournalRecord>,
     live_measurements: Option<Arc<dyn ObservationSource>>,
-    /// Latest values seen, with intermediate captures overwritten per key.
-    latest_observations: LatestObservationMap,
+    last_observed_at_ms: u64,
     throughput: Option<Arc<dyn obzenflow_core::metrics::ThroughputSource>>,
     last_throughput: obzenflow_core::metrics::ThroughputSnapshot,
     middleware_snapshot_pending: bool,
-}
-
-impl Clone for StudioProjection {
-    fn clone(&self) -> Self {
-        Self {
-            stages: self.stages.clone(),
-            composites: self.composites.clone(),
-            middleware: self.middleware.clone(),
-            aliases: self.aliases.clone(),
-            flow_state: self.flow_state,
-            pipeline_facts: self.pipeline_facts.clone(),
-            live_measurements: self.live_measurements.clone(),
-            latest_observations: self.latest_observations.retained_copy(),
-            throughput: self.throughput.clone(),
-            last_throughput: self.last_throughput.clone(),
-            middleware_snapshot_pending: self.middleware_snapshot_pending,
-        }
-    }
 }
 
 impl StudioProjection {
@@ -96,7 +77,7 @@ impl StudioProjection {
             flow_state: ObservedFlowState::Inactive,
             pipeline_facts: Vec::new(),
             live_measurements: None,
-            latest_observations: Default::default(),
+            last_observed_at_ms: 0,
             throughput: None,
             last_throughput: Default::default(),
             middleware_snapshot_pending: false,
@@ -145,14 +126,14 @@ impl StudioProjection {
         self
     }
 
-    /// Fold facts immediately, retaining only the latest attached observation
-    /// per key for subsequent SSE emission turns.
+    /// `StudioProjection::project_deferred` applies a journal entry and returns its messages. After
+    /// a `Running` fact, `current_measurements` returns the middleware snapshot.
     pub fn project_deferred(&mut self, envelope: &RunRecordData) -> Vec<SseFrame> {
         let mut frames = Vec::new();
         frames.extend(facts::frame(envelope, &self.middleware, &self.aliases));
         let composite = self.observe(envelope);
         frames.extend(composite.as_ref().and_then(composite_status_frame));
-        self.retain_latest_observations(envelope);
+        self.note_observed_at(envelope);
         if matches!(
             envelope,
             RunRecordData::System(record) if matches!(&record.payload, SystemPayload::PipelineLifecycle(PipelineLifecycleEvent::Running { .. }))
@@ -164,30 +145,18 @@ impl StudioProjection {
 
     pub fn rebuild_deferred(&mut self, envelope: &RunRecordData) {
         self.observe(envelope);
-        self.retain_latest_observations(envelope);
+        self.note_observed_at(envelope);
     }
 
-    fn retain_latest_observations(&self, envelope: &RunRecordData) {
+    fn note_observed_at(&mut self, envelope: &RunRecordData) {
         if let Some(packet) = record_observability(envelope) {
-            if let Err(offer) = self.latest_observations.select_recorded(packet.clone()) {
-                tracing::trace!(?offer, "Studio did not retain a recorded observation");
-            }
+            self.last_observed_at_ms = self.last_observed_at_ms.max(packet.capture.observed_at_ms);
         }
     }
 
-    /// Called after the fixed initial prefix, at the connection's observation
-    /// deadline. Recorded and live observations use the same selection and cadence.
+    /// `StudioProjection::current_measurements` returns the throughput if it changed. After a
+    /// `Running` fact, it also returns the middleware snapshot.
     pub fn current_measurements(&mut self) -> Vec<SseFrame> {
-        if let Some(source) = self.live_measurements.clone() {
-            if let Some(scope) = source.active_scope() {
-                self.latest_observations.activate_scope(scope);
-            }
-            for packet in source.snapshot() {
-                if let Err(offer) = self.latest_observations.select_recorded(packet) {
-                    tracing::trace!(?offer, "Studio did not retain a recorded observation");
-                }
-            }
-        }
         let mut frames = Vec::new();
         if let Some(source) = &self.throughput {
             let latest = source.throughput();
@@ -214,12 +183,11 @@ impl StudioProjection {
         }
         if std::mem::take(&mut self.middleware_snapshot_pending) {
             let timestamp = self
-                .latest_observations
-                .snapshot()
+                .live_measurements
                 .iter()
+                .flat_map(|source| source.snapshot())
                 .map(|packet| packet.capture.observed_at_ms)
-                .max()
-                .unwrap_or(0);
+                .fold(self.last_observed_at_ms, u64::max);
             frames.extend(self.middleware_snapshot(timestamp));
         }
         frames
