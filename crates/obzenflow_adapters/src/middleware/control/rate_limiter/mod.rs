@@ -9,8 +9,8 @@
 //!
 //! - [`admission_core`]: the surface-neutral admission core (`RateLimiterCore`,
 //!   the token bucket, counters, deadline calculation, summary/pulse window
-//!   state, snapshot projection, and the cancellable `acquire_admission`
-//!   helper). It is `ChainEvent`-free (AC20).
+//!   state, and snapshot projection). It never waits, and it names no
+//!   `ChainEvent`.
 //! - [`config`]: configuration validation.
 //! - [`telemetry`]: turns the core's plain-data outputs into durable
 //!   observability `ChainEvent` lifecycle facts.
@@ -24,13 +24,12 @@
 //!
 //! ## Wait mechanism by placement (FLOWIP-114o, FLOWIP-115d)
 //!
-//! The limiter waits in one of two ways, depending on where it is attached. The
-//! effect and source boundaries wait for a permit in the
-//! [`admission_core::acquire_admission`] helper with `tokio::time::sleep`. A drain, an EOF,
-//! a cancellation or a shutdown stops that wait. Hosted ingress is fail-fast. It never
-//! waits while it holds a listener request. Production code places a limiter only through
-//! the hook-declaration carrier. All paths use one implementation of the token bucket, the
-//! accounting and the lifecycle events.
+//! The limiter waits in one of two ways, depending on where it is attached. For the
+//! effect and source boundaries, [`RateLimiterMiddleware`] waits for a permit with a Tokio
+//! sleep. A drain, an EOF, a cancellation or a shutdown stops that wait. Hosted ingress is
+//! fail-fast. It never waits while it holds a listener request. Production code places a
+//! limiter only through the hook-declaration carrier. All paths use one implementation of the
+//! token bucket, the accounting and the lifecycle events.
 //!
 //! ## No global bucket (FLOWIP-114o Q6, FLOWIP-050d)
 //!
@@ -60,8 +59,8 @@ mod hook_adapters;
 mod telemetry;
 
 use admission_core::{
-    acquire_admission, acquire_reservation, AdmissionDecision, RateLimitDelayEvent,
-    RateLimitReservation, RateLimiterCore,
+    AdmissionDecision, RateLimitDelayEvent, RateLimitReservation, RateLimiterCore,
+    RateLimiterCoreSnapshot,
 };
 use config::ValidatedRateLimiterConfig;
 use telemetry::{delayed_event, rate_limiter_event};
@@ -210,23 +209,31 @@ impl RateLimiterMiddleware {
         let Some(recorder) = self.recorder.get() else {
             return;
         };
-        self.core.measure(|reading| {
-            recorder.observe_with_reason(
-                ObservationRecord::RateLimiterMeasurements(RateLimiterMeasurements {
-                    unit: self.unit.clone(),
-                    surface: self.surface.clone(),
-                    capture: None,
-                    events_total: reading.events_total,
-                    delayed_total: reading.delayed_total,
-                    tokens_consumed_total: reading.tokens_consumed_total,
-                    delay_seconds_total: reading.delay_seconds_total,
-                    bucket_tokens: reading.bucket_tokens,
-                    bucket_capacity: reading.bucket_capacity,
-                    utilization: reading.utilization,
-                }),
-                reason,
-            );
-        });
+        self.core
+            .measure(|reading| self.offer_reading(recorder, reading, reason));
+    }
+
+    fn offer_reading(
+        &self,
+        recorder: &Arc<dyn ObservationRecorder>,
+        reading: RateLimiterCoreSnapshot,
+        reason: CaptureReason,
+    ) {
+        recorder.observe_with_reason(
+            ObservationRecord::RateLimiterMeasurements(RateLimiterMeasurements {
+                unit: self.unit.clone(),
+                surface: self.surface.clone(),
+                capture: None,
+                events_total: reading.events_total,
+                delayed_total: reading.delayed_total,
+                tokens_consumed_total: reading.tokens_consumed_total,
+                delay_seconds_total: reading.delay_seconds_total,
+                bucket_tokens: reading.bucket_tokens,
+                bucket_capacity: reading.bucket_capacity,
+                utilization: reading.utilization,
+            }),
+            reason,
+        );
     }
 
     fn limit_rate(&self) -> f64 {
@@ -277,15 +284,7 @@ impl RateLimiterMiddleware {
     }
 
     async fn acquire_permit_async(&self, ctx: &mut MiddlewareContext) {
-        let writer_id = self.writer_id;
-        let holds = ctx.input_holds().cloned();
-        let admission = acquire_admission(&self.core, |info: RateLimitDelayEvent| {
-            ctx.write_control_event(delayed_event(writer_id, &self.unit, &self.surface, info));
-        });
-        match holds {
-            Some(holds) => holds.wait_for_limiter(admission).await,
-            None => admission.await,
-        }
+        self.reserve(ctx).await.commit();
         self.offer_measurements(CaptureReason::Record);
     }
 
@@ -293,18 +292,41 @@ impl RateLimiterMiddleware {
         self: &Arc<Self>,
         ctx: &mut MiddlewareContext,
     ) -> RateLimitPermit {
-        let writer_id = self.writer_id;
-        let holds = ctx.input_holds().cloned();
-        let reservation = acquire_reservation(&self.core, |info: RateLimitDelayEvent| {
-            ctx.write_control_event(delayed_event(writer_id, &self.unit, &self.surface, info));
-        });
-        let reservation = match holds {
-            Some(holds) => holds.wait_for_limiter(reservation).await,
-            None => reservation.await,
-        };
         RateLimitPermit {
-            reservation,
+            reservation: self.reserve(ctx).await,
             limiter: Arc::clone(self),
+        }
+    }
+
+    async fn reserve(&self, ctx: &mut MiddlewareContext) -> RateLimitReservation {
+        let cost = self.core.cost_per_event();
+        let mut delay = match self.core.try_reserve_at(cost, Instant::now()) {
+            Ok(reservation) => return reservation,
+            Err(delay) => delay,
+        };
+        let delay_ms = delay.as_millis() as u64;
+        let first_delay = RateLimitDelayEvent {
+            delay_ms,
+            current_rate: self.core.note_first_delay(delay_ms),
+            limit_rate: self.limit_rate(),
+        };
+        ctx.write_control_event(delayed_event(
+            self.writer_id,
+            &self.unit,
+            &self.surface,
+            first_delay,
+        ));
+        let holds = ctx.input_holds().cloned().unwrap_or_default();
+        loop {
+            let started = Instant::now();
+            holds
+                .wait_for_limiter(&self.unit, &self.surface, delay)
+                .await;
+            self.core.record_waited(started.elapsed());
+            delay = match self.core.try_reserve_at(cost, Instant::now()) {
+                Ok(reservation) => return reservation,
+                Err(delay) => delay,
+            };
         }
     }
 
@@ -340,7 +362,11 @@ impl RateLimiterMiddleware {
 
 impl Drop for RateLimiterMiddleware {
     fn drop(&mut self) {
-        self.offer_measurements(CaptureReason::Final);
+        let Some(recorder) = self.recorder.get() else {
+            return;
+        };
+        self.core
+            .try_measure(|reading| self.offer_reading(recorder, reading, CaptureReason::Final));
     }
 }
 
@@ -365,7 +391,6 @@ fn test_middleware(
 #[cfg(test)]
 mod tests {
     use super::admission_core::RateLimiterMode;
-    use super::config::validated_rate_limiter_config;
     use super::*;
     use crate::middleware::control::test_support::{OfferedRecords, UnitRecords};
     use obzenflow_core::event::observability::ObservationRecord;
@@ -412,28 +437,75 @@ mod tests {
     }
 
     #[test]
-    fn contended_bucket_measurement_skipped() {
-        let middleware = RateLimiterMiddleware::build_unregistered(
-            StageId::new(),
-            StageKey::from("limited"),
-            ControlSurface::SourcePoll,
-            validated_rate_limiter_config(10.0, Some(10.0), 1.0).unwrap(),
-        );
-        let core = middleware.core.clone();
-        let bucket = core.bucket_for_test().lock().unwrap();
+    fn admission_contended_lock_offers_events_total() {
+        let middleware = Arc::new(test_middleware(StageId::new(), 10.0, Some(10.0), 1.0));
+        let records = UnitRecords::new();
+        let stage_id = StageId::new();
+        middleware.install_observation_recorder(records.recorder(stage_id));
+        middleware.core.record_admitted(1.0);
+        let bucket = middleware.core.bucket_for_test().lock().unwrap();
+        let offering = middleware.clone();
         let (tx, rx) = std::sync::mpsc::channel();
-        let measuring = core.clone();
         let task = std::thread::spawn(move || {
-            let mut measured = false;
-            measuring.measure(|_| measured = true);
-            tx.send(measured).unwrap();
+            offering.offer_measurements(CaptureReason::Record);
+            tx.send(()).unwrap();
         });
-        assert!(!rx
-            .recv_timeout(Duration::from_millis(100))
-            .expect("a measurement must not wait for the bucket"));
-        assert!(core.stats_for_test().try_lock().is_ok());
+        assert!(
+            rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "the offer waits for the bucket"
+        );
+
         drop(bucket);
         task.join().unwrap();
+
+        assert_eq!(
+            records
+                .limiter(stage_id)
+                .map(|reading| reading.events_total),
+            Some(1)
+        );
+    }
+
+    #[cfg(feature = "test-support")]
+    mod wait_marks {
+        use super::*;
+        use crate::middleware::control::test_support::ticking_stage::{ticks, TickingStage};
+        use obzenflow_core::event::observability::StageActivityKind;
+        use obzenflow_core::metrics::UnitActivity;
+
+        async fn first_permit() -> (TickingStage, RateLimiterMiddleware, MiddlewareContext) {
+            let limiter = test_middleware(StageId::new(), 0.2, Some(1.0), 1.0);
+            let stage = TickingStage::new();
+            let mut ctx =
+                MiddlewareContext::with_scope(MiddlewareExecutionScope::LiveEffectBoundary)
+                    .with_input_holds(stage.holds.clone());
+            limiter.acquire_permit_async(&mut ctx).await;
+            (stage, limiter, ctx)
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn limiter_ready_permit_skips_mark() {
+            let (stage, ..) = first_permit().await;
+
+            ticks(2).await;
+
+            assert!(stage.seconds(StageActivityKind::Polling) > 0.0);
+            assert_eq!(stage.reading(UnitActivity::WaitingForLimiter), None);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn limiter_empty_bucket_marks_wait() {
+            let (stage, limiter, mut ctx) = first_permit().await;
+            let waiting = tokio::spawn(async move { limiter.acquire_permit_async(&mut ctx).await });
+            tokio::task::yield_now().await;
+
+            ticks(2).await;
+            assert_eq!(stage.reading(UnitActivity::WaitingForLimiter), Some(true));
+
+            ticks(4).await;
+            waiting.await.expect("the wait ends");
+            assert_eq!(stage.reading(UnitActivity::WaitingForLimiter), Some(false));
+        }
     }
 
     #[test]
@@ -453,7 +525,7 @@ mod tests {
             tx.send((ctx.control_events().len(), samples(&observations).len()))
                 .unwrap();
         });
-        assert_eq!(rx.recv_timeout(Duration::from_millis(100)).unwrap(), (0, 1));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), (0, 1));
         drop(bucket);
         task.join().unwrap();
     }

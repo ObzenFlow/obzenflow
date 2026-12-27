@@ -15,7 +15,7 @@ use obzenflow_core::event::observability::*;
 use obzenflow_core::{FlowId, MiddlewareExecutionScope, WriterId};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_KEYS: usize = 4096;
@@ -38,10 +38,32 @@ fn is_unit_measurement(record: &ObservationRecord) -> bool {
         record,
         ObservationRecord::CircuitBreakerMeasurements(_)
             | ObservationRecord::RateLimiterMeasurements(_)
+            | ObservationRecord::EffectCallMeasurements(_)
     )
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy)]
+enum Contention {
+    Wait,
+    DropSample,
+}
+
+impl Contention {
+    fn of(record: &ObservationRecord, reason: CaptureReason) -> Self {
+        match reason {
+            CaptureReason::Final => Self::DropSample,
+            CaptureReason::Record | CaptureReason::Initial | CaptureReason::Periodic => {
+                if is_unit_measurement(record) {
+                    Self::Wait
+                } else {
+                    Self::DropSample
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
 struct View {
     active_scope: Option<CaptureScope>,
     latest: HashMap<Key, ObservabilityContext>,
@@ -168,6 +190,13 @@ impl ObservationRegistry {
     }
 }
 
+#[cfg(test)]
+impl ObservationRegistry {
+    pub(crate) fn hold_map(&self) -> impl Drop + '_ {
+        self.latest.view.lock().unwrap()
+    }
+}
+
 impl ObservationSink for ObservationRegistry {
     fn offer(&self, observation: ObservabilityContext) -> ObservationOffer {
         self.latest.offer(observation)
@@ -196,11 +225,37 @@ impl LatestObservationMap {
         ObservationOffer::Dropped
     }
 
+    fn lock_view(&self, contention: Contention) -> Result<MutexGuard<'_, View>, ObservationOffer> {
+        match contention {
+            Contention::Wait => self.view.lock().map_err(|_| self.drop_sample()),
+            Contention::DropSample => self.view.try_lock().map_err(|_| self.drop_sample()),
+        }
+    }
+
+    fn offer_under(
+        &self,
+        observation: ObservabilityContext,
+        contention: Contention,
+    ) -> ObservationOffer {
+        match self.could_update(&observation, false, contention) {
+            Ok(false) => return ObservationOffer::Accepted,
+            Err(dropped) => return dropped,
+            Ok(true) => {}
+        }
+        match self.retain(observation, false, contention) {
+            Ok(()) => ObservationOffer::Accepted,
+            Err(dropped) => dropped,
+        }
+    }
+
     /// Restore only evidence already admitted through a consumer's journal cut.
     /// Recorded attachments never activate an execution generation.
     pub(crate) fn offer_recorded(&self, packet: &ObservabilityContext) {
-        if self.could_update(packet, true).unwrap_or(false) {
-            if let Err(offer) = self.select_inner(packet.clone(), true, false) {
+        if self
+            .could_update(packet, true, Contention::DropSample)
+            .unwrap_or(false)
+        {
+            if let Err(offer) = self.retain(packet.clone(), true, Contention::DropSample) {
                 tracing::trace!(?offer, "recorded observation was not selected");
             }
         }
@@ -210,8 +265,9 @@ impl LatestObservationMap {
         &self,
         packet: &ObservabilityContext,
         recorded: bool,
+        contention: Contention,
     ) -> Result<bool, ObservationOffer> {
-        let view = self.view.try_lock().map_err(|_| self.drop_sample())?;
+        let view = self.lock_view(contention)?;
         Ok(any_observation_family(packet, |kind, capture| {
             view.can_replace(
                 &Key {
@@ -230,7 +286,7 @@ impl LatestObservationMap {
         scope: CaptureScope,
         records: &mut Vec<ObservationRecord>,
     ) {
-        let Ok(view) = self.view.try_lock() else {
+        let Ok(view) = self.view.lock() else {
             return;
         };
         let Some(keys) = view.unit_keys.get(&observer) else {
@@ -249,51 +305,19 @@ impl LatestObservationMap {
         );
     }
 
-    /// An independent copy of the retained values and active scope.
-    pub fn retained_copy(&self) -> Self {
-        let view = self
-            .view
-            .try_lock()
-            .map(|view| view.clone())
-            .unwrap_or_default();
-        Self {
-            view: Mutex::new(view),
-            ..Default::default()
-        }
-    }
-
-    /// Select the changed families for an existing backend consumer. All
-    /// callers use the same scope and per-subject ordering rule.
-    pub fn select(
-        &self,
-        observation: ObservabilityContext,
-    ) -> Result<Vec<ObservabilityContext>, ObservationOffer> {
-        self.select_inner(observation, false, true)
-    }
-
-    pub fn select_recorded(
-        &self,
-        observation: ObservabilityContext,
-    ) -> Result<Vec<ObservabilityContext>, ObservationOffer> {
-        self.select_inner(observation, true, true)
-    }
-
-    fn select_inner(
+    fn retain(
         &self,
         observation: ObservabilityContext,
         recorded: bool,
-        include_deltas: bool,
-    ) -> Result<Vec<ObservabilityContext>, ObservationOffer> {
+        contention: Contention,
+    ) -> Result<(), ObservationOffer> {
         let Some(observation) = observation.validated() else {
             return Err(self.drop_sample());
         };
         let Some(families) = split(observation) else {
             return Err(self.drop_sample());
         };
-        let Ok(mut view) = self.view.try_lock() else {
-            return Err(self.drop_sample());
-        };
-        let mut selected = Vec::new();
+        let mut view = self.lock_view(contention)?;
         let mut retained = false;
         let mut capacity_dropped = false;
         for (kind, packet) in families {
@@ -311,9 +335,6 @@ impl LatestObservationMap {
                 capacity_dropped = true;
                 continue;
             }
-            if include_deltas {
-                selected.push(packet.clone());
-            }
             retained = true;
             if first && matches!(packet.records.as_slice(), [record] if is_unit_measurement(record))
             {
@@ -327,34 +348,26 @@ impl LatestObservationMap {
         if !retained && capacity_dropped {
             Err(ObservationOffer::Dropped)
         } else {
-            Ok(selected)
+            Ok(())
         }
     }
 }
 
 impl ObservationSink for LatestObservationMap {
     fn offer(&self, observation: ObservabilityContext) -> ObservationOffer {
-        match self.could_update(&observation, false) {
-            Ok(false) => return ObservationOffer::Accepted,
-            Err(dropped) => return dropped,
-            Ok(true) => {}
-        }
-        match self.select_inner(observation, false, false) {
-            Ok(_) => ObservationOffer::Accepted,
-            Err(dropped) => dropped,
-        }
+        self.offer_under(observation, Contention::DropSample)
     }
 }
 
 impl ObservationSource for LatestObservationMap {
     fn active_scope(&self) -> Option<CaptureScope> {
-        match self.view.try_lock() {
+        match self.view.lock() {
             Ok(view) => view.active_scope,
             Err(_) => None,
         }
     }
     fn snapshot(&self) -> Vec<ObservabilityContext> {
-        let mut packets: Vec<_> = match self.view.try_lock() {
+        let mut packets: Vec<_> = match self.view.lock() {
             Ok(view) => view.latest.values().cloned().collect(),
             Err(_) => return Vec::new(),
         };
@@ -439,6 +452,28 @@ impl ObservationOwner {
         self.registry.offer(packet);
     }
 
+    pub(crate) fn observe_in_scope(
+        &self,
+        record: ObservationRecord,
+        reason: CaptureReason,
+        scope: MiddlewareExecutionScope,
+    ) {
+        if let Some(packet) = self.capture_in_scope(reason, scope) {
+            self.offer_record(packet, record);
+        }
+    }
+
+    fn offer_record(&self, mut packet: ObservabilityContext, record: ObservationRecord) {
+        if let Some(entry) = self.entry.as_ref().filter(|entry| {
+            is_unit_measurement(&record) && !entry.unit_offered.load(Ordering::Relaxed)
+        }) {
+            entry.unit_offered.store(true, Ordering::Relaxed);
+        }
+        let contention = Contention::of(&record, packet.capture.capture_reason);
+        packet.records.push(record);
+        self.registry.latest.offer_under(packet, contention);
+    }
+
     pub(crate) fn attach_unit_measurements(&self, packet: &mut ObservabilityContext) {
         if self
             .entry
@@ -457,14 +492,8 @@ impl ObservationRecorder for ObservationOwner {
         self.observe_with_reason(record, CaptureReason::Record);
     }
     fn observe_with_reason(&self, record: ObservationRecord, reason: CaptureReason) {
-        if let Some(mut packet) = self.capture(reason) {
-            if let Some(entry) = self.entry.as_ref().filter(|entry| {
-                is_unit_measurement(&record) && !entry.unit_offered.load(Ordering::Relaxed)
-            }) {
-                entry.unit_offered.store(true, Ordering::Relaxed);
-            }
-            packet.records.push(record);
-            self.offer(packet);
+        if let Some(packet) = self.capture(reason) {
+            self.offer_record(packet, record);
         }
     }
 }
@@ -488,7 +517,6 @@ mod tests {
     use obzenflow_core::event::ChainEventFactory;
     use obzenflow_core::metrics::WorkStatus;
     use obzenflow_core::{JournalRecord, JournalWriterId, ReaderGeneration, StageId};
-    use std::sync::mpsc;
     use std::time::Duration;
 
     fn packet(
@@ -698,10 +726,8 @@ mod tests {
             },
             fsm_state: "Running".into(),
         });
-        assert_eq!(
-            observations.select_recorded(carrier.clone()).unwrap().len(),
-            2
-        );
+        observations.offer_recorded(&carrier);
+        assert_eq!(observations.snapshot().len(), 2);
         let first = observations
             .snapshot()
             .into_iter()
@@ -718,9 +744,15 @@ mod tests {
             .capture
             .capture_seq = CaptureSeq(4);
         carrier.runtime_snapshot.as_mut().unwrap().fsm_state = "Created".into();
-        let selected = observations.select_recorded(carrier).unwrap();
-        assert_eq!(selected.len(), 1);
-        assert!(selected[0].runtime_snapshot.is_none());
+        observations.offer_recorded(&carrier);
+        let retained = observations.snapshot();
+        assert!(retained
+            .iter()
+            .any(|packet| packet.capture.capture_seq == CaptureSeq(101)));
+        assert!(retained
+            .iter()
+            .filter_map(|packet| packet.runtime_snapshot.as_ref())
+            .all(|snapshot| snapshot.capture == local_stamp));
 
         let mut newer = ObservabilityContext::new(local_stamp);
         newer.runtime_snapshot = Some(RuntimeSnapshot {
@@ -731,14 +763,7 @@ mod tests {
             progress: ExecutionProgress::default(),
             fsm_state: "Drained".into(),
         });
-        assert_eq!(
-            observations.select_recorded(newer.clone()).unwrap().len(),
-            1
-        );
-        assert!(observations
-            .select_recorded(newer.clone())
-            .unwrap()
-            .is_empty());
+        observations.offer_recorded(&newer);
         let latest = observations
             .snapshot()
             .into_iter()
@@ -754,11 +779,10 @@ mod tests {
             ..scope
         };
         observations.activate_scope(resumed);
-        assert!(observations.select(newer.clone()).unwrap().is_empty());
         let snapshot = newer.runtime_snapshot.as_mut().unwrap();
         snapshot.capture.capture_scope = resumed;
         snapshot.capture.capture_seq = CaptureSeq(1);
-        assert_eq!(observations.select(newer).unwrap().len(), 1);
+        observations.offer(newer);
         let latest = observations
             .snapshot()
             .into_iter()
@@ -805,70 +829,6 @@ mod tests {
         assert_eq!(observations.latest.dropped.load(Ordering::Relaxed), 1);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn heartbeat_refreshes_an_edge_after_a_dropped_transition() {
-        use crate::stages::common::heartbeat::{
-            spawn_heartbeat, HeartbeatConfig, HeartbeatProcessingGuard, HeartbeatState,
-            LivenessSnapshots,
-        };
-
-        let execution = RuntimeExecution::new(RuntimeMode::Live, None);
-        let observations = execution.observations();
-        let stage = StageId::new();
-        let idle = StageId::new();
-        let active = StageId::new();
-        let instrumentation = Arc::new(StageInstrumentation::new());
-        instrumentation.bind_observations(FlowId::new(), stage.into(), &execution);
-        let snapshots = LivenessSnapshots::new();
-        let state = HeartbeatState::new(vec![idle, active]);
-        let event = obzenflow_core::EventId::new();
-        state.record_data_read(active, event);
-        let _processing = HeartbeatProcessingGuard::new(state.clone(), Some(active), event);
-        let heartbeat = spawn_heartbeat(
-            stage,
-            "join".into(),
-            instrumentation,
-            snapshots.clone(),
-            state,
-            HeartbeatConfig::default(),
-            execution.clone(),
-        );
-        tokio::task::yield_now().await;
-        let (held_tx, held_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-        let holder = std::thread::spawn({
-            let observations = Arc::clone(observations);
-            move || {
-                let _held = observations.latest.view.lock().unwrap();
-                held_tx.send(()).unwrap();
-                release_rx.recv().unwrap();
-            }
-        });
-        held_rx.recv().unwrap();
-        tokio::time::advance(Duration::from_secs(8)).await;
-        tokio::task::yield_now().await;
-        let snapshot = snapshots
-            .get(stage)
-            .expect("sampler ran while the handoff was locked");
-        assert_eq!(snapshot.edges[0].state, EdgeLivenessState::Idle);
-        assert_eq!(snapshot.edges[1].state, EdgeLivenessState::Healthy);
-        assert!(observations.latest.dropped.load(Ordering::Relaxed) > 0);
-        release_tx.send(()).unwrap();
-        holder.join().unwrap();
-        assert!(!observations.snapshot().iter().any(|packet| {
-            packet.records.iter().any(|record|
-            matches!(record, ObservationRecord::EdgeLiveness { upstream, .. } if *upstream == idle)
-        )
-        }));
-        tokio::time::advance(Duration::from_secs(2)).await;
-        tokio::task::yield_now().await;
-        heartbeat.cancel();
-        assert!(observations.snapshot().iter().any(|packet| packet.records.iter().any(|record|
-            matches!(record, ObservationRecord::EdgeLiveness { upstream, reader, state: EdgeLivenessState::Idle, .. }
-                if *upstream == idle && *reader == stage)
-        )), "a dropped transition must not hide an unchanged edge state forever");
-    }
-
     #[test]
     fn family_freshness_and_active_generation_are_independent_of_arrival_order() {
         let observations = LatestObservationMap::default();
@@ -877,22 +837,18 @@ mod tests {
             resume_generation: ReaderGeneration(0),
         };
         let writer = WriterId::from(StageId::new());
-        observations.activate_scope(scope);
-        assert_eq!(
+        let in_flight = || {
             observations
-                .select(packet(scope, writer, 10, 4))
-                .unwrap()
-                .len(),
-            1
-        );
-        assert!(observations
-            .select(packet(scope, writer, 9, 9))
-            .unwrap()
-            .is_empty());
-        assert!(observations
-            .select(packet(scope, writer, 10, 9))
-            .unwrap()
-            .is_empty());
+                .snapshot()
+                .iter()
+                .filter_map(|packet| packet.runtime.as_ref()?.in_flight)
+                .collect::<Vec<_>>()
+        };
+        observations.activate_scope(scope);
+        for (sequence, sampled) in [(10, 4), (9, 9), (10, 9)] {
+            observations.offer(packet(scope, writer, sequence, sampled));
+        }
+        assert_eq!(in_flight(), [4]);
         let mut timing = packet(scope, writer, 3, 0);
         timing.runtime.as_mut().unwrap().in_flight = None;
         timing.runtime.as_mut().unwrap().timing = Some(TimingMeasurements {
@@ -903,43 +859,24 @@ mod tests {
                 ended_at_ms: 3,
             },
         });
-        assert_eq!(observations.select(timing).unwrap().len(), 1);
+        observations.offer(timing);
         assert_eq!(observations.snapshot().len(), 2);
         let resumed = CaptureScope {
             resume_generation: ReaderGeneration(1),
             ..scope
         };
-        assert!(
-            observations
-                .select(packet(resumed, StageId::new().into(), 1, 2))
-                .unwrap()
-                .is_empty(),
-            "an unknown owner cannot activate a future generation"
+        for owner in [StageId::new().into(), writer] {
+            observations.offer(packet(resumed, owner, 1, 2));
+        }
+        assert_eq!(
+            in_flight(),
+            [4],
+            "an offer cannot activate a future generation"
         );
-        assert!(observations
-            .select(packet(resumed, writer, 1, 2))
-            .unwrap()
-            .is_empty());
         observations.activate_scope(resumed);
-        assert_eq!(
-            observations
-                .select(packet(resumed, writer, 1, 2))
-                .unwrap()
-                .len(),
-            1
-        );
-        assert!(observations
-            .select(packet(scope, writer, 100, 9))
-            .unwrap()
-            .is_empty());
-        assert_eq!(
-            observations
-                .snapshot()
-                .iter()
-                .filter_map(|packet| packet.runtime.as_ref()?.in_flight)
-                .collect::<Vec<_>>(),
-            vec![2]
-        );
+        observations.offer(packet(resumed, writer, 1, 2));
+        observations.offer(packet(scope, writer, 100, 9));
+        assert_eq!(in_flight(), [2]);
         assert!(
             observations
                 .snapshot()
@@ -1060,5 +997,118 @@ mod tests {
             .capture_observability(CaptureReason::Final)
             .is_none());
         assert!(execution.observations().snapshot().is_empty());
+    }
+
+    fn holds_limiter_record(observations: &ObservationRegistry) -> bool {
+        observations
+            .snapshot()
+            .iter()
+            .flat_map(|packet| &packet.records)
+            .any(|record| matches!(record, ObservationRecord::RateLimiterMeasurements(_)))
+    }
+
+    fn after_held_map<T: Send + 'static>(
+        observations: &ObservationRegistry,
+        step: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let held = observations.hold_map();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let running = std::thread::spawn(move || tx.send(step()).unwrap());
+        assert!(
+            rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "the step waits for the map"
+        );
+        drop(held);
+        running.join().unwrap();
+        rx.recv().unwrap()
+    }
+
+    #[test]
+    fn unit_offer_held_lock_accepted() {
+        let execution = RuntimeExecution::new(RuntimeMode::Live, None);
+        let recorder = bound_stage(&execution, FlowId::new()).observation_recorder();
+        let observations = execution.observations();
+
+        after_held_map(observations, move || {
+            recorder.observe(limiter_record("payment.authorize"));
+        });
+
+        assert!(holds_limiter_record(observations));
+    }
+
+    #[test]
+    fn effect_offer_held_lock_accepted() {
+        let execution = RuntimeExecution::new(RuntimeMode::Live, None);
+        let recorder = bound_stage(&execution, FlowId::new()).observation_recorder();
+        let observations = execution.observations();
+        let calls = ObservationRecord::EffectCallMeasurements(EffectCallMeasurements::new(
+            "authorize_payment".into(),
+            obzenflow_core::metrics::ControlSurface::of_call(
+                obzenflow_core::event::context::StageType::Transform,
+                &"payment.authorize".into(),
+            ),
+        ));
+
+        after_held_map(observations, move || recorder.observe(calls));
+
+        assert!(observations
+            .snapshot()
+            .iter()
+            .flat_map(|packet| &packet.records)
+            .any(|record| matches!(record, ObservationRecord::EffectCallMeasurements(_))));
+    }
+
+    #[test]
+    fn attach_held_lock_returns_unit_record() {
+        let execution = RuntimeExecution::new(RuntimeMode::Live, None);
+        let stage = bound_stage(&execution, FlowId::new());
+        stage
+            .observation_recorder()
+            .observe(limiter_record("payment.authorize"));
+
+        let attached = after_held_map(execution.observations(), move || stage.capture_for_record())
+            .expect("the stage captures");
+
+        assert_eq!(attached.records.len(), 1);
+    }
+
+    #[test]
+    fn snapshot_held_lock_returns_records() {
+        let execution = RuntimeExecution::new(RuntimeMode::Live, None);
+        bound_stage(&execution, FlowId::new())
+            .observation_recorder()
+            .observe(limiter_record("payment.authorize"));
+        let observations = execution.observations();
+        let reader = observations.clone();
+
+        let read = after_held_map(observations, move || {
+            (reader.active_scope(), reader.snapshot())
+        });
+
+        assert!(read.0.is_some());
+        assert_eq!(read.1.iter().flat_map(|packet| &packet.records).count(), 1);
+    }
+
+    #[test]
+    fn unit_final_offer_held_lock_dropped() {
+        let execution = RuntimeExecution::new(RuntimeMode::Live, None);
+        let stage = bound_stage(&execution, FlowId::new());
+        let recorder = stage.observation_recorder();
+        let observations = execution.observations();
+        let held = observations.hold_map();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let offering = std::thread::spawn(move || {
+            recorder.observe_with_reason(limiter_record("payment.authorize"), CaptureReason::Final);
+            tx.send(()).unwrap();
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "the final offer does not wait for the map"
+        );
+
+        drop(held);
+        offering.join().unwrap();
+
+        assert!(!holds_limiter_record(observations));
     }
 }

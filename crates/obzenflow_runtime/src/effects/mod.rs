@@ -126,6 +126,7 @@ pub mod __facade {
 pub use sink::{OpenSinkBatch, SinkHandler};
 pub use sink::{SinkBatchDefaults, SinkGroupSystem, SinkRequest, SinkRole};
 // FLOWIP-120r: `EffectRuntimeMode` survives only as a test parameterization aid.
+pub use crate::stages::common::heartbeat::UnitActivityGuard;
 #[doc(hidden)]
 pub use async_trait::async_trait as __async_trait;
 #[cfg(test)]

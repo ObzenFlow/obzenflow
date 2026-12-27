@@ -92,7 +92,9 @@ impl ChainPayload {
         // Stage names are validated against recorded flow context at the journal boundary.
         if !matches!(
             payload,
-            Self::Execution(ExecutionPayload::StageLifecycle(_))
+            Self::Execution(
+                ExecutionPayload::StageLifecycle(_) | ExecutionPayload::SupervisorTransition(_)
+            )
         ) && payload
             .framework_event_type("")
             .is_some_and(|expected| expected != event_type)
@@ -209,6 +211,7 @@ impl ChainPayload {
                 | ExecutionPayload::ContractStatus { .. }
                 | ExecutionPayload::ContractResult { .. }
                 | ExecutionPayload::StageLifecycle(_)
+                | ExecutionPayload::SupervisorTransition(_)
                 | ExecutionPayload::CircuitBreaker(_)
                 | ExecutionPayload::Recovery(_)
                 | ExecutionPayload::RateLimiter(_)

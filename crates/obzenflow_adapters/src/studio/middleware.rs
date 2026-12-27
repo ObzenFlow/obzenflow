@@ -6,9 +6,9 @@
 
 use super::messages::*;
 use obzenflow_core::event::journal_record::ChainJournalRecord;
-use obzenflow_core::event::observability::{ObservabilityContext, ObservationRecord};
 use obzenflow_core::event::payloads::execution_payload::{
     CircuitBreakerFact, CircuitState, ExecutionPayload, RateLimiterFact, RateLimiterMode,
+    RecoveryFact,
 };
 use obzenflow_core::event::vector_clock::VectorClock;
 use obzenflow_core::event::ChainPayload;
@@ -22,6 +22,7 @@ pub(super) struct MiddlewareView {
     flow_name: Option<String>,
     stage_names: HashMap<StageId, String>,
     several_callers: BTreeSet<ControlUnit>,
+    member_units: HashMap<StageId, StageKey>,
     writers: HashMap<ControlUnit, StageId>,
     circuit_breakers: HashMap<ControlUnit, CircuitBreakerSnapshot>,
     rate_limiters: HashMap<ControlUnit, RateLimiterSnapshot>,
@@ -34,6 +35,38 @@ pub(super) fn policy_unit(payload: &ExecutionPayload) -> Option<(&StageKey, &Con
         ExecutionPayload::RateLimiter(fact) => Some((fact.unit(), fact.surface())),
         _ => None,
     }
+}
+
+pub(super) fn retry_update(fact: &RecoveryFact) -> Option<RetryUpdate> {
+    Some(match fact {
+        RecoveryFact::RetryScheduled {
+            next_attempt,
+            delay_ms,
+            ..
+        } => RetryUpdate::Scheduled {
+            next_attempt: *next_attempt,
+            delay_ms: *delay_ms,
+        },
+        RecoveryFact::RetrySucceeded { total_attempts, .. } => RetryUpdate::Succeeded {
+            total_attempts: *total_attempts,
+        },
+        RecoveryFact::RetryExhausted {
+            total_attempts,
+            reason,
+            ..
+        } => RetryUpdate::Exhausted {
+            total_attempts: *total_attempts,
+            reason: *reason,
+        },
+        RecoveryFact::RetryStoppedNonRetryable { total_attempts, .. } => {
+            RetryUpdate::StoppedNonRetryable {
+                total_attempts: *total_attempts,
+            }
+        }
+        RecoveryFact::AttemptCompleted { .. } | RecoveryFact::RecoveryCompleted { .. } => {
+            return None
+        }
+    })
 }
 
 pub(super) fn fact_unit(
@@ -72,6 +105,16 @@ impl MiddlewareView {
             several_callers,
             ..Self::default()
         }
+    }
+
+    pub(super) fn set_member_units(&mut self, member_units: HashMap<StageId, StageKey>) {
+        self.member_units = member_units;
+    }
+
+    pub(super) fn unit_name<'a>(&'a self, stage_id: StageId, stage_name: &'a str) -> &'a str {
+        self.member_units
+            .get(&stage_id)
+            .map_or(stage_name, StageKey::as_str)
     }
 
     pub(super) fn observe(&mut self, record: &ChainJournalRecord) {
@@ -241,49 +284,6 @@ impl MiddlewareView {
             }),
             _ => return None,
         })
-    }
-
-    pub(super) fn measurements(&mut self, packet: &ObservabilityContext) -> Vec<SseFrame> {
-        let Some(stage_id) = packet.capture.observer.as_stage().copied() else {
-            return Vec::new();
-        };
-        let timestamp_ms = packet.capture.observed_at_ms;
-        packet
-            .records
-            .iter()
-            .filter_map(|record| match record {
-                ObservationRecord::BackpressureActivity {
-                    window_ms,
-                    delayed_events,
-                    delay_ms_total,
-                    delay_ms_max,
-                    min_credit,
-                    limiting_downstream_stage_id,
-                } => Some(MiddlewareUpdate::Backpressure(
-                    BackpressureUpdate::ActivityPulse {
-                        window_ms: *window_ms,
-                        delayed_events: *delayed_events,
-                        delay_ms_total: *delay_ms_total,
-                        delay_ms_max: *delay_ms_max,
-                        context: BackpressureContext {
-                            min_credit: *min_credit,
-                            limiting_downstream_stage_id: limiting_downstream_stage_id
-                                .map(|stage| stage.to_string()),
-                        },
-                    },
-                )),
-                _ => None,
-            })
-            .map(|update| {
-                StudioMessage::MiddlewareMeasurements {
-                    stage_id,
-                    update,
-                    timestamp_ms,
-                    capture: packet.capture,
-                }
-                .frame(None)
-            })
-            .collect()
     }
 
     pub(super) fn snapshot_frame(&self, timestamp_ms: u64) -> Option<SseFrame> {

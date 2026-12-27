@@ -77,7 +77,6 @@ async fn dispatch_draining_inner<
                 pending_parent: ctx.pending_parent.as_ref(),
                 instrumentation: &ctx.instrumentation,
                 backpressure_writer: &ctx.backpressure_writer,
-                backpressure_pulse: &mut ctx.backpressure_pulse,
                 backpressure_stall: &mut ctx.backpressure_stall,
                 output_contract: Some(&ctx.output_contract),
                 pending_outputs: &mut ctx.pending_outputs,
@@ -156,9 +155,7 @@ async fn dispatch_draining_inner<
 
             if let (Some(heartbeat), Some(upstream)) = (&ctx.heartbeat, upstream_stage) {
                 if envelope.consumes_data_credit() {
-                    heartbeat
-                        .state
-                        .record_data_read(upstream, envelope.envelope.provenance.event.id);
+                    heartbeat.state.record_data_read(upstream);
                 }
             }
 
@@ -430,7 +427,6 @@ async fn dispatch_draining_inner<
                     pending_parent: Some(&envelope),
                     instrumentation: &ctx.instrumentation,
                     backpressure_writer: &ctx.backpressure_writer,
-                    backpressure_pulse: &mut ctx.backpressure_pulse,
                     backpressure_stall: &mut ctx.backpressure_stall,
                     output_contract: Some(&ctx.output_contract),
                     pending_outputs: &mut outputs,

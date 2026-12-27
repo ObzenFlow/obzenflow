@@ -374,7 +374,6 @@ async fn finish_success<
             pending_parent: Some(&continuation.envelope),
             instrumentation: &ctx.instrumentation,
             backpressure_writer: &ctx.backpressure_writer,
-            backpressure_pulse: &mut ctx.backpressure_pulse,
             backpressure_stall: &mut ctx.backpressure_stall,
             output_contract: Some(&ctx.output_contract),
             pending_outputs: &mut pending,
@@ -460,7 +459,6 @@ pub(super) async fn service<
                     flow_context,
                     data_journal: &ctx.data_journal,
                     instrumentation: &ctx.instrumentation,
-                    backpressure_pulse: &mut ctx.backpressure_pulse,
                     backpressure_stall: &mut ctx.backpressure_stall,
                     heartbeat_state: ctx.heartbeat.as_ref().map(|heartbeat| &heartbeat.state),
                 })

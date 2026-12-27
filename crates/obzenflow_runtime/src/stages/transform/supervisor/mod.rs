@@ -97,77 +97,101 @@ impl<H: UnifiedTransformHandler + Clone + Debug + Send + Sync + 'static> Supervi
             initial: initial_state;
 
             state TransformState::Created {
-                on TransformEvent::Initialize => |_state: &TransformState<H>, _event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: TransformState::Initializing, actions: vec![TransformAction::Host(SupervisorAction::Register), TransformAction::AllocateResources, TransformAction::Host(SupervisorAction::Emit(TransformEvent::InitializationCompleted))] }) })
+                on TransformEvent::Initialize => |state: &TransformState<H>, event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
+                    let next_state = TransformState::Initializing;
+                    let record = TransformAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![TransformAction::Host(SupervisorAction::Register), record, TransformAction::AllocateResources, TransformAction::Host(SupervisorAction::Emit(TransformEvent::InitializationCompleted))] }) })
                 };
-                on TransformEvent::Error => |_state: &TransformState<H>, event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
+                on TransformEvent::Error => |state: &TransformState<H>, event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
                     let TransformEvent::Error(cause) = event else { unreachable!() };
                     let cause = cause.clone();
+                    let next_state = TransformState::failure(cause.clone());
+                    let record = TransformAction::Host(SupervisorAction::record(state, event, &next_state));
                     Box::pin(async move { Ok(Transition {
-                        next_state: TransformState::failure(cause.clone()),
-                        actions: vec![TransformAction::SendFailure { message: cause }, TransformAction::Cleanup, TransformAction::Host(SupervisorAction::CloseMailbox), TransformAction::Host(SupervisorAction::SettlePublications), TransformAction::Host(SupervisorAction::Emit(TransformEvent::TerminationSettled))],
+                        next_state,
+                        actions: vec![record, TransformAction::SendFailure { message: cause }, TransformAction::Cleanup, TransformAction::Host(SupervisorAction::CloseMailbox), TransformAction::Host(SupervisorAction::SettlePublications), TransformAction::Host(SupervisorAction::Emit(TransformEvent::TerminationSettled))],
                     }) })
                 };
             }
 
             state TransformState::Initializing {
-                on TransformEvent::InitializationCompleted => |_state: &TransformState<H>, _event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: TransformState::Initialized, actions: vec![] }) })
+                on TransformEvent::InitializationCompleted => |state: &TransformState<H>, event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
+                    let next_state = TransformState::Initialized;
+                    let record = TransformAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record] }) })
                 };
-                on TransformEvent::Error => |_state: &TransformState<H>, event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
+                on TransformEvent::Error => |state: &TransformState<H>, event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
                     let TransformEvent::Error(cause) = event else { unreachable!() };
                     let cause = cause.clone();
+                    let next_state = TransformState::failure(cause.clone());
+                    let record = TransformAction::Host(SupervisorAction::record(state, event, &next_state));
                     Box::pin(async move { Ok(Transition {
-                        next_state: TransformState::failure(cause.clone()),
-                        actions: vec![TransformAction::SendFailure { message: cause }, TransformAction::Cleanup, TransformAction::Host(SupervisorAction::CloseMailbox), TransformAction::Host(SupervisorAction::SettlePublications), TransformAction::Host(SupervisorAction::Emit(TransformEvent::TerminationSettled))],
+                        next_state,
+                        actions: vec![record, TransformAction::SendFailure { message: cause }, TransformAction::Cleanup, TransformAction::Host(SupervisorAction::CloseMailbox), TransformAction::Host(SupervisorAction::SettlePublications), TransformAction::Host(SupervisorAction::Emit(TransformEvent::TerminationSettled))],
                     }) })
                 };
             }
 
             state TransformState::Initialized {
-                on TransformEvent::Ready => |_state: &TransformState<H>, _event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: TransformState::Starting, actions: vec![TransformAction::PublishRunning, TransformAction::Host(SupervisorAction::Emit(TransformEvent::ActivationCompleted))] }) })
+                on TransformEvent::Ready => |state: &TransformState<H>, event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
+                    let next_state = TransformState::Starting;
+                    let record = TransformAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record, TransformAction::PublishRunning, TransformAction::Host(SupervisorAction::Emit(TransformEvent::ActivationCompleted))] }) })
                 };
-                on TransformEvent::Error => |_state: &TransformState<H>, event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
+                on TransformEvent::Error => |state: &TransformState<H>, event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
                     let TransformEvent::Error(cause) = event else { unreachable!() };
                     let cause = cause.clone();
+                    let next_state = TransformState::failure(cause.clone());
+                    let record = TransformAction::Host(SupervisorAction::record(state, event, &next_state));
                     Box::pin(async move { Ok(Transition {
-                        next_state: TransformState::failure(cause.clone()),
-                        actions: vec![TransformAction::SendFailure { message: cause }, TransformAction::Cleanup, TransformAction::Host(SupervisorAction::CloseMailbox), TransformAction::Host(SupervisorAction::SettlePublications), TransformAction::Host(SupervisorAction::Emit(TransformEvent::TerminationSettled))],
+                        next_state,
+                        actions: vec![record, TransformAction::SendFailure { message: cause }, TransformAction::Cleanup, TransformAction::Host(SupervisorAction::CloseMailbox), TransformAction::Host(SupervisorAction::SettlePublications), TransformAction::Host(SupervisorAction::Emit(TransformEvent::TerminationSettled))],
                     }) })
                 };
             }
 
             state TransformState::Starting {
-                on TransformEvent::ActivationCompleted => |_state: &TransformState<H>, _event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: TransformState::Running, actions: vec![] }) })
+                on TransformEvent::ActivationCompleted => |state: &TransformState<H>, event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
+                    let next_state = TransformState::Running;
+                    let record = TransformAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record] }) })
                 };
-                on TransformEvent::Error => |_state: &TransformState<H>, event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
+                on TransformEvent::Error => |state: &TransformState<H>, event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
                     let TransformEvent::Error(cause) = event else { unreachable!() };
                     let cause = cause.clone();
+                    let next_state = TransformState::failure(cause.clone());
+                    let record = TransformAction::Host(SupervisorAction::record(state, event, &next_state));
                     Box::pin(async move { Ok(Transition {
-                        next_state: TransformState::failure(cause.clone()),
-                        actions: vec![TransformAction::SendFailure { message: cause }, TransformAction::Cleanup, TransformAction::Host(SupervisorAction::CloseMailbox), TransformAction::Host(SupervisorAction::SettlePublications), TransformAction::Host(SupervisorAction::Emit(TransformEvent::TerminationSettled))],
+                        next_state,
+                        actions: vec![record, TransformAction::SendFailure { message: cause }, TransformAction::Cleanup, TransformAction::Host(SupervisorAction::CloseMailbox), TransformAction::Host(SupervisorAction::SettlePublications), TransformAction::Host(SupervisorAction::Emit(TransformEvent::TerminationSettled))],
                     }) })
                 };
             }
 
             state TransformState::Running {
-                on TransformEvent::ReceivedEOF => |_state: &TransformState<H>, _event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: TransformState::Draining, actions: vec![] }) })
+                on TransformEvent::ReceivedEOF => |state: &TransformState<H>, event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
+                    let next_state = TransformState::Draining;
+                    let record = TransformAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record] }) })
                 };
-                on TransformEvent::RecordingEnded => |_state: &TransformState<H>, _event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: TransformState::Holding, actions: vec![TransformAction::TruncateEnd, TransformAction::ForwardEOF, TransformAction::ReleaseInputs, TransformAction::Host(SupervisorAction::Emit(TransformEvent::HoldSettled))] }) })
+                on TransformEvent::RecordingEnded => |state: &TransformState<H>, event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
+                    let next_state = TransformState::Holding;
+                    let record = TransformAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record, TransformAction::TruncateEnd, TransformAction::ForwardEOF, TransformAction::ReleaseInputs, TransformAction::Host(SupervisorAction::Emit(TransformEvent::HoldSettled))] }) })
                 };
-                on TransformEvent::BeginDrain => |_state: &TransformState<H>, _event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: TransformState::Draining, actions: vec![] }) })
+                on TransformEvent::BeginDrain => |state: &TransformState<H>, event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
+                    let next_state = TransformState::Draining;
+                    let record = TransformAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record] }) })
                 };
-                on TransformEvent::Error => |_state: &TransformState<H>, event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
+                on TransformEvent::Error => |state: &TransformState<H>, event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
                     let TransformEvent::Error(cause) = event else { unreachable!() };
                     let cause = cause.clone();
+                    let next_state = TransformState::failure(cause.clone());
+                    let record = TransformAction::Host(SupervisorAction::record(state, event, &next_state));
                     Box::pin(async move { Ok(Transition {
-                        next_state: TransformState::failure(cause.clone()),
-                        actions: vec![TransformAction::SendFailure { message: cause }, TransformAction::Cleanup, TransformAction::Host(SupervisorAction::CloseMailbox), TransformAction::Host(SupervisorAction::SettlePublications), TransformAction::Host(SupervisorAction::Emit(TransformEvent::TerminationSettled))],
+                        next_state,
+                        actions: vec![record, TransformAction::SendFailure { message: cause }, TransformAction::Cleanup, TransformAction::Host(SupervisorAction::CloseMailbox), TransformAction::Host(SupervisorAction::SettlePublications), TransformAction::Host(SupervisorAction::Emit(TransformEvent::TerminationSettled))],
                     }) })
                 };
             }
@@ -176,35 +200,47 @@ impl<H: UnifiedTransformHandler + Clone + Debug + Send + Sync + 'static> Supervi
                 on TransformEvent::ReceivedEOF => |_state: &TransformState<H>, _event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
                     Box::pin(async move { Ok(Transition { next_state: TransformState::Draining, actions: vec![] }) })
                 };
-                on TransformEvent::DrainComplete => |_state: &TransformState<H>, _event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: TransformState::Finalizing, actions: vec![TransformAction::DrainHandler, TransformAction::ForwardEOF, TransformAction::SendCompletion, TransformAction::Cleanup, TransformAction::Host(SupervisorAction::CloseMailbox), TransformAction::Host(SupervisorAction::SettlePublications), TransformAction::Host(SupervisorAction::Emit(TransformEvent::FinalizationCompleted))] }) })
+                on TransformEvent::DrainComplete => |state: &TransformState<H>, event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
+                    let next_state = TransformState::Finalizing;
+                    let record = TransformAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record, TransformAction::DrainHandler, TransformAction::ForwardEOF, TransformAction::SendCompletion, TransformAction::Cleanup, TransformAction::Host(SupervisorAction::CloseMailbox), TransformAction::Host(SupervisorAction::SettlePublications), TransformAction::Host(SupervisorAction::Emit(TransformEvent::FinalizationCompleted))] }) })
                 };
-                on TransformEvent::CycleDrained => |_state: &TransformState<H>, _event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: TransformState::ClosingCycle, actions: vec![TransformAction::DrainHandler, TransformAction::ForwardEOF] }) })
+                on TransformEvent::CycleDrained => |state: &TransformState<H>, event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
+                    let next_state = TransformState::ClosingCycle;
+                    let record = TransformAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record, TransformAction::DrainHandler, TransformAction::ForwardEOF] }) })
                 };
-                on TransformEvent::RecordingEnded => |_state: &TransformState<H>, _event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: TransformState::Holding, actions: vec![TransformAction::TruncateEnd, TransformAction::ForwardEOF, TransformAction::ReleaseInputs, TransformAction::Host(SupervisorAction::Emit(TransformEvent::HoldSettled))] }) })
+                on TransformEvent::RecordingEnded => |state: &TransformState<H>, event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
+                    let next_state = TransformState::Holding;
+                    let record = TransformAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record, TransformAction::TruncateEnd, TransformAction::ForwardEOF, TransformAction::ReleaseInputs, TransformAction::Host(SupervisorAction::Emit(TransformEvent::HoldSettled))] }) })
                 };
-                on TransformEvent::Error => |_state: &TransformState<H>, event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
+                on TransformEvent::Error => |state: &TransformState<H>, event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
                     let TransformEvent::Error(cause) = event else { unreachable!() };
                     let cause = cause.clone();
+                    let next_state = TransformState::failure(cause.clone());
+                    let record = TransformAction::Host(SupervisorAction::record(state, event, &next_state));
                     Box::pin(async move { Ok(Transition {
-                        next_state: TransformState::failure(cause.clone()),
-                        actions: vec![TransformAction::SendFailure { message: cause }, TransformAction::Cleanup, TransformAction::Host(SupervisorAction::CloseMailbox), TransformAction::Host(SupervisorAction::SettlePublications), TransformAction::Host(SupervisorAction::Emit(TransformEvent::TerminationSettled))],
+                        next_state,
+                        actions: vec![record, TransformAction::SendFailure { message: cause }, TransformAction::Cleanup, TransformAction::Host(SupervisorAction::CloseMailbox), TransformAction::Host(SupervisorAction::SettlePublications), TransformAction::Host(SupervisorAction::Emit(TransformEvent::TerminationSettled))],
                     }) })
                 };
             }
 
             state TransformState::ClosingCycle {
-                on TransformEvent::CycleClosed => |_state: &TransformState<H>, _event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: TransformState::Finalizing, actions: vec![TransformAction::SendCompletion, TransformAction::Cleanup, TransformAction::Host(SupervisorAction::CloseMailbox), TransformAction::Host(SupervisorAction::SettlePublications), TransformAction::Host(SupervisorAction::Emit(TransformEvent::FinalizationCompleted))] }) })
+                on TransformEvent::CycleClosed => |state: &TransformState<H>, event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
+                    let next_state = TransformState::Finalizing;
+                    let record = TransformAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record, TransformAction::SendCompletion, TransformAction::Cleanup, TransformAction::Host(SupervisorAction::CloseMailbox), TransformAction::Host(SupervisorAction::SettlePublications), TransformAction::Host(SupervisorAction::Emit(TransformEvent::FinalizationCompleted))] }) })
                 };
-                on TransformEvent::Error => |_state: &TransformState<H>, event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
+                on TransformEvent::Error => |state: &TransformState<H>, event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
                     let TransformEvent::Error(cause) = event else { unreachable!() };
                     let cause = cause.clone();
+                    let next_state = TransformState::failure(cause.clone());
+                    let record = TransformAction::Host(SupervisorAction::record(state, event, &next_state));
                     Box::pin(async move { Ok(Transition {
-                        next_state: TransformState::failure(cause.clone()),
-                        actions: vec![TransformAction::SendFailure { message: cause }, TransformAction::Cleanup, TransformAction::Host(SupervisorAction::CloseMailbox), TransformAction::Host(SupervisorAction::SettlePublications), TransformAction::Host(SupervisorAction::Emit(TransformEvent::TerminationSettled))],
+                        next_state,
+                        actions: vec![record, TransformAction::SendFailure { message: cause }, TransformAction::Cleanup, TransformAction::Host(SupervisorAction::CloseMailbox), TransformAction::Host(SupervisorAction::SettlePublications), TransformAction::Host(SupervisorAction::Emit(TransformEvent::TerminationSettled))],
                     }) })
                 };
             }
@@ -228,26 +264,32 @@ impl<H: UnifiedTransformHandler + Clone + Debug + Send + Sync + 'static> Supervi
             }
 
             state TransformState::Holding {
-                on TransformEvent::HoldSettled => |_state: &TransformState<H>, _event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
-                    Box::pin(async move { Ok(Transition { next_state: TransformState::Held, actions: vec![] }) })
+                on TransformEvent::HoldSettled => |state: &TransformState<H>, event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
+                    let next_state = TransformState::Held;
+                    let record = TransformAction::Host(SupervisorAction::record(state, event, &next_state));
+                    Box::pin(async move { Ok(Transition { next_state, actions: vec![record] }) })
                 };
-                on TransformEvent::Error => |_state: &TransformState<H>, event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
+                on TransformEvent::Error => |state: &TransformState<H>, event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
                     let TransformEvent::Error(cause) = event else { unreachable!() };
                     let cause = cause.clone();
+                    let next_state = TransformState::failure(cause.clone());
+                    let record = TransformAction::Host(SupervisorAction::record(state, event, &next_state));
                     Box::pin(async move { Ok(Transition {
-                        next_state: TransformState::failure(cause.clone()),
-                        actions: vec![TransformAction::SendFailure { message: cause }, TransformAction::Cleanup, TransformAction::Host(SupervisorAction::CloseMailbox), TransformAction::Host(SupervisorAction::SettlePublications), TransformAction::Host(SupervisorAction::Emit(TransformEvent::TerminationSettled))],
+                        next_state,
+                        actions: vec![record, TransformAction::SendFailure { message: cause }, TransformAction::Cleanup, TransformAction::Host(SupervisorAction::CloseMailbox), TransformAction::Host(SupervisorAction::SettlePublications), TransformAction::Host(SupervisorAction::Emit(TransformEvent::TerminationSettled))],
                     }) })
                 };
             }
 
             state TransformState::Held {
-                on TransformEvent::Error => |_state: &TransformState<H>, event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
+                on TransformEvent::Error => |state: &TransformState<H>, event: &TransformEvent<H>, _ctx: &mut TransformContext<H>| {
                     let TransformEvent::Error(cause) = event else { unreachable!() };
                     let cause = cause.clone();
+                    let next_state = TransformState::failure(cause.clone());
+                    let record = TransformAction::Host(SupervisorAction::record(state, event, &next_state));
                     Box::pin(async move { Ok(Transition {
-                        next_state: TransformState::failure(cause.clone()),
-                        actions: vec![TransformAction::SendFailure { message: cause }, TransformAction::Cleanup, TransformAction::Host(SupervisorAction::CloseMailbox), TransformAction::Host(SupervisorAction::SettlePublications), TransformAction::Host(SupervisorAction::Emit(TransformEvent::TerminationSettled))],
+                        next_state,
+                        actions: vec![record, TransformAction::SendFailure { message: cause }, TransformAction::Cleanup, TransformAction::Host(SupervisorAction::CloseMailbox), TransformAction::Host(SupervisorAction::SettlePublications), TransformAction::Host(SupervisorAction::Emit(TransformEvent::TerminationSettled))],
                     }) })
                 };
             }
@@ -332,6 +374,36 @@ impl<H: UnifiedTransformHandler + Clone + Debug + Send + Sync + 'static> Supervi
                 context.flow_context.stage_type,
             ),
             descriptor,
+        )
+    }
+
+    fn transition_record(
+        &self,
+        context: &Self::Context,
+        transition: obzenflow_core::event::payloads::supervisor_transition::SupervisorTransitionFact,
+    ) -> base::TransitionRecord {
+        let Some(resources) = context.resources.as_ref() else {
+            return Box::pin(async {
+                Err(std::io::Error::other(
+                    "transition record resources belong to a pending operation",
+                )
+                .into())
+            });
+        };
+        base::record_stage_transition(
+            resources.data_journal.clone(),
+            make_flow_context(
+                &resources.flow_name,
+                &resources.flow_id.to_string(),
+                &resources.stage_name,
+                resources.stage_id,
+                resources.flow_context.stage_type,
+            ),
+            transition,
+            context.instrumentation.journal_capture(
+                None,
+                vec![crate::metrics::instrumentation::CaptureProjection::report()],
+            ),
         )
     }
 

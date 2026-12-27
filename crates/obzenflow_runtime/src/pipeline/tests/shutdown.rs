@@ -12,6 +12,9 @@ use crate::pipeline::PipelineState as S;
 use crate::stages::common::stage_handle::StageMilestone;
 use crate::supervised_base::ChannelBuilder;
 use obzenflow_core::event::context::StageType;
+use obzenflow_core::event::payloads::supervisor_transition::{
+    SupervisorEventName as V, SupervisorStateName as N,
+};
 use obzenflow_core::event::payloads::system_payload::{
     PipelineCancellationCause, PipelineLifecycleEvent as PipelineFact, PipelineStopAdmission,
     SystemPayload as SystemFact,
@@ -148,6 +151,7 @@ pub async fn application_abort_does_not_turn_owned_child_cancellation_into_failu
             contract_attachments: None,
             ingress_evidence: None,
             source_phases: None,
+            reproduced_transition: Default::default(),
             metrics_journals: None,
             stage_journals: vec![],
             system_journals: vec![journal.clone()],
@@ -688,6 +692,18 @@ pub async fn graceful_stop_racing_source_completion_is_not_a_failure(
         &r.payload,
         SystemFact::PipelineLifecycle(PipelineFact::Failed { .. })
     )));
+    let transitions = recorded_transitions(&rows);
+    let stop = transitions
+        .iter()
+        .position(|(event, _)| *event == V::GracefulStop)
+        .expect("the stop has its fact");
+    assert_eq!(
+        transitions[stop..stop + 2],
+        [
+            (V::GracefulStop, N::Draining),
+            (V::GracefulStopExpired, N::CancellingChildren),
+        ]
+    );
 }
 
 /// A child failure during a graceful stop aborts by the stop's deadline, not
@@ -778,6 +794,7 @@ pub async fn pipeline_recording_ended_records_cancelled(
         matches!(&*states.borrow(), S::Cancelled { reason } if reason == STOP_REASON_RECORDING_ENDED)
     );
     let rows = journal.read_all_unordered().await.unwrap();
+    assert!(recorded_transitions(&rows).contains(&(V::RecordingEnded, N::CancellingChildren)));
     assert!(rows.iter().any(|row| matches!(
         &row.payload,
         SystemFact::PipelineLifecycle(PipelineFact::StopAdmitted {

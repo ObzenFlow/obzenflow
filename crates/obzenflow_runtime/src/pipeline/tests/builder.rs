@@ -219,3 +219,41 @@ pub async fn metrics_preparation_failure_joins_every_supplied_stage(
         assert!(probe.abort_and_join_count.load(Ordering::Relaxed) >= 1);
     }
 }
+
+#[cfg(test)]
+#[tokio::test]
+async fn flow_handle_mode_follows_execution() {
+    use crate::execution::{ReproducedTransition, RuntimeExecution, RuntimeMode};
+    use crate::stages::source::finite::fsm::tests::TestJournal;
+    use obzenflow_core::journal::journal_owner::JournalOwner;
+    for (execution, expected) in [
+        (
+            RuntimeExecution::resume_for_test(obzenflow_core::ReaderGeneration(1)),
+            ReproducedTransition::Skip,
+        ),
+        (
+            RuntimeExecution::new(RuntimeMode::Replay, None),
+            ReproducedTransition::Keep,
+        ),
+    ] {
+        let (topology, source, sink) = source_sink_topology_with_source();
+        let journal = Arc::new(TestJournal::new(JournalOwner::system(SystemId::new())));
+        let flow = crate::pipeline::PipelineBuilder::new(topology, journal, FlowId::new())
+            .with_runtime_execution(execution)
+            .with_sources(vec![Box::new(owned_test_stage(
+                source,
+                CoreStageType::FiniteSource,
+                None,
+            ))])
+            .with_stages(vec![Box::new(owned_test_stage(
+                sink,
+                CoreStageType::Sink,
+                None,
+            ))])
+            .build()
+            .await
+            .unwrap();
+        assert_eq!(flow.reproduced_transition(), expected);
+        drop(crate::__private::lifecycle::guard_execution(&flow));
+    }
+}

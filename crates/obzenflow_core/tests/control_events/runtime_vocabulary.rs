@@ -565,3 +565,202 @@ fn registration_wire_names_preserve_runtime_and_escaped_stage_names() {
         );
     }
 }
+
+#[test]
+fn transition_fact_serializes_literal_names() {
+    use obzenflow_core::event::payloads::supervisor_transition::{
+        SupervisorEventName as Event, SupervisorStateName as State,
+    };
+    for (state, literal) in [
+        (State::Created, "created"),
+        (State::Initializing, "initializing"),
+        (State::Initialized, "initialized"),
+        (State::Starting, "starting"),
+        (State::Running, "running"),
+        (State::Draining, "draining"),
+        (State::ClosingCycle, "closing_cycle"),
+        (State::Finalizing, "finalizing"),
+        (State::Drained, "drained"),
+        (State::Holding, "holding"),
+        (State::Held, "held"),
+        (State::Failing, "failing"),
+        (State::Failed, "failed"),
+        (State::Cancelling, "cancelling"),
+        (State::Cancelled, "cancelled"),
+        (State::Accumulating, "accumulating"),
+        (State::Emitting, "emitting"),
+        (State::EmittingDuringDrain, "emitting_during_drain"),
+        (State::ValidatingTerminal, "validating_terminal"),
+        (State::ForwardingTerminal, "forwarding_terminal"),
+        (State::ProducingFinalOutput, "producing_final_output"),
+        (State::DrainingFinalOutput, "draining_final_output"),
+        (State::Hydrating, "hydrating"),
+        (State::Live, "live"),
+        (State::Enriching, "enriching"),
+        (State::FirstPhase, "first_phase"),
+        (State::LastPhase, "last_phase"),
+        (State::WaitingForGun, "waiting_for_gun"),
+        (State::AcquiringInput, "acquiring_input"),
+        (State::Registering, "registering"),
+        (State::InitializingStages, "initializing_stages"),
+        (State::StartingConsumers, "starting_consumers"),
+        (State::PublishingReady, "publishing_ready"),
+        (State::ReadyForRun, "ready_for_run"),
+        (State::PublishingStart, "publishing_start"),
+        (State::StartingSources, "starting_sources"),
+        (State::PublishingRunning, "publishing_running"),
+        (State::CancellingChildren, "cancelling_children"),
+        (State::FailingChildren, "failing_children"),
+        (State::PublishingTerminal, "publishing_terminal"),
+        (State::FinalizingMetrics, "finalizing_metrics"),
+        (State::PublishingFinalMarker, "publishing_final_marker"),
+        (State::Finished, "finished"),
+        (State::Exporting, "exporting"),
+        (State::DrainingExport, "draining_export"),
+    ] {
+        assert_eq!(serde_json::to_value(state).unwrap(), json!(literal));
+        assert_eq!(
+            serde_json::from_value::<State>(json!(literal)).unwrap(),
+            state
+        );
+    }
+    for (event, literal) in [
+        (Event::Initialize, "initialize"),
+        (Event::InitializationCompleted, "initialization_completed"),
+        (Event::ActivationCompleted, "activation_completed"),
+        (Event::FinalizationCompleted, "finalization_completed"),
+        (Event::TerminationSettled, "termination_settled"),
+        (Event::Ready, "ready"),
+        (Event::ReceivedEof, "received_eof"),
+        (Event::BeginDrain, "begin_drain"),
+        (Event::DrainComplete, "drain_complete"),
+        (Event::CycleDrained, "cycle_drained"),
+        (Event::CycleClosed, "cycle_closed"),
+        (Event::RecordingEnded, "recording_ended"),
+        (Event::HoldSettled, "hold_settled"),
+        (Event::Error, "error"),
+        (Event::DrainInputsCompleted, "drain_inputs_completed"),
+        (Event::TerminalValidated, "terminal_validated"),
+        (Event::TerminalForwarded, "terminal_forwarded"),
+        (Event::FinalOutputsPrepared, "final_outputs_prepared"),
+        (Event::FinalOutputPending, "final_output_pending"),
+        (Event::ReceivedData, "received_data"),
+        (Event::ShouldEmit, "should_emit"),
+        (Event::EmitComplete, "emit_complete"),
+        (Event::WatermarkRead, "watermark_read"),
+        (Event::ReferenceEofRead, "reference_eof_read"),
+        (Event::StreamEofRead, "stream_eof_read"),
+        (Event::DrainStepEnded, "drain_step_ended"),
+        (Event::EofRead, "eof_read"),
+        (Event::InputAcquired, "input_acquired"),
+        (Event::Start, "start"),
+        (Event::Completed, "completed"),
+        (Event::ResumeLiveInput, "resume_live_input"),
+        (Event::Bootstrap, "bootstrap"),
+        (Event::RegistrationCompleted, "registration_completed"),
+        (Event::GracefulStop, "graceful_stop"),
+        (Event::Cancel, "cancel"),
+        (Event::Abort, "abort"),
+        (Event::ChildAcknowledged, "child_acknowledged"),
+        (Event::ChildFailed, "child_failed"),
+        (Event::ChildExited, "child_exited"),
+        (Event::ChildHeld, "child_held"),
+        (Event::ChildCaughtUp, "child_caught_up"),
+        (Event::StagesCrossed, "stages_crossed"),
+        (Event::MetricsReady, "metrics_ready"),
+        (Event::MetricsExited, "metrics_exited"),
+        (Event::ReadyPublished, "ready_published"),
+        (Event::StartPublished, "start_published"),
+        (Event::RunningPublished, "running_published"),
+        (Event::TerminalPublished, "terminal_published"),
+        (Event::GracefulStopExpired, "graceful_stop_expired"),
+        (Event::StageCleanupExpired, "stage_cleanup_expired"),
+        (Event::MetricsExpired, "metrics_expired"),
+        (Event::PhaseSatisfied, "phase_satisfied"),
+        (Event::OperationalFailure, "operational_failure"),
+        (Event::ObservationEnded, "observation_ended"),
+        (Event::StartRunning, "start_running"),
+        (Event::ExportMetrics, "export_metrics"),
+        (Event::ExportCompleted, "export_completed"),
+        (Event::StartDraining, "start_draining"),
+        (Event::FlowTerminal, "flow_terminal"),
+    ] {
+        assert_eq!(serde_json::to_value(event).unwrap(), json!(literal));
+        assert_eq!(
+            serde_json::from_value::<Event>(json!(literal)).unwrap(),
+            event
+        );
+    }
+}
+
+fn stage_transition() -> ChainEvent {
+    let stage = StageId::new();
+    let payload: ExecutionPayload = serde_json::from_value(json!({
+        "execution_type": "supervisor_transition",
+        "from_state": "running",
+        "event": "received_eof",
+        "to_state": "draining",
+    }))
+    .unwrap();
+    ChainEventFactory::execution_event(stage.into(), payload)
+        .with_flow_context(FlowContext::new("orders.v2", stage))
+}
+
+#[test]
+fn transition_fact_from_stage_matches_literal() {
+    use obzenflow_core::event::payloads::supervisor_transition::{
+        SupervisorEventName, SupervisorStateName, SupervisorTransitionFact,
+    };
+    let event = stage_transition();
+    assert!(matches!(
+        event.payload,
+        obzenflow_core::event::ChainPayload::Execution(ExecutionPayload::SupervisorTransition(
+            SupervisorTransitionFact {
+                from_state: SupervisorStateName::Running,
+                event: SupervisorEventName::ReceivedEof,
+                to_state: SupervisorStateName::Draining,
+            }
+        ))
+    ));
+    assert_chain(
+        event,
+        "supervisor.stage.orders%2Ev2.transitioned",
+        "execution",
+    );
+}
+
+#[test]
+fn runtime_transition_kind_selects_author() {
+    for (kind, author) in [
+        ("pipeline", Some("pipeline_supervisor")),
+        ("metrics_aggregator", Some("metrics_aggregator")),
+        ("transform", None),
+    ] {
+        let payload: SystemPayload = serde_json::from_value(json!({
+            "system_event_type": "supervisor_transition",
+            "kind": kind,
+            "from_state": "running",
+            "event": "start_draining",
+            "to_state": "draining",
+        }))
+        .unwrap();
+        let event = SystemEvent::new(SystemId::new().into(), payload);
+        let Some(author) = author else {
+            assert!(serde_json::to_value(event).is_err(), "{kind}");
+            continue;
+        };
+        assert_eq!(
+            event.event_type(),
+            format!("supervisor.runtime.{author}.transitioned")
+        );
+        serde_json::from_value::<SystemEvent>(serde_json::to_value(event).unwrap()).unwrap();
+    }
+}
+
+#[test]
+fn transition_mismatched_event_type_refused() {
+    let mut encoded = serde_json::to_value(stage_transition()).unwrap();
+    encoded["envelope"]["provenance"]["event"]["event_type"] =
+        json!("supervisor.stage.orders%2Ev2.draining_entered");
+    assert!(serde_json::from_value::<ChainEvent>(encoded).is_err());
+}

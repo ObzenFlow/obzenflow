@@ -249,7 +249,7 @@ mod tests {
     /// admission awaits its permit instead of blocking the worker thread.
     /// On a current-thread runtime a blocking wait would starve the side
     /// task until admission finished; an awaited wait lets it run first.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn effect_policy_admit_awaits_permit_without_blocking_the_runtime() {
         use crate::middleware::{EffectPolicy, PolicyAdmission};
 

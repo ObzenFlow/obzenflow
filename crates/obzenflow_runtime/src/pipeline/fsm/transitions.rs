@@ -21,6 +21,7 @@ use crate::stages::common::stage_lifecycle::{LifecycleExit, StageSnapshot};
 use crate::supervised_base::handler_supervised::SupervisorAction as H;
 use crate::supervised_base::publication;
 use futures::future::BoxFuture;
+use obzenflow_core::event::payloads::supervisor_transition::SupervisorTransitionFact;
 use obzenflow_core::event::types::{DurationMs, ViolationCause};
 use obzenflow_core::event::{
     PipelineCancellationCause, PipelineStopAdmission, SystemEvent, SystemEventFactory,
@@ -42,6 +43,13 @@ fn decided<'a>(transition: Change) -> Decision<'a> {
 }
 fn factory(ctx: &C) -> SystemEventFactory {
     SystemEventFactory::new(ctx.system_id)
+}
+fn record(from: &S, event: &E, to: &S) -> A {
+    A::RecordTransition(SupervisorTransitionFact {
+        from_state: from.into(),
+        event: event.into(),
+        to_state: to.into(),
+    })
 }
 fn publish(event: SystemEvent, step: PublicationStep) -> A {
     A::Publish {
@@ -182,17 +190,22 @@ pub(super) fn unhandled<'a>(
     })
 }
 
-pub(super) fn bootstrap<'a>(_: &'a S, _: &'a E, _: &'a mut C) -> Decision<'a> {
-    decided(change(
-        S::Registering,
-        vec![A::ObserveChildren, A::Register],
-    ))
+pub(super) fn bootstrap<'a>(state: &'a S, event: &'a E, _: &'a mut C) -> Decision<'a> {
+    let next_state = S::Registering;
+    let actions = vec![
+        A::ObserveChildren,
+        A::Register,
+        record(state, event, &next_state),
+    ];
+    decided(change(next_state, actions))
 }
-pub(super) fn registered<'a>(_: &'a S, _: &'a E, ctx: &'a mut C) -> Decision<'a> {
+pub(super) fn registered<'a>(state: &'a S, event: &'a E, ctx: &'a mut C) -> Decision<'a> {
     if ctx.topology.num_stages() == 0
         || ctx.stage_supervisors.len() + ctx.source_supervisors.len() != ctx.topology.num_stages()
     {
         return decided(fail_children(
+            state,
+            event,
             ctx,
             "Stage count mismatch between supervisors and topology".into(),
             None,
@@ -200,69 +213,83 @@ pub(super) fn registered<'a>(_: &'a S, _: &'a E, ctx: &'a mut C) -> Decision<'a>
     }
     if ctx.stage_supervisors.is_empty() {
         return decided(fail_children(
+            state,
+            event,
             ctx,
             "source-only topologies are unsupported".into(),
             None,
         ));
     }
-    decided(change(S::InitializingStages, vec![A::InitialiseStages]))
+    let next_state = S::InitializingStages;
+    let actions = vec![record(state, event, &next_state), A::InitialiseStages];
+    decided(change(next_state, actions))
 }
 pub(super) fn initialized<'a>(state: &'a S, event: &'a E, ctx: &'a mut C) -> Decision<'a> {
     Box::pin(async move {
         require_phase(state, event, ctx)?;
-        Ok(change(S::StartingConsumers, vec![A::StartConsumers]))
+        let next_state = S::StartingConsumers;
+        let actions = vec![record(state, event, &next_state), A::StartConsumers];
+        Ok(change(next_state, actions))
     })
 }
 pub(super) fn consumers_started<'a>(state: &'a S, event: &'a E, ctx: &'a mut C) -> Decision<'a> {
     Box::pin(async move {
         require_phase(state, event, ctx)?;
-        Ok(change(
-            S::PublishingReady,
-            vec![publish(
+        let next_state = S::PublishingReady;
+        let actions = vec![
+            record(state, event, &next_state),
+            publish(
                 factory(ctx).pipeline_ready_for_run(Some(ctx.topology.num_stages())),
                 PublicationStep::Ready,
-            )],
-        ))
+            ),
+        ];
+        Ok(change(next_state, actions))
     })
 }
-pub(super) fn ready_published<'a>(_: &'a S, _: &'a E, _: &'a mut C) -> Decision<'a> {
-    decided(change(S::ReadyForRun, vec![]))
+pub(super) fn ready_published<'a>(state: &'a S, event: &'a E, _: &'a mut C) -> Decision<'a> {
+    let next_state = S::ReadyForRun;
+    let actions = vec![record(state, event, &next_state)];
+    decided(change(next_state, actions))
 }
-pub(super) fn start<'a>(_: &'a S, _: &'a E, ctx: &'a mut C) -> Decision<'a> {
+pub(super) fn start<'a>(state: &'a S, event: &'a E, ctx: &'a mut C) -> Decision<'a> {
     ctx.run_clock.start_at(std::time::Instant::now());
-    decided(change(
-        S::PublishingStart,
-        vec![publish(
-            factory(ctx).pipeline_starting(),
-            PublicationStep::Start,
-        )],
-    ))
+    let next_state = S::PublishingStart;
+    let actions = vec![
+        record(state, event, &next_state),
+        publish(factory(ctx).pipeline_starting(), PublicationStep::Start),
+    ];
+    decided(change(next_state, actions))
 }
-pub(super) fn start_published<'a>(_: &'a S, _: &'a E, _: &'a mut C) -> Decision<'a> {
-    decided(change(S::StartingSources, vec![A::StartSources]))
+pub(super) fn start_published<'a>(state: &'a S, event: &'a E, _: &'a mut C) -> Decision<'a> {
+    let next_state = S::StartingSources;
+    let actions = vec![record(state, event, &next_state), A::StartSources];
+    decided(change(next_state, actions))
 }
 pub(super) fn sources_started<'a>(state: &'a S, event: &'a E, ctx: &'a mut C) -> Decision<'a> {
     Box::pin(async move {
         require_phase(state, event, ctx)?;
-        Ok(change(
-            S::PublishingRunning,
-            vec![publish(
-                factory(ctx).pipeline_running(),
-                PublicationStep::Running,
-            )],
-        ))
+        let next_state = S::PublishingRunning;
+        let actions = vec![
+            record(state, event, &next_state),
+            publish(factory(ctx).pipeline_running(), PublicationStep::Running),
+        ];
+        Ok(change(next_state, actions))
     })
 }
-pub(super) fn running_published<'a>(_: &'a S, _: &'a E, ctx: &'a mut C) -> Decision<'a> {
+pub(super) fn running_published<'a>(state: &'a S, event: &'a E, ctx: &'a mut C) -> Decision<'a> {
+    let next_state = S::Running;
+    let mut actions = vec![record(state, event, &next_state)];
     // Sources may have crossed before the run was published as running.
-    let mut actions = reconstruction_progress(&S::Running, ctx);
-    actions.extend(catch_up_progress(&S::Running, ctx));
-    decided(change(S::Running, actions))
+    actions.extend(reconstruction_progress(&next_state, ctx));
+    actions.extend(catch_up_progress(&next_state, ctx));
+    decided(change(next_state, actions))
 }
 pub(super) fn sources_completed<'a>(state: &'a S, event: &'a E, ctx: &'a mut C) -> Decision<'a> {
     Box::pin(async move {
         require_phase(state, event, ctx)?;
-        Ok(change(S::Draining, vec![]))
+        let next_state = S::Draining;
+        let actions = vec![record(state, event, &next_state)];
+        Ok(change(next_state, actions))
     })
 }
 
@@ -295,7 +322,13 @@ pub(super) fn metrics_ready<'a>(state: &'a S, event: &'a E, ctx: &'a mut C) -> D
     })
 }
 
-fn fail_children(ctx: &mut C, message: String, violation: Option<ViolationCause>) -> Change {
+fn fail_children(
+    state: &S,
+    event: &E,
+    ctx: &mut C,
+    message: String,
+    violation: Option<ViolationCause>,
+) -> Change {
     ctx.termination.fail(message, violation);
     let cause = ctx
         .termination
@@ -311,7 +344,9 @@ fn fail_children(ctx: &mut C, message: String, violation: Option<ViolationCause>
         _ => cleanup,
     };
     ctx.cleanup_deadline = Some(ctx.cleanup_deadline.map_or(bound, |at| at.min(bound)));
-    change(S::FailingChildren { cause }, vec![A::CancelChildren])
+    let next_state = S::FailingChildren { cause };
+    let actions = vec![record(state, event, &next_state), A::CancelChildren];
+    change(next_state, actions)
 }
 pub(super) fn failure<'a>(state: &'a S, event: &'a E, ctx: &'a mut C) -> Decision<'a> {
     Box::pin(async move {
@@ -342,7 +377,7 @@ pub(super) fn failure<'a>(state: &'a S, event: &'a E, ctx: &'a mut C) -> Decisio
         if matches!(state, S::FailingChildren { .. }) {
             return Ok(change(state.clone(), vec![]));
         }
-        Ok(fail_children(ctx, message, violation))
+        Ok(fail_children(state, event, ctx, message, violation))
     })
 }
 pub(super) fn child_exited<'a>(state: &'a S, event: &'a E, ctx: &'a mut C) -> Decision<'a> {
@@ -369,6 +404,8 @@ pub(super) fn child_exited<'a>(state: &'a S, event: &'a E, ctx: &'a mut C) -> De
             _ if matches!(state, S::FailingChildren { .. }) => {}
             LifecycleExit::Failed(failure) => {
                 return Ok(fail_children(
+                    state,
+                    event,
                     ctx,
                     format!("Stage {} terminated: {}", exit.stage_id, failure.cause),
                     failure
@@ -379,6 +416,8 @@ pub(super) fn child_exited<'a>(state: &'a S, event: &'a E, ctx: &'a mut C) -> De
             }
             _ => {
                 return Ok(fail_children(
+                    state,
+                    event,
                     ctx,
                     format!("Stage {} terminated: {:?}", exit.stage_id, exit.outcome),
                     None,
@@ -424,11 +463,23 @@ pub(super) fn stop<'a>(state: &'a S, event: &'a E, ctx: &'a mut C) -> Decision<'
                 },
             },
         };
-        let mut actions = vec![if cancel {
+        let (next_state, kept) = if cancel {
+            (
+                S::CancellingChildren,
+                matches!(state, S::CancellingChildren),
+            )
+        } else {
+            (S::Draining, matches!(state, S::Draining))
+        };
+        let mut actions = Vec::new();
+        if !kept {
+            actions.push(record(state, event, &next_state));
+        }
+        actions.push(if cancel {
             A::CancelChildren
         } else {
             A::StopSources
-        }];
+        });
         actions.push(publish(
             factory(ctx).pipeline_stop_admitted(admission),
             PublicationStep::Stop,
@@ -443,14 +494,7 @@ pub(super) fn stop<'a>(state: &'a S, event: &'a E, ctx: &'a mut C) -> Decision<'
                     },
             );
         }
-        Ok(change(
-            if cancel {
-                S::CancellingChildren
-            } else {
-                S::Draining
-            },
-            actions,
-        ))
+        Ok(change(next_state, actions))
     })
 }
 pub(super) fn expire_children<'a>(state: &'a S, _: &'a E, ctx: &'a mut C) -> Decision<'a> {
@@ -484,10 +528,14 @@ pub(super) fn children_settled<'a>(state: &'a S, event: &'a E, ctx: &'a mut C) -
         require_phase(state, event, ctx)?;
         ctx.cleanup_deadline = None;
         if ctx.resources.publications.first_failure().is_some() {
-            return Ok(change(
-                S::FinalizingMetrics,
-                vec![A::FinishChildren, A::FinalizeMetrics, A::CancelMetrics],
-            ));
+            let next_state = S::FinalizingMetrics;
+            let actions = vec![
+                record(state, event, &next_state),
+                A::FinishChildren,
+                A::FinalizeMetrics,
+                A::CancelMetrics,
+            ];
+            return Ok(change(next_state, actions));
         }
         let outcome = selected_outcome(ctx);
         let finished = std::time::Instant::now();
@@ -499,7 +547,7 @@ pub(super) fn children_settled<'a>(state: &'a S, event: &'a E, ctx: &'a mut C) -
                 .unwrap_or(0),
         );
         let metrics = compute_flow_lifecycle_metrics(ctx);
-        let event = match &outcome {
+        let terminal = match &outcome {
             ExecutionOutcome::Completed => factory(ctx).pipeline_completed(duration, metrics),
             ExecutionOutcome::Cancelled { reason } => {
                 factory(ctx).pipeline_cancelled(reason.clone(), duration, Some(metrics), None)
@@ -512,20 +560,22 @@ pub(super) fn children_settled<'a>(state: &'a S, event: &'a E, ctx: &'a mut C) -
             ),
             ExecutionOutcome::NotStarted => factory(ctx).pipeline_not_started(),
         };
-        Ok(change(
-            S::PublishingTerminal,
-            vec![
-                A::FinishChildren,
-                A::PublishTerminal {
-                    event: Box::new(event),
-                    outcome,
-                },
-            ],
-        ))
+        let next_state = S::PublishingTerminal;
+        let actions = vec![
+            record(state, event, &next_state),
+            A::FinishChildren,
+            A::PublishTerminal {
+                event: Box::new(terminal),
+                outcome,
+            },
+        ];
+        Ok(change(next_state, actions))
     })
 }
-pub(super) fn terminal_published<'a>(_: &'a S, _: &'a E, _: &'a mut C) -> Decision<'a> {
-    decided(change(S::FinalizingMetrics, vec![A::FinalizeMetrics]))
+pub(super) fn terminal_published<'a>(state: &'a S, event: &'a E, _: &'a mut C) -> Decision<'a> {
+    let next_state = S::FinalizingMetrics;
+    let actions = vec![record(state, event, &next_state), A::FinalizeMetrics];
+    decided(change(next_state, actions))
 }
 pub(super) fn late_failure<'a>(state: &'a S, event: &'a E, ctx: &'a mut C) -> Decision<'a> {
     let message = match event {
@@ -545,10 +595,15 @@ pub(super) fn late_failure<'a>(state: &'a S, event: &'a E, ctx: &'a mut C) -> De
     };
     ctx.termination.fail(message, violation);
     decided(match state {
-        S::PublishingTerminal => change(
-            S::FinalizingMetrics,
-            vec![A::FinalizeMetrics, A::CancelMetrics],
-        ),
+        S::PublishingTerminal => {
+            let next_state = S::FinalizingMetrics;
+            let actions = vec![
+                record(state, event, &next_state),
+                A::FinalizeMetrics,
+                A::CancelMetrics,
+            ];
+            change(next_state, actions)
+        }
         S::FinalizingMetrics => change(state.clone(), vec![A::CancelMetrics]),
         _ => change(state.clone(), vec![]),
     })
@@ -579,10 +634,13 @@ pub(super) fn metrics_settled<'a>(state: &'a S, event: &'a E, ctx: &'a mut C) ->
     Box::pin(async move {
         require_phase(state, event, ctx)?;
         ctx.metrics_deadline = None;
-        Ok(change(
-            S::PublishingFinalMarker,
-            vec![A::Host(H::CloseMailbox), A::PublishFinalMarker],
-        ))
+        let next_state = S::PublishingFinalMarker;
+        let actions = vec![
+            record(state, event, &next_state),
+            A::Host(H::CloseMailbox),
+            A::PublishFinalMarker,
+        ];
+        Ok(change(next_state, actions))
     })
 }
 pub(super) fn expire_metrics<'a>(state: &'a S, _: &'a E, ctx: &'a mut C) -> Decision<'a> {

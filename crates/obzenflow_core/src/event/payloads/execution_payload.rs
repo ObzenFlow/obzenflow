@@ -74,6 +74,7 @@ pub enum ExecutionPayload {
         advertised_writer_seq: Option<crate::event::types::SeqNo>,
     },
     StageLifecycle(StageLifecycleFact),
+    SupervisorTransition(super::supervisor_transition::SupervisorTransitionFact),
     #[serde(rename = "resilience_occurrence")]
     CircuitBreaker(CircuitBreakerFact),
     Recovery(RecoveryFact),
@@ -606,6 +607,7 @@ impl ExecutionPayload {
     }
 
     pub fn event_type(&self, stage_name: &str) -> std::borrow::Cow<'static, str> {
+        use super::supervisor_descriptor::{supervisor_event_type, SupervisionMode};
         let name = match self {
             Self::ReplayLifecycle(event) => event.event_type(),
             Self::SupervisorRegistered { descriptor } => {
@@ -621,6 +623,14 @@ impl ExecutionPayload {
             }
             Self::ContractResult { status, .. } => status.event_type(),
             Self::StageLifecycle(fact) => return fact.event_type(stage_name).into(),
+            Self::SupervisorTransition(_) => {
+                return supervisor_event_type(
+                    stage_name,
+                    SupervisionMode::HandlerSupervised,
+                    vocabulary::supervisor::TRANSITIONED,
+                )
+                .into()
+            }
             Self::CircuitBreaker(fact) => fact.event_type(),
             Self::Recovery(fact) => fact.event_type(),
             Self::RateLimiter(fact) => fact.event_type(),
@@ -662,6 +672,7 @@ impl ExecutionPayload {
             | Self::ContractStatus { .. }
             | Self::ContractResult { .. }
             | Self::StageLifecycle(_)
+            | Self::SupervisorTransition(_)
             | Self::CircuitBreaker(_)
             | Self::Recovery(_)
             | Self::RateLimiter(_)

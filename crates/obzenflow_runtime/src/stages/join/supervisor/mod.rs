@@ -77,13 +77,16 @@ impl<H: UnifiedJoinHandler + Clone + Debug + Send + Sync + 'static> Supervisor
             initial: initial_state;
 
             state JoinState::Created {
-                on JoinEvent::Initialize => |state, _, _| {
+                on JoinEvent::Initialize => |state, event, _| {
                     Box::pin(async move {
                         let JoinState::Created(plan) = state else { unreachable!() };
+                        let next_state = JoinState::Initializing(*plan);
+                        let record = JoinAction::Host(SupervisorAction::record(state, event, &next_state));
                         Ok(Transition {
-                            next_state: JoinState::Initializing(*plan),
+                            next_state,
                             actions: vec![
                                 JoinAction::Host(SupervisorAction::Register),
+                                record,
                                 JoinAction::AllocateResources,
                                 JoinAction::Host(SupervisorAction::Emit(
                                     JoinEvent::InitializationCompleted,
@@ -93,40 +96,45 @@ impl<H: UnifiedJoinHandler + Clone + Debug + Send + Sync + 'static> Supervisor
                     })
                 };
 
-                on JoinEvent::Error => |_, event, ctx| {
+                on JoinEvent::Error => |state, event, ctx| {
                     Box::pin(async move {
                         let JoinEvent::Error(cause) = event else { unreachable!() };
-                        Ok(ctx.fail(cause.clone()))
+                        Ok(ctx.fail(state, event, cause.clone()))
                     })
                 };
             }
 
             state JoinState::Initializing {
-                on JoinEvent::InitializationCompleted => |state, _, _| {
+                on JoinEvent::InitializationCompleted => |state, event, _| {
                     Box::pin(async move {
                         let JoinState::Initializing(plan) = state else { unreachable!() };
+                        let next_state = JoinState::Initialized(*plan);
+                        let record = JoinAction::Host(SupervisorAction::record(state, event, &next_state));
                         Ok(Transition {
-                            next_state: JoinState::Initialized(*plan),
-                            actions: Vec::new(),
+                            next_state,
+                            actions: vec![record],
                         })
                     })
                 };
 
-                on JoinEvent::Error => |_, event, ctx| {
+                on JoinEvent::Error => |state, event, ctx| {
                     Box::pin(async move {
                         let JoinEvent::Error(cause) = event else { unreachable!() };
-                        Ok(ctx.fail_uncounted(cause.clone()))
+                        Ok(ctx.fail_uncounted(state, event, cause.clone()))
                     })
                 };
             }
 
             state JoinState::Initialized {
-                on JoinEvent::Ready => |state, _, _| {
+                on JoinEvent::Ready => |state, event, _| {
                     Box::pin(async move {
                         let JoinState::Initialized(plan) = state else { unreachable!() };
+                        let next_state = JoinState::Starting(*plan);
+                        let record = JoinAction::Host(SupervisorAction::record(state, event, &next_state));
                         Ok(Transition {
-                            next_state: JoinState::Starting(*plan),
+                            next_state,
                             actions: vec![
+                                record,
                                 JoinAction::PublishRunning,
                                 JoinAction::Host(SupervisorAction::Emit(
                                     JoinEvent::ActivationCompleted,
@@ -136,16 +144,16 @@ impl<H: UnifiedJoinHandler + Clone + Debug + Send + Sync + 'static> Supervisor
                     })
                 };
 
-                on JoinEvent::Error => |_, event, ctx| {
+                on JoinEvent::Error => |state, event, ctx| {
                     Box::pin(async move {
                         let JoinEvent::Error(cause) = event else { unreachable!() };
-                        Ok(ctx.fail(cause.clone()))
+                        Ok(ctx.fail(state, event, cause.clone()))
                     })
                 };
             }
 
             state JoinState::Starting {
-                on JoinEvent::ActivationCompleted => |state, _, _| {
+                on JoinEvent::ActivationCompleted => |state, event, _| {
                     Box::pin(async move {
                         let JoinState::Starting(plan) = state else { unreachable!() };
                         let reading = JoinReading::new(*plan);
@@ -155,17 +163,18 @@ impl<H: UnifiedJoinHandler + Clone + Debug + Send + Sync + 'static> Supervisor
                                 JoinState::Hydrating(JoinHold::new(reading))
                             }
                         };
+                        let record = JoinAction::Host(SupervisorAction::record(state, event, &next_state));
                         Ok(Transition {
                             next_state,
-                            actions: Vec::new(),
+                            actions: vec![record],
                         })
                     })
                 };
 
-                on JoinEvent::Error => |_, event, ctx| {
+                on JoinEvent::Error => |state, event, ctx| {
                     Box::pin(async move {
                         let JoinEvent::Error(cause) = event else { unreachable!() };
-                        Ok(ctx.fail_uncounted(cause.clone()))
+                        Ok(ctx.fail_uncounted(state, event, cause.clone()))
                     })
                 };
             }
@@ -178,7 +187,7 @@ impl<H: UnifiedJoinHandler + Clone + Debug + Send + Sync + 'static> Supervisor
                         let (reading, actions) =
                             match ctx.cross(state, read.generation, read.frontier) {
                                 Ok(crossed) => crossed,
-                                Err(cause) => return Ok(ctx.fail(cause)),
+                                Err(cause) => return Ok(ctx.fail(state, event, cause)),
                             };
                         Ok(Transition {
                             next_state: JoinState::Hydrating(JoinHold {
@@ -197,7 +206,7 @@ impl<H: UnifiedJoinHandler + Clone + Debug + Send + Sync + 'static> Supervisor
                         let (reading, mut actions) =
                             match ctx.cross(state, eof.frontier.highest(), eof.frontier) {
                                 Ok(crossed) => crossed,
-                                Err(cause) => return Ok(ctx.fail(cause)),
+                                Err(cause) => return Ok(ctx.fail(state, event, cause)),
                             };
                         actions.push(JoinAction::ForwardControl(eof.envelope.clone()));
                         let reading = reading.with_worst_of(eof);
@@ -213,11 +222,13 @@ impl<H: UnifiedJoinHandler + Clone + Debug + Send + Sync + 'static> Supervisor
                                 );
                                 actions.push(JoinAction::EmitHydrationHeartbeat);
                                 actions.push(JoinAction::ReleaseInputs);
-                                JoinState::Draining(JoinDrain {
+                                let next_state = JoinState::Draining(JoinDrain {
                                     step: DrainStep::Flush,
                                     worst_eof: reading.worst_eof, worst_cause: reading.worst_cause,
                                     clock: None,
-                                })
+                                });
+                                actions.insert(0, JoinAction::Host(SupervisorAction::record(state, event, &next_state)));
+                                next_state
                             }
                             HoldOutcome::Completed(done) => {
                                 tracing::info!(
@@ -226,7 +237,7 @@ impl<H: UnifiedJoinHandler + Clone + Debug + Send + Sync + 'static> Supervisor
                                     "Join hydration completed on natural EOFs"
                                 );
                                 actions.push(JoinAction::EmitHydrationHeartbeat);
-                                match reading.plan.shape() {
+                                let next_state = match reading.plan.shape() {
                                     PlanShape::Live(reads)
                                     | PlanShape::ThenLive(ThenLivePhases::LiveOnly(reads)) => {
                                         actions.push(JoinAction::RecordPhase(done.live_entered()));
@@ -248,17 +259,19 @@ impl<H: UnifiedJoinHandler + Clone + Debug + Send + Sync + 'static> Supervisor
                                             JoinHold::new(reading),
                                         ))
                                     }
-                                }
+                                };
+                                actions.insert(0, JoinAction::Host(SupervisorAction::record(state, event, &next_state)));
+                                next_state
                             }
                         };
                         Ok(Transition { next_state, actions })
                     })
                 };
 
-                on JoinEvent::Error => |_, event, ctx| {
+                on JoinEvent::Error => |state, event, ctx| {
                     Box::pin(async move {
                         let JoinEvent::Error(cause) = event else { unreachable!() };
-                        Ok(ctx.fail(cause.clone()))
+                        Ok(ctx.fail(state, event, cause.clone()))
                     })
                 };
             }
@@ -271,7 +284,7 @@ impl<H: UnifiedJoinHandler + Clone + Debug + Send + Sync + 'static> Supervisor
                         let (reading, actions) =
                             match ctx.cross(state, read.generation, read.frontier) {
                                 Ok(crossed) => crossed,
-                                Err(cause) => return Ok(ctx.fail(cause)),
+                                Err(cause) => return Ok(ctx.fail(state, event, cause)),
                             };
                         let next_state = match enrichment {
                             JoinEnrichment::Holding(hold) => {
@@ -295,20 +308,22 @@ impl<H: UnifiedJoinHandler + Clone + Debug + Send + Sync + 'static> Supervisor
                         let (reading, mut actions) =
                             match ctx.cross(state, eof.frontier.highest(), eof.frontier) {
                                 Ok(crossed) => crossed,
-                                Err(cause) => return Ok(ctx.fail(cause)),
+                                Err(cause) => return Ok(ctx.fail(state, event, cause)),
                             };
                         actions.push(JoinAction::ForwardControl(eof.envelope.clone()));
                         let reading = reading.with_worst_of(eof);
                         let next_state = match enrichment {
                             JoinEnrichment::ToEnd(_) if eof.ends_reads => {
                                 actions.push(JoinAction::ReleaseInputs);
-                                JoinState::Draining(JoinDrain {
+                                let next_state = JoinState::Draining(JoinDrain {
                                     step: DrainStep::Finalize {
                                         final_eof: eof.envelope.clone(),
                                     },
                                     worst_eof: reading.worst_eof, worst_cause: reading.worst_cause,
                                     clock: eof.clock(),
-                                })
+                                });
+                                actions.insert(0, JoinAction::Host(SupervisorAction::record(state, event, &next_state)));
+                                next_state
                             }
                             JoinEnrichment::ToEnd(_) => {
                                 JoinState::Enriching(JoinEnrichment::ToEnd(reading))
@@ -329,11 +344,13 @@ impl<H: UnifiedJoinHandler + Clone + Debug + Send + Sync + 'static> Supervisor
                                             "Join batch left open; draining without held inputs"
                                         );
                                         actions.push(JoinAction::ReleaseInputs);
-                                        JoinState::Draining(JoinDrain {
+                                        let next_state = JoinState::Draining(JoinDrain {
                                             step: DrainStep::Flush,
                                             worst_eof: reading.worst_eof, worst_cause: reading.worst_cause,
                                             clock: eof.clock(),
-                                        })
+                                        });
+                                        actions.insert(0, JoinAction::Host(SupervisorAction::record(state, event, &next_state)));
+                                        next_state
                                     }
                                     (HoldOutcome::Completed(done), Some(reads)) => {
                                         tracing::info!(
@@ -342,20 +359,24 @@ impl<H: UnifiedJoinHandler + Clone + Debug + Send + Sync + 'static> Supervisor
                                             "Join batch completed on natural EOFs; going live"
                                         );
                                         actions.push(JoinAction::RecordPhase(done.live_entered()));
-                                        JoinState::Live(JoinLive { reading, reads })
+                                        let next_state = JoinState::Live(JoinLive { reading, reads });
+                                        actions.insert(0, JoinAction::Host(SupervisorAction::record(state, event, &next_state)));
+                                        next_state
                                     }
                                     (HoldOutcome::Completed(_), None) if eof.ends_reads => {
                                         actions.push(JoinAction::ReleaseInputs);
-                                        JoinState::Draining(JoinDrain {
+                                        let next_state = JoinState::Draining(JoinDrain {
                                             step: DrainStep::Finalize {
                                                 final_eof: eof.envelope.clone(),
                                             },
                                             worst_eof: reading.worst_eof, worst_cause: reading.worst_cause,
                                             clock: eof.clock(),
-                                        })
+                                        });
+                                        actions.insert(0, JoinAction::Host(SupervisorAction::record(state, event, &next_state)));
+                                        next_state
                                     }
                                     (HoldOutcome::Completed(_), None) => {
-                                        return Ok(ctx.fail(format!(
+                                        return Ok(ctx.fail(state, event, format!(
                                             "join '{}' completed its batch on an EOF that did not end its stream",
                                             ctx.stage_name()
                                         )));
@@ -367,10 +388,10 @@ impl<H: UnifiedJoinHandler + Clone + Debug + Send + Sync + 'static> Supervisor
                     })
                 };
 
-                on JoinEvent::Error => |_, event, ctx| {
+                on JoinEvent::Error => |state, event, ctx| {
                     Box::pin(async move {
                         let JoinEvent::Error(cause) = event else { unreachable!() };
-                        Ok(ctx.fail(cause.clone()))
+                        Ok(ctx.fail(state, event, cause.clone()))
                     })
                 };
             }
@@ -383,7 +404,7 @@ impl<H: UnifiedJoinHandler + Clone + Debug + Send + Sync + 'static> Supervisor
                         let (reading, actions) =
                             match ctx.cross(state, read.generation, read.frontier) {
                                 Ok(crossed) => crossed,
-                                Err(cause) => return Ok(ctx.fail(cause)),
+                                Err(cause) => return Ok(ctx.fail(state, event, cause)),
                             };
                         Ok(Transition {
                             next_state: JoinState::Live(JoinLive { reading, reads: live.reads }),
@@ -399,7 +420,7 @@ impl<H: UnifiedJoinHandler + Clone + Debug + Send + Sync + 'static> Supervisor
                         let (reading, mut actions) =
                             match ctx.cross(state, eof.frontier.highest(), eof.frontier) {
                                 Ok(crossed) => crossed,
-                                Err(cause) => return Ok(ctx.fail(cause)),
+                                Err(cause) => return Ok(ctx.fail(state, event, cause)),
                             };
                         actions.push(JoinAction::ForwardControl(eof.envelope.clone()));
                         Ok(Transition {
@@ -419,19 +440,21 @@ impl<H: UnifiedJoinHandler + Clone + Debug + Send + Sync + 'static> Supervisor
                         let (reading, mut actions) =
                             match ctx.cross(state, eof.frontier.highest(), eof.frontier) {
                                 Ok(crossed) => crossed,
-                                Err(cause) => return Ok(ctx.fail(cause)),
+                                Err(cause) => return Ok(ctx.fail(state, event, cause)),
                             };
                         actions.push(JoinAction::ForwardControl(eof.envelope.clone()));
                         let reading = reading.with_worst_of(eof);
                         let next_state = if eof.ends_reads {
                             actions.push(JoinAction::ReleaseInputs);
-                            JoinState::Draining(JoinDrain {
+                            let next_state = JoinState::Draining(JoinDrain {
                                 step: DrainStep::Finalize {
                                     final_eof: eof.envelope.clone(),
                                 },
                                 worst_eof: reading.worst_eof, worst_cause: reading.worst_cause,
                                 clock: eof.clock(),
-                            })
+                            });
+                            actions.insert(0, JoinAction::Host(SupervisorAction::record(state, event, &next_state)));
+                            next_state
                         } else {
                             JoinState::Live(JoinLive { reading, reads: live.reads })
                         };
@@ -439,22 +462,22 @@ impl<H: UnifiedJoinHandler + Clone + Debug + Send + Sync + 'static> Supervisor
                     })
                 };
 
-                on JoinEvent::Error => |_, event, ctx| {
+                on JoinEvent::Error => |state, event, ctx| {
                     Box::pin(async move {
                         let JoinEvent::Error(cause) = event else { unreachable!() };
-                        Ok(ctx.fail(cause.clone()))
+                        Ok(ctx.fail(state, event, cause.clone()))
                     })
                 };
             }
 
             state JoinState::Draining {
-                on JoinEvent::DrainStepEnded => |state, _, ctx| {
+                on JoinEvent::DrainStepEnded => |state, event, ctx| {
                     Box::pin(async move {
                         let JoinState::Draining(drain) = state else { unreachable!() };
                         let step = match &drain.step {
                             DrainStep::Finalize { .. } => DrainStep::Flush,
                             DrainStep::Flush => {
-                                return Ok(ctx.fail(format!(
+                                return Ok(ctx.fail(state, event, format!(
                                     "join '{}' reported a drain step after its flush",
                                     ctx.stage_name()
                                 )));
@@ -467,18 +490,21 @@ impl<H: UnifiedJoinHandler + Clone + Debug + Send + Sync + 'static> Supervisor
                     })
                 };
 
-                on JoinEvent::DrainComplete => |state, _, ctx| {
+                on JoinEvent::DrainComplete => |state, event, ctx| {
                     Box::pin(async move {
                         let JoinState::Draining(drain) = state else { unreachable!() };
                         if drain.step != DrainStep::Flush {
-                            return Ok(ctx.fail(format!(
+                            return Ok(ctx.fail(state, event, format!(
                                 "join '{}' completed its drain before its flush",
                                 ctx.stage_name()
                             )));
                         }
+                        let next_state = JoinState::Finalizing;
+                        let record = JoinAction::Host(SupervisorAction::record(state, event, &next_state));
                         Ok(Transition {
-                            next_state: JoinState::Finalizing,
+                            next_state,
                             actions: vec![
+                                record,
                                 JoinAction::AuthorEof {
                                     kind: drain.worst_eof.unwrap_or(EofKind::Natural),
                                     cause: drain.worst_cause.unwrap_or_default(),
@@ -496,10 +522,10 @@ impl<H: UnifiedJoinHandler + Clone + Debug + Send + Sync + 'static> Supervisor
                     })
                 };
 
-                on JoinEvent::Error => |_, event, ctx| {
+                on JoinEvent::Error => |state, event, ctx| {
                     Box::pin(async move {
                         let JoinEvent::Error(cause) = event else { unreachable!() };
-                        Ok(ctx.fail(cause.clone()))
+                        Ok(ctx.fail(state, event, cause.clone()))
                     })
                 };
             }
@@ -514,10 +540,10 @@ impl<H: UnifiedJoinHandler + Clone + Debug + Send + Sync + 'static> Supervisor
                     })
                 };
 
-                on JoinEvent::Error => |_, event, ctx| {
+                on JoinEvent::Error => |state, event, ctx| {
                     Box::pin(async move {
                         let JoinEvent::Error(cause) = event else { unreachable!() };
-                        Ok(ctx.fail_uncounted(cause.clone()))
+                        Ok(ctx.fail_uncounted(state, event, cause.clone()))
                     })
                 };
             }
@@ -543,7 +569,7 @@ impl<H: UnifiedJoinHandler + Clone + Debug + Send + Sync + 'static> Supervisor
                                 next_state: state.clone(),
                                 actions: Vec::new(),
                             },
-                            _ => ctx.fail_uncounted(cause.clone()),
+                            _ => ctx.fail_uncounted(state, event, cause.clone()),
                         })
                     })
                 };
@@ -619,6 +645,36 @@ impl<H: UnifiedJoinHandler + Clone + Debug + Send + Sync + 'static> Supervisor
                 StageType::Join,
             ),
             descriptor,
+        )
+    }
+
+    fn transition_record(
+        &self,
+        context: &Self::Context,
+        transition: obzenflow_core::event::payloads::supervisor_transition::SupervisorTransitionFact,
+    ) -> base::TransitionRecord {
+        let Some(resources) = context.resources.as_ref() else {
+            return Box::pin(async {
+                Err(std::io::Error::other(
+                    "transition record resources belong to a pending operation",
+                )
+                .into())
+            });
+        };
+        base::record_stage_transition(
+            resources.data_journal.clone(),
+            make_flow_context(
+                &resources.flow_name,
+                &resources.flow_id.to_string(),
+                &resources.stage_name,
+                resources.stage_id,
+                StageType::Join,
+            ),
+            transition,
+            context.instrumentation.journal_capture(
+                None,
+                vec![crate::metrics::instrumentation::CaptureProjection::report()],
+            ),
         )
     }
 

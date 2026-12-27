@@ -107,6 +107,7 @@ impl ChainEventFactory {
             cycle_scc_id: None,
             runtime: None,
             effect_provenance: None,
+            recovery_unit: None,
             composite_activations: Vec::new(),
         };
         ChainEvent {

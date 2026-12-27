@@ -111,7 +111,7 @@ pub(super) async fn dispatch_hydrating<
                     .transpose()?;
 
                     if let (Some(heartbeat), Some(upstream)) = (&ctx.heartbeat, upstream_stage) {
-                        heartbeat.state.record_data_read(upstream, event_id);
+                        heartbeat.state.record_data_read(upstream);
                     }
                     let heartbeat_state = ctx.heartbeat.as_ref().map(|h| h.state.clone());
                     common::observe_join_input(ctx, scope, delivery_snapshot.as_ref(), None)

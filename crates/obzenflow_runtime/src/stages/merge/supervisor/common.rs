@@ -17,6 +17,7 @@ use obzenflow_core::metrics::WorkStatus;
 use super::BoxError;
 use crate::messaging::{DeliveredRecord, PollResult, UpstreamSubscription};
 use crate::metrics::instrumentation::HeldInput;
+use crate::stages::common::heartbeat::note_merge_wait;
 use crate::stages::common::supervision::backpressure_drain::{
     drain_one_pending, DrainOutcome, DrainRequest, PendingOutput,
 };
@@ -60,7 +61,6 @@ pub(super) async fn flush_pending_outputs(ctx: &mut MergeResources) -> Result<Fl
             pending_parent: Some(&row.parent),
             instrumentation: &ctx.instrumentation,
             backpressure_writer: &ctx.backpressure_writer,
-            backpressure_pulse: &mut ctx.backpressure_pulse,
             backpressure_stall: &mut ctx.backpressure_stall,
             output_contract: Some(&ctx.output_contract),
             pending_outputs: &mut row.outputs,
@@ -121,7 +121,7 @@ fn queue_row(
     );
     let event_id = *envelope.id();
     if let (Some(heartbeat), Some(upstream)) = (&ctx.heartbeat, upstream) {
-        heartbeat.state.record_data_read(upstream, event_id);
+        heartbeat.state.record_data_read(upstream);
         heartbeat.state.record_last_consumed(event_id);
     }
     let output = merged_output(ctx, envelope.view())?;
@@ -182,6 +182,7 @@ pub(super) async fn dispatch_reading(
     let poll = subscription
         .poll_next_with_state(state.variant_name(), Some(&mut contract_state[..]))
         .await;
+    note_merge_wait(ctx.heartbeat.as_ref(), subscription.held_record_wait());
     match poll {
         PollResult::Event(envelope) => {
             let upstream = subscription

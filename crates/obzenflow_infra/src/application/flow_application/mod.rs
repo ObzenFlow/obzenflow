@@ -1485,22 +1485,49 @@ impl FlowApplication {
                         .liveness_metrics
                         .stage_activity_seconds
                         .insert(*stage_id, stage.activity_seconds);
+                    snapshot
+                        .liveness_metrics
+                        .stage_liveness_state
+                        .insert(*stage_id, stage.liveness_state);
+                    snapshot
+                        .liveness_metrics
+                        .stage_heartbeats
+                        .insert(*stage_id, stage.heartbeat_seq.0);
 
                     for edge in &stage.edges {
                         snapshot
                             .liveness_metrics
                             .edge_idle_seconds
                             .insert((edge.upstream, edge.reader), edge.idle_ms.0 as f64 / 1000.0);
+                        snapshot
+                            .liveness_metrics
+                            .edge_liveness_state
+                            .insert((edge.upstream, edge.reader), edge.state);
+                    }
+                    for ((unit, activity), open) in &stage.unit_activity {
+                        snapshot
+                            .liveness_metrics
+                            .unit_activity
+                            .entry((unit.clone(), *activity))
+                            .or_default()
+                            .insert(*stage_id, *open);
                     }
                 }
             });
             liveness_snapshots.with_finished(|finished| {
-                for (stage_id, seconds) in finished {
+                for (stage_id, heartbeat) in finished {
                     snapshot
                         .liveness_metrics
                         .stage_activity_seconds
                         .entry(*stage_id)
-                        .or_insert(*seconds);
+                        .or_insert(heartbeat.activity_seconds);
+                    if let Some(heartbeat_seq) = heartbeat.heartbeat_seq {
+                        snapshot
+                            .liveness_metrics
+                            .stage_heartbeats
+                            .entry(*stage_id)
+                            .or_insert(heartbeat_seq.0);
+                    }
                 }
             });
         }

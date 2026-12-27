@@ -8,6 +8,7 @@
 //! `"circuit_breaker.should_retry"`.
 
 use obzenflow_core::MiddlewareContextKey;
+use obzenflow_runtime::effects::UnitActivityGuard;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
@@ -46,6 +47,7 @@ impl MiddlewareContextKey for CircuitBreakerProbeGeneration {
 pub(crate) struct CircuitBreakerProbeSlotGuard {
     probe_in_flight: Arc<AtomicU32>,
     changes: Arc<tokio::sync::Notify>,
+    probe: Option<UnitActivityGuard>,
     released: bool,
 }
 
@@ -54,8 +56,14 @@ impl CircuitBreakerProbeSlotGuard {
         Self {
             probe_in_flight,
             changes,
+            probe: None,
             released: false,
         }
+    }
+
+    pub(crate) fn with_probe(mut self, probe: Option<UnitActivityGuard>) -> Self {
+        self.probe = probe;
+        self
     }
 
     fn release_once(&mut self) {

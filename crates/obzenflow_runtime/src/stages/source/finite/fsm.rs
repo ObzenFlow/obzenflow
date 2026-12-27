@@ -12,6 +12,9 @@ use crate::stages::common::heartbeat::HeartbeatHandle;
 use crate::stages::common::stage_handle::{
     FORCE_SHUTDOWN_MESSAGE, STOP_REASON_TIMEOUT, STOP_REASON_USER_STOP,
 };
+use obzenflow_core::event::payloads::supervisor_transition::{
+    SupervisorEventName, SupervisorStateName,
+};
 
 use crate::stages::observer::StageLifecyclePhase;
 use obzenflow_core::event::context::StageType;
@@ -31,7 +34,6 @@ use std::sync::Arc;
 use crate::backpressure::BackpressureWriter;
 use crate::feed_plan::OutcomeContract;
 use crate::metrics::instrumentation::StageInstrumentation;
-use crate::stages::common::backpressure_activity_pulse::BackpressureActivityPulse;
 use crate::stages::observer::dispatch::run_stage_lifecycle_observers;
 use crate::stages::source::strategies::{CompletionCauseSlot, CompletionContext, CompletionGate};
 
@@ -224,6 +226,47 @@ pub enum FiniteSourceEvent<H> {
     _Phantom(PhantomData<H>),
 }
 
+impl<H> From<&FiniteSourceState<H>> for SupervisorStateName {
+    fn from(state: &FiniteSourceState<H>) -> Self {
+        match state {
+            FiniteSourceState::Created => Self::Created,
+            FiniteSourceState::Initializing => Self::Initializing,
+            FiniteSourceState::Starting => Self::Starting,
+            FiniteSourceState::Finalizing => Self::Finalizing,
+            FiniteSourceState::AcquiringInput => Self::AcquiringInput,
+            FiniteSourceState::Failing(_) => Self::Failing,
+            FiniteSourceState::Cancelling(_) => Self::Cancelling,
+            FiniteSourceState::Cancelled(_) => Self::Cancelled,
+            FiniteSourceState::Initialized => Self::Initialized,
+            FiniteSourceState::WaitingForGun => Self::WaitingForGun,
+            FiniteSourceState::Running => Self::Running,
+            FiniteSourceState::Draining => Self::Draining,
+            FiniteSourceState::Drained => Self::Drained,
+            FiniteSourceState::Failed(_) => Self::Failed,
+            FiniteSourceState::_Phantom(_) => unreachable!(),
+        }
+    }
+}
+
+impl<H> From<&FiniteSourceEvent<H>> for SupervisorEventName {
+    fn from(event: &FiniteSourceEvent<H>) -> Self {
+        match event {
+            FiniteSourceEvent::Initialize => Self::Initialize,
+            FiniteSourceEvent::InitializationCompleted => Self::InitializationCompleted,
+            FiniteSourceEvent::ActivationCompleted => Self::ActivationCompleted,
+            FiniteSourceEvent::FinalizationCompleted => Self::FinalizationCompleted,
+            FiniteSourceEvent::TerminationSettled => Self::TerminationSettled,
+            FiniteSourceEvent::InputAcquired => Self::InputAcquired,
+            FiniteSourceEvent::Ready => Self::Ready,
+            FiniteSourceEvent::Start => Self::Start,
+            FiniteSourceEvent::BeginDrain => Self::BeginDrain,
+            FiniteSourceEvent::Completed => Self::Completed,
+            FiniteSourceEvent::Error(_) => Self::Error,
+            FiniteSourceEvent::_Phantom(_) => unreachable!(),
+        }
+    }
+}
+
 // Manual implementations for FiniteSourceEvent
 impl<H> Clone for FiniteSourceEvent<H> {
     fn clone(&self) -> Self {
@@ -381,9 +424,6 @@ pub struct FiniteSourceResources<H> {
     pub(crate) pending_outputs:
         VecDeque<crate::stages::common::supervision::backpressure_drain::PendingOutput>,
 
-    /// Backpressure activity pulse accumulator (Hz UI animation driver).
-    pub(crate) backpressure_pulse: BackpressureActivityPulse,
-
     /// Start of the current backpressure stall episode; anchored at the
     /// first credit miss, cleared on successful reserve (FLOWIP-115e).
     pub(crate) backpressure_stall: crate::backpressure::StallEpisode,
@@ -434,7 +474,6 @@ impl<H> FiniteSourceResources<H> {
             backpressure_writer: init.backpressure_writer,
             output_contract: init.output_contract,
             pending_outputs: VecDeque::new(),
-            backpressure_pulse: BackpressureActivityPulse::new(),
             backpressure_stall: Default::default(),
             failure_causal_event_id: None,
             heartbeat: init.heartbeat,
@@ -1072,6 +1111,60 @@ pub(crate) mod tests {
     }
 
     macro_rules! source_state_projection_test {
+        (@harness $context:ident, $init:ident, $state:ident, $async:ident,
+         {$($extra:ident: $value:expr),* $(,)?},
+         $stage_id:ident, $build_async:ident, $build_fsm:ident, $ctx:ident) => {
+            let $stage_id = CoreStageId::new();
+            let data_journal: Arc<dyn Journal<ChainEvent>> =
+                Arc::new(TestJournal::new(JournalOwner::stage($stage_id)));
+            let $build_async = |external_events, state_watcher| $async {
+                reads: projection_reads($stage_id, &data_journal),
+                name: "source_projection".into(),
+                handler: Some(DummySource),
+                data_journal: data_journal.clone(),
+                flow_context: FlowContext::new("source_projection", $stage_id),
+                stage_id: $stage_id,
+                idle_backoff: IdleBackoff::exponential_with_cap(
+                    Duration::from_millis(1), Duration::from_millis(10)),
+                pending_idle_delay: None,
+                external_events,
+                state_watcher,
+                last_state: None,
+                replay_started_at: None,
+                replay_completion: Default::default(),
+                source_boundary: None,
+                pending_failure: None,
+                registered: Default::default(),
+                $($extra: $value,)*
+            };
+            let $build_fsm = |initial_state| {
+                let (_, external_events, state_watcher) =
+                    ChannelBuilder::new().build($state::<DummySource>::Created);
+                $build_async(external_events.into(), state_watcher).build_state_machine(initial_state)
+            };
+            let mut $ctx = $context::<DummySource>::new($init {
+                stage_id: $stage_id,
+                stage_name: "source_projection".into(),
+                observers: Default::default(),
+                flow_name: "projection_flow".into(),
+                flow_id: FlowId::new(),
+                data_journal: Arc::new(TestJournal::new(JournalOwner::stage($stage_id))),
+                error_journal: Arc::new(TestJournal::new(JournalOwner::stage($stage_id))),
+                runtime_execution: crate::execution::RuntimeExecution::new(
+                    crate::execution::RuntimeMode::Live, None),
+                bus: Arc::new(FsmMessageBus::new()),
+                instrumentation: Arc::new(StageInstrumentation::new()),
+                control_strategy: Arc::new(crate::stages::source::strategies::JonestownSourceStrategy),
+                backpressure_writer: crate::backpressure::BackpressureWriter::disabled(),
+                output_contract: OutcomeContract::empty(),
+                heartbeat: None,
+            });
+            $ctx.instrumentation.bind_observations(
+                $ctx.resources.as_ref().unwrap().flow_id,
+                WriterId::from($stage_id),
+                &$ctx.resources.as_ref().unwrap().runtime_execution,
+            );
+        };
         ($test:ident, $context:ident, $init:ident, $state:ident, $event:ident,
          $async:ident, $finite:literal, {$($extra:ident: $value:expr),* $(,)?}) => {
             #[tokio::test]
@@ -1083,52 +1176,8 @@ pub(crate) mod tests {
                 use std::time::{Duration, Instant};
 
                 {
-                    let stage_id = CoreStageId::new();
-                    let data_journal: Arc<dyn Journal<ChainEvent>> =
-                        Arc::new(TestJournal::new(JournalOwner::stage(stage_id)));
-                    let build_async = |external_events, state_watcher| $async {
-                        reads: projection_reads(stage_id, &data_journal),
-                        name: "source_projection".into(),
-                        handler: Some(DummySource),
-                        data_journal: data_journal.clone(),
-                        flow_context: FlowContext::new("source_projection", stage_id),
-                        stage_id,
-                        idle_backoff: IdleBackoff::exponential_with_cap(
-                            Duration::from_millis(1), Duration::from_millis(10)),
-                        pending_idle_delay: None,
-                        external_events,
-                        state_watcher,
-                        last_state: None,
-                        replay_started_at: None,
-                        replay_completion: Default::default(),
-                        source_boundary: None,
-                        pending_failure: None,
-                        registered: Default::default(),
-                        $($extra: $value,)*
-                    };
-                    let build_fsm = |initial_state| {
-                        let (_, external_events, state_watcher) =
-                            ChannelBuilder::new().build($state::<DummySource>::Created);
-                        build_async(external_events.into(), state_watcher).build_state_machine(initial_state)
-                    };
-                    let mut ctx = $context::<DummySource>::new($init {
-                        stage_id,
-                        stage_name: "source_projection".into(),
-                        observers: Default::default(),
-                        flow_name: "projection_flow".into(),
-                        flow_id: FlowId::new(),
-                        data_journal: Arc::new(TestJournal::new(JournalOwner::stage(stage_id))),
-                        error_journal: Arc::new(TestJournal::new(JournalOwner::stage(stage_id))),
-                        runtime_execution: crate::execution::RuntimeExecution::new(
-                            crate::execution::RuntimeMode::Live, None),
-                        bus: Arc::new(FsmMessageBus::new()),
-                        instrumentation: Arc::new(StageInstrumentation::new()),
-                        control_strategy: Arc::new(crate::stages::source::strategies::JonestownSourceStrategy),
-                        backpressure_writer: crate::backpressure::BackpressureWriter::disabled(),
-                        output_contract: OutcomeContract::empty(),
-                        heartbeat: None,
-                    });
-                    ctx.instrumentation.bind_observations(ctx.resources.as_ref().unwrap().flow_id, WriterId::from(stage_id), &ctx.resources.as_ref().unwrap().runtime_execution);
+                    source_state_projection_test!(@harness $context, $init, $state, $async,
+                        {$($extra: $value),*}, stage_id, build_async, build_fsm, ctx);
                     assert_eq!(*ctx.instrumentation.current_state.read().unwrap(), "Created");
                     let mut fsm = build_fsm($state::Created);
                     for (event, destination) in [
@@ -1190,13 +1239,20 @@ pub(crate) mod tests {
                         assert_eq!(*ctx.instrumentation.state_entered_at.read().unwrap() == old_entry, repeated);
                     }
                     if $finite {
+                        use crate::supervised_base::handler_supervised::SupervisorAction;
                         ctx.instrumentation.transition_to_state("Running");
                         let mut fsm = build_fsm($state::Running);
                         let actions = fsm.handle($event::Completed, &mut ctx).await.unwrap();
                         let (_, receiver, watcher) = ChannelBuilder::new().build(fsm.state().clone());
-                        build_async(receiver.into(), watcher).after_transition(fsm.state(), &ctx);
+                        let mut source = build_async(receiver.into(), watcher);
+                        source.after_transition(fsm.state(), &ctx);
                         assert_eq!(*ctx.instrumentation.current_state.read().unwrap(), "Draining");
-                        assert!(actions.is_empty());
+                        let selected: Vec<_> =
+                            actions.iter().map(|action| source.supervisor_action(action)).collect();
+                        assert!(matches!(
+                            selected.as_slice(),
+                            [Some(SupervisorAction::RecordTransition(_))]
+                        ));
                     }
                 }
             }
@@ -1225,6 +1281,211 @@ pub(crate) mod tests {
           continuation: crate::stages::source::SourceContinuation::Reattach {
               guarantee: obzenflow_core::event::payloads::execution_payload::ReattachGuarantee::AtMostOnce },
           kind: obzenflow_core::event::payloads::supervisor_descriptor::SupervisorKind::AsyncInfiniteSource });
+
+    fn recorded<S: crate::supervised_base::HandlerSupervised>(
+        source: &S,
+        actions: &[S::Action],
+    ) -> Option<obzenflow_core::event::payloads::supervisor_transition::SupervisorTransitionFact>
+    {
+        crate::supervised_base::handler_supervised::SupervisorAction::recorded_first(
+            actions
+                .iter()
+                .map(|action| source.supervisor_action(action)),
+        )
+    }
+
+    #[tokio::test]
+    async fn finite_source_transitions_write_ordered_facts() {
+        use crate::stages::common::stage_handle::FORCE_SHUTDOWN_MESSAGE;
+        use crate::supervised_base::base::Supervisor;
+        use crate::supervised_base::{idle_backoff::IdleBackoff, ChannelBuilder};
+        use obzenflow_core::event::payloads::supervisor_transition::{
+            SupervisorEventName as V, SupervisorStateName as N,
+        };
+        use std::time::Duration;
+        use FiniteSourceEvent as E;
+        use FiniteSourceState as S;
+        source_state_projection_test!(@harness FiniteSourceContext, FiniteSourceContextInit,
+            FiniteSourceState, AsyncFiniteSourceSupervisor,
+            { pending_boundary_eof: false, pending_boundary_rejected: false,
+              kind: obzenflow_core::event::payloads::supervisor_descriptor::SupervisorKind::AsyncFiniteSource },
+            stage_id, build_async, build_fsm, ctx);
+        let mut facts = Vec::new();
+        for (initial, events) in [
+            (
+                S::Created,
+                vec![
+                    E::Initialize,
+                    E::InitializationCompleted,
+                    E::Ready,
+                    E::Start,
+                    E::InputAcquired,
+                    E::ActivationCompleted,
+                    E::Completed,
+                    E::Completed,
+                    E::FinalizationCompleted,
+                ],
+            ),
+            (
+                S::Running,
+                vec![
+                    E::BeginDrain,
+                    E::Error("lost".into()),
+                    E::TerminationSettled,
+                ],
+            ),
+            (
+                S::WaitingForGun,
+                vec![
+                    E::Error(FORCE_SHUTDOWN_MESSAGE.into()),
+                    E::Error(FORCE_SHUTDOWN_MESSAGE.into()),
+                    E::TerminationSettled,
+                ],
+            ),
+        ] {
+            let mut fsm = build_fsm(initial);
+            for event in events {
+                let actions = fsm.handle(event, &mut ctx).await.unwrap();
+                let (_, receiver, watcher) = ChannelBuilder::new().build(fsm.state().clone());
+                facts.extend(
+                    recorded(&build_async(receiver.into(), watcher), &actions)
+                        .into_iter()
+                        .map(|fact| (fact.from_state, fact.event, fact.to_state)),
+                );
+            }
+        }
+        assert_eq!(
+            facts,
+            [
+                (N::Created, V::Initialize, N::Initializing),
+                (N::Initializing, V::InitializationCompleted, N::Initialized),
+                (N::Initialized, V::Ready, N::WaitingForGun),
+                (N::WaitingForGun, V::Start, N::AcquiringInput),
+                (N::AcquiringInput, V::InputAcquired, N::Starting),
+                (N::Starting, V::ActivationCompleted, N::Running),
+                (N::Running, V::Completed, N::Draining),
+                (N::Draining, V::Completed, N::Finalizing),
+                (N::Running, V::BeginDrain, N::Draining),
+                (N::Draining, V::Error, N::Failing),
+                (N::WaitingForGun, V::Error, N::Cancelling),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn infinite_source_transitions_write_ordered_facts() {
+        use crate::stages::common::stage_handle::FORCE_SHUTDOWN_MESSAGE;
+        use crate::supervised_base::base::Supervisor;
+        use crate::supervised_base::{idle_backoff::IdleBackoff, ChannelBuilder};
+        use obzenflow_core::event::payloads::supervisor_transition::{
+            SupervisorEventName as V, SupervisorStateName as N,
+        };
+        use std::time::Duration;
+        use InfiniteSourceEvent as E;
+        use InfiniteSourceState as S;
+        source_state_projection_test!(@harness InfiniteSourceContext, InfiniteSourceContextInit,
+            InfiniteSourceState, AsyncInfiniteSourceSupervisor,
+            { pending_boundary_begin_drain: false,
+              continuation: crate::stages::source::SourceContinuation::Reattach {
+                  guarantee: obzenflow_core::event::payloads::execution_payload::ReattachGuarantee::AtMostOnce },
+              kind: obzenflow_core::event::payloads::supervisor_descriptor::SupervisorKind::AsyncInfiniteSource },
+            stage_id, build_async, build_fsm, ctx);
+        let mut facts = Vec::new();
+        for (initial, events) in [
+            (
+                S::Created,
+                vec![
+                    E::Initialize,
+                    E::InitializationCompleted,
+                    E::Ready,
+                    E::Start,
+                    E::InputAcquired,
+                    E::ActivationCompleted,
+                    E::ResumeLiveInput,
+                    E::InputAcquired,
+                    E::ActivationCompleted,
+                    E::BeginDrain,
+                    E::Completed,
+                    E::FinalizationCompleted,
+                ],
+            ),
+            (
+                S::Running,
+                vec![E::Completed, E::Error("lost".into()), E::TerminationSettled],
+            ),
+            (
+                S::AcquiringInput,
+                vec![
+                    E::Error(FORCE_SHUTDOWN_MESSAGE.into()),
+                    E::Error(FORCE_SHUTDOWN_MESSAGE.into()),
+                    E::TerminationSettled,
+                ],
+            ),
+        ] {
+            let mut fsm = build_fsm(initial);
+            for event in events {
+                let actions = fsm.handle(event, &mut ctx).await.unwrap();
+                let (_, receiver, watcher) = ChannelBuilder::new().build(fsm.state().clone());
+                facts.extend(
+                    recorded(&build_async(receiver.into(), watcher), &actions)
+                        .into_iter()
+                        .map(|fact| (fact.from_state, fact.event, fact.to_state)),
+                );
+            }
+        }
+        assert_eq!(
+            facts,
+            [
+                (N::Created, V::Initialize, N::Initializing),
+                (N::Initializing, V::InitializationCompleted, N::Initialized),
+                (N::Initialized, V::Ready, N::WaitingForGun),
+                (N::WaitingForGun, V::Start, N::AcquiringInput),
+                (N::AcquiringInput, V::InputAcquired, N::Starting),
+                (N::Starting, V::ActivationCompleted, N::Running),
+                (N::Running, V::ResumeLiveInput, N::AcquiringInput),
+                (N::AcquiringInput, V::InputAcquired, N::Starting),
+                (N::Starting, V::ActivationCompleted, N::Running),
+                (N::Running, V::BeginDrain, N::Draining),
+                (N::Draining, V::Completed, N::Finalizing),
+                (N::Running, V::Completed, N::Draining),
+                (N::Draining, V::Error, N::Failing),
+                (N::AcquiringInput, V::Error, N::Cancelling),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn source_drain_arms_write_distinct_events() {
+        use crate::supervised_base::base::Supervisor;
+        use crate::supervised_base::{idle_backoff::IdleBackoff, ChannelBuilder};
+        use obzenflow_core::event::payloads::supervisor_transition::{
+            SupervisorEventName as V, SupervisorTransitionFact,
+        };
+        use std::time::Duration;
+        source_state_projection_test!(@harness FiniteSourceContext, FiniteSourceContextInit,
+            FiniteSourceState, AsyncFiniteSourceSupervisor,
+            { pending_boundary_eof: false, pending_boundary_rejected: false,
+              kind: obzenflow_core::event::payloads::supervisor_descriptor::SupervisorKind::AsyncFiniteSource },
+            stage_id, build_async, build_fsm, ctx);
+        let mut drained = Vec::new();
+        for event in [FiniteSourceEvent::Completed, FiniteSourceEvent::BeginDrain] {
+            let mut fsm = build_fsm(FiniteSourceState::Running);
+            let actions = fsm.handle(event, &mut ctx).await.unwrap();
+            let (_, receiver, watcher) = ChannelBuilder::new().build(fsm.state().clone());
+            drained.extend(recorded(&build_async(receiver.into(), watcher), &actions));
+        }
+        let [completed, begin_drain] = drained.as_slice() else {
+            panic!("each arm writes one fact: {drained:?}");
+        };
+        assert_eq!(completed.event, V::Completed);
+        assert_eq!(
+            *begin_drain,
+            SupervisorTransitionFact {
+                event: V::BeginDrain,
+                ..*completed
+            }
+        );
+    }
 
     #[tokio::test]
     async fn send_eof_uses_poison_flag_when_breaker_open() {

@@ -59,7 +59,7 @@ impl SourcePollReport {
         poll_started: Instant,
     ) -> Self {
         let retry_after = invocation.retry_after();
-        let held_since = invocation.found_at().unwrap_or(poll_started);
+        let held_since = invocation.held_since().unwrap_or(poll_started);
         let result = match invocation.into_outcome() {
             ErasedSourceOutcome::Completed(ErasedSourceCompletion::Batch(events)) => {
                 SourcePollResult::Completed(SourcePollCompletion::Batch(events))

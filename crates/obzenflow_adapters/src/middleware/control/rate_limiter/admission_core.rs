@@ -11,7 +11,7 @@
 //! lifecycle/control facts.
 
 use obzenflow_core::event::payloads::execution_payload::RateLimiterMode as RecordedRateLimiterMode;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::time::Instant;
 use tracing::{info, trace};
@@ -302,7 +302,7 @@ impl RateLimiterCore {
         }
     }
 
-    fn try_reserve_at(
+    pub(super) fn try_reserve_at(
         self: &Arc<Self>,
         cost: f64,
         now: Instant,
@@ -355,19 +355,30 @@ impl RateLimiterCore {
     }
 
     pub(crate) fn measure(&self, offer: impl FnOnce(RateLimiterCoreSnapshot)) {
+        let stats = self.stats.lock().unwrap_or_else(PoisonError::into_inner);
+        let bucket = self.bucket.lock().unwrap_or_else(PoisonError::into_inner);
+        offer(Self::reading(&stats, &bucket));
+    }
+
+    pub(crate) fn try_measure(&self, offer: impl FnOnce(RateLimiterCoreSnapshot)) {
         let Ok(stats) = self.stats.try_lock() else {
             return;
         };
-        let (bucket_tokens, bucket_capacity) = match self.bucket.try_lock() {
-            Ok(bucket) => (bucket.available_at(Instant::now()), bucket.capacity),
-            Err(_) => return,
+        let Ok(bucket) = self.bucket.try_lock() else {
+            return;
         };
+        offer(Self::reading(&stats, &bucket));
+    }
+
+    fn reading(stats: &RateLimiterStats, bucket: &TokenBucket) -> RateLimiterCoreSnapshot {
+        let bucket_tokens = bucket.available_at(Instant::now());
+        let bucket_capacity = bucket.capacity;
         let utilization = if bucket_capacity > 0.0 {
             (1.0 - bucket_tokens / bucket_capacity).clamp(0.0, 1.0)
         } else {
             0.0
         };
-        offer(RateLimiterCoreSnapshot {
+        RateLimiterCoreSnapshot {
             events_total: stats.events_total,
             delayed_total: stats.delayed_total,
             tokens_consumed_total: stats.tokens_consumed_total,
@@ -375,7 +386,7 @@ impl RateLimiterCore {
             bucket_tokens,
             bucket_capacity,
             utilization,
-        });
+        }
     }
 
     /// Emit an activity pulse if the pulse window has elapsed, resetting the
@@ -511,77 +522,6 @@ impl RateLimiterCore {
     }
 }
 
-/// Invariants: it holds no bucket, stats, or lifecycle lock across `await`; it
-/// emits the one-shot `Delayed` fact through `on_first_delay` before the first
-/// sleep; and if the future is dropped before admission completes, no token is
-/// consumed after the drop and no terminal accounting beyond the already-emitted
-/// delay fact occurs.
-pub(crate) async fn acquire_admission<F>(core: &RateLimiterCore, mut on_first_delay: F)
-where
-    F: FnMut(RateLimitDelayEvent),
-{
-    let cost = core.cost_per_event;
-    let mut delayed_this_acquire = false;
-    loop {
-        match core.try_admit_at(cost, Instant::now()) {
-            AdmissionDecision::Admitted => {
-                core.record_admitted(cost);
-                return;
-            }
-            AdmissionDecision::WouldWait { retry_after } => {
-                if !delayed_this_acquire {
-                    delayed_this_acquire = true;
-                    let delay_ms = retry_after.as_millis() as u64;
-                    let current_rate = core.note_first_delay(delay_ms);
-                    on_first_delay(RateLimitDelayEvent {
-                        delay_ms,
-                        current_rate,
-                        limit_rate: core.limit_rate,
-                    });
-                }
-
-                let wait_start = Instant::now();
-                tokio::time::sleep(retry_after).await;
-                core.record_waited(wait_start.elapsed());
-            }
-        }
-    }
-}
-
-/// Acquire cancellable capacity without accounting it as an admitted call.
-/// The returned affine handle must be committed immediately before the
-/// physical call; cancellation or breaker rejection simply drops it.
-pub(super) async fn acquire_reservation<F>(
-    core: &Arc<RateLimiterCore>,
-    mut on_first_delay: F,
-) -> RateLimitReservation
-where
-    F: FnMut(RateLimitDelayEvent),
-{
-    let cost = core.cost_per_event;
-    let mut delayed_this_acquire = false;
-    loop {
-        match core.try_reserve_at(cost, Instant::now()) {
-            Ok(reservation) => return reservation,
-            Err(retry_after) => {
-                if !delayed_this_acquire {
-                    delayed_this_acquire = true;
-                    let delay_ms = retry_after.as_millis() as u64;
-                    let current_rate = core.note_first_delay(delay_ms);
-                    on_first_delay(RateLimitDelayEvent {
-                        delay_ms,
-                        current_rate,
-                        limit_rate: core.limit_rate,
-                    });
-                }
-                let wait_start = Instant::now();
-                tokio::time::sleep(retry_after).await;
-                core.record_waited(wait_start.elapsed());
-            }
-        }
-    }
-}
-
 impl From<RateLimiterMode> for RecordedRateLimiterMode {
     fn from(mode: RateLimiterMode) -> Self {
         match mode {
@@ -598,17 +538,15 @@ mod tests {
 
     #[test]
     fn test_token_bucket_basic() {
-        let mut bucket = TokenBucket::new(10.0, 5.0, Instant::now()); // 10 capacity, 5/sec refill
+        let start = Instant::now();
+        let mut bucket = TokenBucket::new(10.0, 5.0, start);
+        assert!(bucket.try_consume(5.0, start));
+        assert!(bucket.try_consume(5.0, start));
+        assert!(!bucket.try_consume(5.0, start));
 
-        // Should start full
-        assert!(bucket.try_consume(5.0, Instant::now()));
-        assert!(bucket.try_consume(5.0, Instant::now()));
-        assert!(!bucket.try_consume(5.0, Instant::now())); // Should fail
-
-        // Wait a bit and check refill
-        std::thread::sleep(Duration::from_millis(200)); // 0.2 sec = 1 token
-        assert!(bucket.try_consume(1.0, Instant::now())); // Should succeed
-        assert!(!bucket.try_consume(1.0, Instant::now())); // Should fail again
+        let one_token_later = start + Duration::from_millis(200);
+        assert!(bucket.try_consume(1.0, one_token_later));
+        assert!(!bucket.try_consume(1.0, one_token_later));
     }
 
     #[test]

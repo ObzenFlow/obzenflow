@@ -5,11 +5,11 @@
 //! JSON payloads and event names for Studio's `/api/flow/events` stream.
 
 use super::contracts::ContractBoundaryAlias;
-use obzenflow_core::event::observability::{CaptureStamp, EdgeLivenessState};
 use obzenflow_core::event::payloads::execution_payload::{
-    CircuitBreakerOpenTrigger, StageLifecycleFact,
+    CircuitBreakerOpenTrigger, RetryStopReason, StageLifecycleFact,
 };
 use obzenflow_core::event::payloads::flow_control_payload::EofKind;
+use obzenflow_core::event::payloads::supervisor_transition::SupervisorTransitionFact;
 use obzenflow_core::event::payloads::system_payload::{
     ContractName, ContractResultStatusLabel, PipelineStopAdmission, SystemFeedRole,
 };
@@ -84,14 +84,30 @@ pub(super) enum StudioMessage<'a> {
         #[serde(flatten)]
         at: Observation<'a>,
     },
+    StagePhase {
+        #[serde(serialize_with = "display")]
+        stage_id: StageId,
+        #[serde(flatten)]
+        phase: StagePhaseUpdate<'a>,
+        #[serde(flatten)]
+        at: Observation<'a>,
+    },
+    SupervisorTransition {
+        #[serde(serialize_with = "display")]
+        stage_id: StageId,
+        event_type: &'a str,
+        #[serde(flatten)]
+        transition: &'a SupervisorTransitionFact,
+        #[serde(flatten)]
+        at: Observation<'a>,
+    },
     MiddlewareLifecycle {
         #[serde(serialize_with = "display")]
         stage_id: StageId,
         #[serde(skip_serializing_if = "Option::is_none")]
         stage_name: Option<&'a str>,
-        unit: &'a str,
         #[serde(flatten)]
-        surface: &'a ControlSurface,
+        fact: MiddlewareFact<'a>,
         #[serde(skip_serializing_if = "Option::is_none")]
         flow_id: Option<&'a str>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -99,18 +115,7 @@ pub(super) enum StudioMessage<'a> {
         origin: MiddlewareEventOrigin,
         revision: SeqNo,
         #[serde(flatten)]
-        update: MiddlewareUpdate<'a>,
-        #[serde(flatten)]
         at: Observation<'a>,
-    },
-    #[serde(rename = "middleware_lifecycle")]
-    MiddlewareMeasurements {
-        #[serde(serialize_with = "display")]
-        stage_id: StageId,
-        #[serde(flatten)]
-        update: MiddlewareUpdate<'a>,
-        timestamp_ms: u64,
-        capture: CaptureStamp,
     },
     ContractStatus {
         #[serde(flatten)]
@@ -130,20 +135,6 @@ pub(super) enum StudioMessage<'a> {
         result: &'a obzenflow_core::ContractResult,
         #[serde(skip_serializing_if = "Option::is_none")]
         cause: Option<&'a str>,
-        #[serde(flatten)]
-        at: Observation<'a>,
-    },
-    EdgeLiveness {
-        #[serde(serialize_with = "display")]
-        upstream_stage_id: StageId,
-        #[serde(serialize_with = "display")]
-        reader_stage_id: StageId,
-        state: EdgeLivenessState,
-        idle_ms: DurationMs,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        last_reader_seq: Option<SeqNo>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        last_event_id: Option<EventId>,
         #[serde(flatten)]
         at: Observation<'a>,
     },
@@ -190,13 +181,12 @@ impl StudioMessage<'_> {
             Self::ReplayLifecycle { .. } => "replay_lifecycle",
             Self::SupervisorCommandDiscarded { .. } => "supervisor_command_discarded",
             Self::SupervisorRegistered { .. } => "supervisor_registered",
-            Self::MiddlewareLifecycle { .. } | Self::MiddlewareMeasurements { .. } => {
-                "middleware_lifecycle"
-            }
+            Self::StagePhase { .. } => "stage_phase",
+            Self::SupervisorTransition { .. } => "supervisor_transition",
+            Self::MiddlewareLifecycle { .. } => "middleware_lifecycle",
             Self::ContractStatus { pass: true, .. } => "contract_status",
             Self::ContractStatus { pass: false, .. } => "contract_violation",
             Self::ContractResult { .. } => "contract_result",
-            Self::EdgeLiveness { .. } => "edge_liveness",
             Self::MetricsCoordination { .. } => "metrics_coordination",
             Self::Bootstrap { .. } => "bootstrap",
             Self::ServerShutdown { .. } => "server_shutdown",
@@ -227,8 +217,6 @@ pub(super) struct Observation<'a> {
     pub timestamp_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vector_clock: Option<&'a VectorClock>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub capture: Option<CaptureStamp>,
 }
 
 #[derive(Serialize)]
@@ -420,11 +408,78 @@ pub(super) enum StreamErrorKind {
 }
 
 #[derive(Serialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub(super) enum StagePhaseUpdate<'a> {
+    EnrichingEntered {
+        generation: u64,
+        ended_by: &'a [StageKey],
+    },
+    LiveEntered {
+        generation: u64,
+        ended_by: &'a [StageKey],
+    },
+    CatchUpCompleted,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(super) enum MiddlewareFact<'a> {
+    Unit {
+        unit: &'a str,
+        #[serde(flatten)]
+        surface: &'a ControlSurface,
+        #[serde(flatten)]
+        update: MiddlewareUpdate<'a>,
+    },
+    Edge(EdgeUpdate),
+}
+
+#[derive(Serialize)]
 #[serde(tag = "middleware", rename_all = "snake_case")]
 pub(super) enum MiddlewareUpdate<'a> {
     CircuitBreaker(CircuitBreakerUpdate<'a>),
     RateLimiter(RateLimiterUpdate<'a>),
+    Retry(RetryUpdate),
+}
+
+#[derive(Serialize)]
+#[serde(tag = "middleware", rename_all = "snake_case")]
+pub(super) enum EdgeUpdate {
     Backpressure(BackpressureUpdate),
+}
+
+#[derive(Serialize)]
+#[serde(tag = "event_type", rename_all = "snake_case")]
+pub(super) enum BackpressureUpdate {
+    StallDetected {
+        #[serde(serialize_with = "display")]
+        upstream: StageId,
+        #[serde(serialize_with = "display")]
+        downstream: StageId,
+        window: u64,
+        stall_timeout_ms: u64,
+        elapsed_ms: u64,
+        in_flight: u64,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(tag = "event_type", rename_all = "snake_case")]
+pub(super) enum RetryUpdate {
+    Scheduled {
+        next_attempt: u32,
+        delay_ms: u64,
+    },
+    Succeeded {
+        total_attempts: u32,
+    },
+    Exhausted {
+        total_attempts: u32,
+        reason: RetryStopReason,
+    },
+    StoppedNonRetryable {
+        total_attempts: u32,
+    },
 }
 
 #[derive(Serialize)]
@@ -479,26 +534,6 @@ pub(super) enum RateLimiterUpdate<'a> {
         current_rate: f64,
         limit_rate: f64,
     },
-}
-
-#[derive(Serialize)]
-#[serde(tag = "event_type", rename_all = "snake_case")]
-pub(super) enum BackpressureUpdate {
-    ActivityPulse {
-        window_ms: u64,
-        delayed_events: u64,
-        delay_ms_total: u64,
-        delay_ms_max: u64,
-        context: BackpressureContext,
-    },
-}
-
-#[derive(Serialize)]
-pub(super) struct BackpressureContext {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub min_credit: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub limiting_downstream_stage_id: Option<String>,
 }
 
 #[derive(Serialize)]

@@ -337,6 +337,76 @@
           "utilization": 1.0
         },
         {
+          "observation_type": "effect_call_measurements",
+          "unit": "unknown",
+          "surface": "effect",
+          "effect_type": "payments.authorize",
+          "capture": {
+            "capture_scope": {
+              "flow_id": "01M2R1P9BWGZY1Q6P6EZ0B8V8B",
+              "resume_generation": 18446744073709551615
+            },
+            "observer": {
+              "type": "Stage",
+              "id": "01M2R1P9BTCYETFDCV5JYHW1VZ"
+            },
+            "capture_seq": 18446744073709551614,
+            "capture_reason": "periodic",
+            "observed_at_ms": 18446744073709551615
+          },
+          "succeeded_total": 18446744073709551615,
+          "failed_total": 1001,
+          "unresolved_total": 0,
+          "in_flight": 1,
+          "succeeded": {
+            "duration_buckets": [
+              0,
+              1,
+              127,
+              128,
+              18446744073709551615,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              18446744073709551615
+            ],
+            "duration_seconds_total": 1.7976931348623157e+308
+          },
+          "failed": {
+            "duration_buckets": [
+              1000,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              1
+            ],
+            "duration_seconds_total": 2.2250738585072014e-308
+          },
+          "wait_seconds_total": -0.0
+        },
+        {
           "observation_type": "circuit_breaker_summary",
           "unit": "unknown",
           "surface": "sink_delivery",
@@ -366,15 +436,6 @@
           "utilization_percent": 0.25,
           "events_in_window": 18446744073709551615,
           "window_size_ms": 0
-        },
-        {
-          "observation_type": "backpressure_activity",
-          "window_ms": 0,
-          "delayed_events": 1,
-          "delay_ms_total": 2,
-          "delay_ms_max": 3,
-          "min_credit": 0,
-          "limiting_downstream_stage_id": "01M2R1P9BWM2V4JYQ1JJYT2YMD"
         },
         {
           "observation_type": "resource_usage",
@@ -409,15 +470,6 @@
           "handler_blocked_ms": 0,
           "last_consumed_event_id": "01M2R1P9BW8HY0RX3NQGTKYGMG",
           "last_output_event_id": null
-        },
-        {
-          "observation_type": "edge_liveness",
-          "upstream": "01M2R1P9BWK72MZKNPS7V6NMHW",
-          "reader": "01M2R1P9BWVYVFJT9TAJ9ZNNM7",
-          "state": "recovered",
-          "idle_ms": 18446744073709551615,
-          "last_reader_seq": 0,
-          "last_event_id": "01M2R1P9BW8HY0RX3NQGTKYGMG"
         },
         {
           "observation_type": "http_surface",

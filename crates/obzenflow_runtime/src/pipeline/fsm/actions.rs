@@ -13,6 +13,7 @@ use crate::supervised_base::handler_supervised::SupervisorAction;
 use crate::supervised_base::publication::{self, BoxError};
 use crate::supervised_base::SupervisorHandle;
 use futures::FutureExt;
+use obzenflow_core::event::payloads::supervisor_transition::SupervisorTransitionFact;
 use obzenflow_core::event::{SystemEvent, SystemEventFactory};
 use obzenflow_fsm::{FsmAction, FsmError};
 use std::sync::Mutex;
@@ -21,6 +22,7 @@ use std::sync::Mutex;
 pub(crate) enum PipelineAction {
     Host(SupervisorAction<E>),
     Register,
+    RecordTransition(SupervisorTransitionFact),
     ObserveChildren,
     InitialiseStages,
     StartConsumers,
@@ -119,7 +121,7 @@ impl FsmAction for PipelineAction {
 impl PipelineAction {
     fn handoff(&self, ctx: &mut PipelineContext) -> Result<(), BoxError> {
         match self {
-            Self::Host(_) | Self::Register => {
+            Self::Host(_) | Self::Register | Self::RecordTransition(_) => {
                 return Err(
                     std::io::Error::other("host action requires the supervised runner").into(),
                 )

@@ -7,6 +7,8 @@ use obzenflow_core::web::{RoutePolicy, SurfacePolicy};
 use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 const KEY_A: &str = "OBZENFLOW_TEST_AUTH_A";
 const KEY_B: &str = "OBZENFLOW_TEST_AUTH_B";
@@ -549,6 +551,67 @@ async fn invalid_authentication_reaches_the_startup_caller_before_spawn() {
             assert!(matches!(error, ManagedWebHostError::StartupFailed { .. }));
         }
     }
+}
+
+async fn send_stop(origin_headers: &str) -> (String, usize) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut server = WarpWebHost::new();
+    server
+        .register_endpoint(Box::new(CountingEndpoint {
+            path: "/api/flow/control",
+            policy: None,
+            calls: calls.clone(),
+        }))
+        .unwrap();
+    let host = server
+        .bind(
+            HostConfig::localhost(0),
+            tokio::sync::watch::channel(false).0,
+        )
+        .await
+        .unwrap();
+    let request = format!(
+        "POST /api/flow/control HTTP/1.1\r\nHost: 127.0.0.1:9090\r\nConnection: close\r\n\
+         Content-Type: text/plain\r\nContent-Length: 17\r\n{origin_headers}\r\n\
+         {{\"action\":\"stop\"}}"
+    );
+    let mut socket = TcpStream::connect(host.address()).await.unwrap();
+    socket.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = String::new();
+    socket.read_to_string(&mut answer).await.unwrap();
+    host.close().await.unwrap();
+    let status = answer.split(' ').nth(1).unwrap().to_owned();
+    (status, calls.load(Ordering::SeqCst))
+}
+
+#[tokio::test]
+async fn control_request_cross_origin_refused() {
+    for origin_headers in [
+        "Origin: https://attacker.example\r\nSec-Fetch-Site: cross-site\r\n",
+        "Origin: http://127.0.0.1:8080\r\nSec-Fetch-Site: same-site\r\n",
+        "Origin: https://attacker.example\r\n",
+        "Origin: http://127.0.0.1:8080\r\n",
+        "Origin: null\r\n",
+    ] {
+        let answer = send_stop(origin_headers).await;
+        assert_eq!(answer, ("403".to_owned(), 0), "{origin_headers}");
+    }
+}
+
+#[tokio::test]
+async fn control_request_same_origin_accepted() {
+    for origin_headers in [
+        "Origin: http://127.0.0.1:9090\r\n",
+        "Origin: https://flows.example\r\nSec-Fetch-Site: same-origin\r\n",
+    ] {
+        let answer = send_stop(origin_headers).await;
+        assert_eq!(answer, ("200".to_owned(), 1), "{origin_headers}");
+    }
+}
+
+#[tokio::test]
+async fn control_request_without_origin_accepted() {
+    assert_eq!(send_stop("").await, ("200".to_owned(), 1));
 }
 
 // Registration uses exactly the common endpoint surface exercised by applications.

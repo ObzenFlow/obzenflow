@@ -7,6 +7,9 @@ use crate::commands::{perform, AnswersEffect};
 use crate::effects::SystemPortEvidence;
 use crate::effects::{AtLeastOnce, EffectName, ExactlyOnceIdempotent, ExactlyOnceKeyed, Keyed};
 use crate::systems::Port;
+use obzenflow_core::event::observability::StageActivityKind;
+
+mod unit_calls;
 
 #[derive(Debug, thiserror::Error)]
 #[error("the ledger refused the write")]
@@ -974,6 +977,51 @@ fn scheduled_retry_units(
         .collect()
 }
 
+fn retry_record_units(
+    journal: &MemoryJournal<ChainEvent>,
+) -> Vec<Option<obzenflow_core::metrics::ControlSurface>> {
+    journal
+        .events()
+        .into_iter()
+        .map(|record| record.authored())
+        .filter(|event| event.event_type() == "runtime.retry.scheduled")
+        .map(|event| event.recovery_unit.clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn refused_attempt_retry_record_carries_unit() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let system: Port<dyn LedgerPort> = Port::to(counting_ledger(&calls));
+    let declaration = declaration_for::<Call<LedgerWrite>, _>(&system);
+    let stage = StageId::new();
+    let journal = Arc::new(MemoryJournal::new(JournalOwner::stage(stage)));
+    let registry = EffectPortRegistry::collect_from_declarations([&declaration])
+        .unwrap()
+        .into_run_registry();
+    let mut ctx = ledger_context(
+        journal.clone(),
+        stage,
+        registry,
+        vec![declaration.runtime_projection()],
+        None,
+    );
+    ctx.effect_boundary = Some(Arc::new(ScheduleThenExecute));
+    let mut fx = Effects::<LedgerWritten, Allowed<(LedgerWrite, ())>>::new(ctx);
+
+    fx.call(LedgerWrite { value: 4 })
+        .await
+        .expect("the attempt after the refusal answers");
+
+    assert_eq!(
+        retry_record_units(&journal),
+        [Some(obzenflow_core::metrics::ControlSurface::of_call(
+            StageType::Transform,
+            &declaration.effect_type().into()
+        ))]
+    );
+}
+
 #[tokio::test]
 async fn query_retry_committed_returns_source_poll() {
     let stage = StageId::new();
@@ -998,6 +1046,10 @@ async fn query_retry_committed_returns_source_poll() {
     assert_eq!(
         scheduled_retry_units(&journal),
         [(obzenflow_core::metrics::ControlSurface::SourcePoll, 1)]
+    );
+    assert_eq!(
+        retry_record_units(&journal),
+        [Some(obzenflow_core::metrics::ControlSurface::SourcePoll)]
     );
 }
 
@@ -1162,16 +1214,12 @@ async fn sink_retry_committed_returns_sink_delivery() {
     admit_ledger_rows(group.as_mut(), &ctx, stage, 1).await;
     let results = group.finish().await.unwrap();
     assert!(results[0].is_ok(), "{results:?}");
-    assert_eq!(
-        scheduled_retry_units(&journal),
-        [(
-            obzenflow_core::metrics::ControlSurface::of_call(
-                obzenflow_core::event::context::StageType::Sink,
-                &"test.refused_write".into()
-            ),
-            1
-        )]
+    let delivery = obzenflow_core::metrics::ControlSurface::of_call(
+        obzenflow_core::event::context::StageType::Sink,
+        &"test.refused_write".into(),
     );
+    assert_eq!(scheduled_retry_units(&journal), [(delivery.clone(), 1)]);
+    assert_eq!(retry_record_units(&journal), [Some(delivery)]);
 }
 
 #[tokio::test]
@@ -2208,4 +2256,215 @@ async fn rebuild_upstream_effect_reads_recording() {
         .expect("the recording contains the outcome of the call");
     assert_eq!(answered, recorded);
     assert_eq!(calls.load(Ordering::SeqCst), 1, "the rebuild makes no call");
+}
+
+const REPLY: Duration = Duration::from_secs(5);
+const PROBE: Duration = Duration::from_secs(2);
+
+struct SlowLedger;
+
+#[async_trait]
+impl LedgerPort for SlowLedger {
+    async fn write(&self, value: u64) -> Result<LedgerWritten, EffectError> {
+        tokio::time::sleep(REPLY).await;
+        Ok(LedgerWritten { value: value * 10 })
+    }
+}
+
+#[derive(Default)]
+struct FlakySlowLedger {
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl LedgerPort for FlakySlowLedger {
+    async fn write(&self, value: u64) -> Result<LedgerWritten, EffectError> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            return Err(EffectError::unavailable("ledger", "refused", LedgerRefused));
+        }
+        tokio::time::sleep(REPLY).await;
+        Ok(LedgerWritten { value: value * 10 })
+    }
+}
+
+struct SlowTransactionalPort;
+
+#[async_trait]
+impl TransactionalLedger for SlowTransactionalPort {
+    async fn write(
+        &self,
+        value: u64,
+        tx: EffectCommitHandle<CountingOutput>,
+    ) -> Result<CountingOutput, EffectError> {
+        tokio::time::sleep(REPLY).await;
+        let output = CountingOutput { value };
+        tx.commit_success(&output).await?;
+        Ok(output)
+    }
+}
+
+struct ElapsedBoundary {
+    elapsed: Arc<std::sync::Mutex<Vec<Duration>>>,
+}
+
+#[async_trait]
+impl EffectBoundary for ElapsedBoundary {
+    async fn around_repeatable_effect(
+        &self,
+        _identity: &EffectIdentity,
+        _event: &ChainEvent,
+        mut operation: RepeatableEffectOperation,
+    ) -> EffectBoundaryReport {
+        let holds = operation.input_holds();
+        loop {
+            let call = operation.prepare();
+            let receipt = call.receipt();
+            let result = call.execute().await;
+            if let PhysicalCallObservation::Completed {
+                dependency_elapsed, ..
+            } = receipt.observation()
+            {
+                self.elapsed.lock().unwrap().push(dependency_elapsed);
+            }
+            if result.is_ok() {
+                return EffectBoundaryReport {
+                    outcome: EffectBoundaryOutcome::Executed(result),
+                    control_events: Vec::new(),
+                };
+            }
+            holds.wait_to_retry(Duration::from_secs(1), None).await;
+        }
+    }
+
+    async fn around_single_use_effect(
+        &self,
+        _identity: &EffectIdentity,
+        _event: &ChainEvent,
+        operation: SingleUseEffectOperation,
+    ) -> SingleUseEffectBoundaryReport {
+        operation.execute().await.into_report(Vec::new())
+    }
+}
+
+fn calling_context(
+    declaration: EffectDeclaration,
+    boundary: Option<Arc<dyn EffectBoundary>>,
+) -> (EffectInvocationContext, Arc<HeartbeatState>) {
+    let stage = StageId::new();
+    let registry = EffectPortRegistry::collect_from_declarations([&declaration])
+        .expect("the system's registration collects")
+        .into_run_registry();
+    let mut ctx = ledger_context(
+        Arc::new(MemoryJournal::new(JournalOwner::stage(stage))),
+        stage,
+        registry,
+        vec![declaration.runtime_projection()],
+        None,
+    );
+    let heartbeat = HeartbeatState::new(Vec::new());
+    stage_mut(&mut ctx).input_holds = InputHolds::new(Vec::new(), Some(heartbeat.clone()));
+    ctx.effect_boundary = boundary;
+    (ctx, heartbeat)
+}
+
+async fn calling_while_awaiting<T>(
+    heartbeat: &HeartbeatState,
+    call: impl std::future::Future<Output = Result<T, EffectError>>,
+) -> f64 {
+    let probe = async {
+        tokio::time::sleep(PROBE).await;
+        heartbeat.activity_seconds().get(StageActivityKind::Calling)
+    };
+    let (reply, calling) = tokio::join!(call, probe);
+    reply.expect("the slow system replies");
+    calling
+}
+
+#[tokio::test(start_paused = true)]
+async fn port_call_awaiting_reply_reports_calling() {
+    let system: Port<dyn LedgerPort> = Port::to(Arc::new(SlowLedger));
+    let (ctx, heartbeat) = calling_context(
+        declaration_for::<Call<LedgerWrite>, _>(&system),
+        Some(test_allow_all_effect_boundary()),
+    );
+    let mut fx = Effects::<LedgerWritten, Allowed<(LedgerWrite, ())>>::new(ctx);
+
+    let calling = calling_while_awaiting(&heartbeat, fx.call(LedgerWrite { value: 4 })).await;
+
+    assert_eq!(calling, PROBE.as_secs_f64());
+}
+
+#[tokio::test(start_paused = true)]
+async fn unguarded_call_awaiting_reply_reports_calling() {
+    let system: Port<dyn LedgerPort> = Port::to(Arc::new(SlowLedger));
+    let (ctx, heartbeat) = calling_context(declaration_for::<Call<LedgerWrite>, _>(&system), None);
+    let mut fx = Effects::<LedgerWritten, Allowed<(LedgerWrite, ())>>::new(ctx);
+
+    let calling = calling_while_awaiting(&heartbeat, fx.call(LedgerWrite { value: 4 })).await;
+
+    assert_eq!(calling, PROBE.as_secs_f64());
+}
+
+#[tokio::test(start_paused = true)]
+async fn affine_call_awaiting_reply_reports_calling() {
+    let system: Port<dyn LedgerPort> = Port::to(Arc::new(SlowLedger));
+    let (ctx, heartbeat) = calling_context(declaration_for::<Call<LedgerCharge>, _>(&system), None);
+    let mut fx = Effects::<LedgerWritten, Allowed<(LedgerCharge, ())>>::new(ctx);
+
+    let calling = calling_while_awaiting(&heartbeat, fx.call(LedgerCharge { value: 4 })).await;
+
+    assert_eq!(calling, PROBE.as_secs_f64());
+}
+
+#[tokio::test(start_paused = true)]
+async fn transactional_call_awaiting_reply_reports_calling() {
+    for boundary in [None, Some(test_allow_all_effect_boundary())] {
+        let stage = StageId::new();
+        let ledger = transactional_ledger(Arc::new(SlowTransactionalPort));
+        let mut ctx = transactional_invocation_context_with_mode(
+            Arc::new(MemoryJournal::new(JournalOwner::stage(stage))),
+            parent_envelope(WriterId::from(stage)),
+            None,
+            EffectRuntimeMode::Live,
+            EffectPortRegistry::new(),
+            &ledger,
+        );
+        let heartbeat = HeartbeatState::new(Vec::new());
+        stage_mut(&mut ctx).input_holds = InputHolds::new(Vec::new(), Some(heartbeat.clone()));
+        ctx.effect_boundary = boundary;
+        let mut effects = EffectsCore::new(ctx);
+
+        let calling = calling_while_awaiting(
+            &heartbeat,
+            effects.call_request(TransactionalCounting { value: 7 }),
+        )
+        .await;
+
+        assert_eq!(calling, PROBE.as_secs_f64());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn calling_seconds_settled_attempts_equal_elapsed() {
+    let system: Port<dyn LedgerPort> = Port::to(Arc::new(FlakySlowLedger::default()));
+    let elapsed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (ctx, heartbeat) = calling_context(
+        declaration_for::<Call<LedgerWrite>, _>(&system),
+        Some(Arc::new(ElapsedBoundary {
+            elapsed: elapsed.clone(),
+        })),
+    );
+    let mut fx = Effects::<LedgerWritten, Allowed<(LedgerWrite, ())>>::new(ctx);
+
+    fx.call(LedgerWrite { value: 4 })
+        .await
+        .expect("the second attempt succeeds");
+
+    let elapsed: Duration = elapsed.lock().unwrap().iter().sum();
+    assert_eq!(elapsed, Duration::from_secs(8));
+    assert_eq!(
+        heartbeat.activity_seconds().get(StageActivityKind::Calling),
+        elapsed.as_secs_f64()
+    );
 }

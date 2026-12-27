@@ -119,6 +119,7 @@ pub enum ObservationRecord {
     },
     CircuitBreakerMeasurements(CircuitBreakerMeasurements),
     RateLimiterMeasurements(RateLimiterMeasurements),
+    EffectCallMeasurements(EffectCallMeasurements),
     CircuitBreakerSummary {
         unit: StageKey,
         #[serde(flatten)]
@@ -147,14 +148,6 @@ pub enum ObservationRecord {
         events_in_window: u64,
         window_size_ms: u64,
     },
-    BackpressureActivity {
-        window_ms: u64,
-        delayed_events: u64,
-        delay_ms_total: u64,
-        delay_ms_max: u64,
-        min_credit: Option<u64>,
-        limiting_downstream_stage_id: Option<StageId>,
-    },
     ResourceUsage {
         cpu_percent: f64,
         memory_bytes: u64,
@@ -174,14 +167,6 @@ pub enum ObservationRecord {
         last_consumed_event_id: Option<EventId>,
         last_output_event_id: Option<EventId>,
     },
-    EdgeLiveness {
-        upstream: StageId,
-        reader: StageId,
-        state: EdgeLivenessState,
-        idle_ms: DurationMs,
-        last_reader_seq: Option<super::types::SeqNo>,
-        last_event_id: Option<EventId>,
-    },
     HttpSurface {
         snapshot: self::http::HttpSurfaceMetricsSnapshot,
     },
@@ -192,6 +177,7 @@ impl ObservationRecord {
         match self {
             Self::CircuitBreakerMeasurements(measurements) => measurements.capture,
             Self::RateLimiterMeasurements(measurements) => measurements.capture,
+            Self::EffectCallMeasurements(measurements) => measurements.capture,
             _ => None,
         }
     }
@@ -203,6 +189,7 @@ impl ObservationRecord {
         match &mut record {
             Self::CircuitBreakerMeasurements(measurements) => measurements.capture = capture,
             Self::RateLimiterMeasurements(measurements) => measurements.capture = capture,
+            Self::EffectCallMeasurements(measurements) => measurements.capture = capture,
             _ => {}
         }
         record
@@ -219,10 +206,16 @@ pub enum StageActivity {
         event_id: EventId,
         elapsed_ms: DurationMs,
     },
-    /// The canonical deterministic merge is waiting on a quiet input
-    /// (FLOWIP-095d). This is idle-by-rule, never hung: an ordered fan-in
-    /// delivers nothing while any non-exhausted input has no head. `upstream`
-    /// names an input being waited on so operators can debug rate coupling.
+    /// `Calling` is the activity of a stage while its handler waits for the reply of a bound
+    /// system to a call. The handler holds its input during the call.
+    Calling {
+        event_id: EventId,
+        elapsed_ms: DurationMs,
+    },
+    /// The stage reads more than one input and delivers their records in a fixed
+    /// order. It holds a record of one input until each other input has a record
+    /// or ends. `upstream` is the first input that it waits for. A stage that
+    /// holds no record is in `Polling`.
     WaitingOnQuietInput { upstream: Option<StageId> },
     /// An effect call is waiting before its next attempt, on an open circuit
     /// breaker or a retry backoff. The wait is deliberate and adds no blocked
@@ -244,6 +237,7 @@ impl StageActivity {
         match self {
             Self::Polling => StageActivityKind::Polling,
             Self::Processing { .. } => StageActivityKind::Processing,
+            Self::Calling { .. } => StageActivityKind::Calling,
             Self::WaitingOnQuietInput { .. } => StageActivityKind::WaitingOnQuietInput,
             Self::WaitingToRetry => StageActivityKind::WaitingToRetry,
             Self::WaitingForLimiter => StageActivityKind::WaitingForLimiter,
@@ -268,10 +262,11 @@ pub enum StageActivityKind {
     WaitingToRetry,
     WaitingForLimiter,
     Backpressured,
+    Calling,
 }
 
 impl StageActivityKind {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Polling,
         Self::Processing,
         Self::Draining,
@@ -280,6 +275,7 @@ impl StageActivityKind {
         Self::WaitingToRetry,
         Self::WaitingForLimiter,
         Self::Backpressured,
+        Self::Calling,
     ];
 
     pub fn code(self) -> u8 {
@@ -292,6 +288,7 @@ impl StageActivityKind {
             Self::WaitingToRetry => 5,
             Self::WaitingForLimiter => 6,
             Self::Backpressured => 7,
+            Self::Calling => 8,
         }
     }
 
@@ -305,6 +302,7 @@ impl StageActivityKind {
             Self::WaitingToRetry => "waiting_to_retry",
             Self::WaitingForLimiter => "waiting_for_limiter",
             Self::Backpressured => "backpressured",
+            Self::Calling => "calling",
         }
     }
 }
@@ -313,7 +311,7 @@ impl StageActivityKind {
 /// since it started.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct StageActivitySeconds {
-    seconds: [f64; 8],
+    seconds: [f64; 9],
 }
 
 impl StageActivitySeconds {
@@ -334,6 +332,18 @@ impl StageActivitySeconds {
     }
 }
 
+/// `StageLivenessState` is the liveness of a stage at a heartbeat tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageLivenessState {
+    /// `Healthy` is the state when the handler holds no input longer than the warning threshold.
+    Healthy,
+    /// `Suspect` is the state when the handler holds one input longer than the warning threshold.
+    Suspect,
+    /// `Stalled` is the state when the handler holds one input longer than the stall threshold.
+    Stalled,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EdgeLivenessState {
@@ -341,12 +351,11 @@ pub enum EdgeLivenessState {
     Healthy,
     /// Edge is idle: no data observed recently, but the stage is alive.
     Idle,
-    /// Edge is suspect: no data and no heartbeat response within the warning threshold.
+    /// `Suspect` is the state when the handler of the reader holds one input longer than the
+    /// warning threshold.
     Suspect,
     /// Edge appears stalled: handler may be hung or upstream may be down.
     Stalled,
-    /// Edge has recovered from a previous non-healthy state.
-    Recovered,
 }
 
 /// Offering a sample has no journal, acknowledgement, or publication capability.
@@ -382,6 +391,7 @@ pub trait ObservationSource: Send + Sync {
     fn snapshot(&self) -> Vec<ObservabilityContext>;
 }
 
+pub mod call_measurements;
 pub mod control_measurements;
 pub mod families;
 pub mod http;
@@ -389,6 +399,7 @@ pub mod measurement_snapshots;
 pub mod runtime_observability;
 pub mod runtime_snapshot;
 
+pub use call_measurements::{CallDurations, EffectCallMeasurements};
 pub use control_measurements::{CircuitBreakerMeasurements, RateLimiterMeasurements};
 pub use families::{observation_families, ObservationFamily, ObservationSubject};
 pub use http::*;

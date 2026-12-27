@@ -431,6 +431,7 @@ mod tests {
             },
             ingress_evidence: None,
             source_phases: None,
+            reproduced_transition: Default::default(),
             observations: Arc::new(ObservationRegistry::default()),
             host_observations: Arc::new(NoObservations),
 
@@ -485,6 +486,7 @@ mod tests {
             },
             ingress_evidence: None,
             source_phases: None,
+            reproduced_transition: Default::default(),
             observations: Arc::new(ObservationRegistry::default()),
             host_observations: Arc::new(NoObservations),
 

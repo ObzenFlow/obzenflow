@@ -139,6 +139,21 @@ impl Supervisor for TestSelfSupervisor {
         crate::supervised_base::base::register_system(journal, self.writer_id(), descriptor)
     }
 
+    fn transition_record(
+        &self,
+        context: &Self::Context,
+        transition: obzenflow_core::event::payloads::supervisor_transition::SupervisorTransitionFact,
+    ) -> crate::supervised_base::base::TransitionRecord {
+        let journal: Arc<dyn obzenflow_core::Journal<obzenflow_core::event::SystemEvent>> =
+            context.system_journal.clone();
+        crate::supervised_base::base::record_system_transition(
+            journal,
+            self.writer_id(),
+            self.supervisor_kind(),
+            transition,
+        )
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -197,6 +212,21 @@ impl Supervisor for TestHandlerSupervisor {
         let journal: Arc<dyn obzenflow_core::Journal<obzenflow_core::event::SystemEvent>> =
             context.system_journal.clone();
         crate::supervised_base::base::register_system(journal, self.writer_id(), descriptor)
+    }
+
+    fn transition_record(
+        &self,
+        context: &Self::Context,
+        transition: obzenflow_core::event::payloads::supervisor_transition::SupervisorTransitionFact,
+    ) -> crate::supervised_base::base::TransitionRecord {
+        let journal: Arc<dyn obzenflow_core::Journal<obzenflow_core::event::SystemEvent>> =
+            context.system_journal.clone();
+        crate::supervised_base::base::record_system_transition(
+            journal,
+            self.writer_id(),
+            self.supervisor_kind(),
+            transition,
+        )
     }
 
     fn name(&self) -> &str {
@@ -396,6 +426,24 @@ impl Supervisor for ExternalEventTestSelfSupervisor {
         crate::supervised_base::base::register_system(journal, self.writer_id(), descriptor)
     }
 
+    fn transition_record(
+        &self,
+        _context: &Self::Context,
+        transition: obzenflow_core::event::payloads::supervisor_transition::SupervisorTransitionFact,
+    ) -> crate::supervised_base::base::TransitionRecord {
+        let journal: Arc<dyn obzenflow_core::Journal<obzenflow_core::event::SystemEvent>> =
+            Arc::new(
+                terminal_commands::TestJournal::default()
+                    .with_owner(obzenflow_core::JournalOwner::system(SystemId::new_const(1))),
+            );
+        crate::supervised_base::base::record_system_transition(
+            journal,
+            self.writer_id(),
+            self.supervisor_kind(),
+            transition,
+        )
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -478,6 +526,21 @@ impl Supervisor for ExternalEventTestHandlerSupervisor {
         let journal: Arc<dyn obzenflow_core::Journal<obzenflow_core::event::SystemEvent>> =
             Arc::new(terminal_commands::TestJournal::default());
         crate::supervised_base::base::register_system(journal, self.writer_id(), descriptor)
+    }
+
+    fn transition_record(
+        &self,
+        _context: &Self::Context,
+        transition: obzenflow_core::event::payloads::supervisor_transition::SupervisorTransitionFact,
+    ) -> crate::supervised_base::base::TransitionRecord {
+        let journal: Arc<dyn obzenflow_core::Journal<obzenflow_core::event::SystemEvent>> =
+            Arc::new(terminal_commands::TestJournal::default());
+        crate::supervised_base::base::record_system_transition(
+            journal,
+            self.writer_id(),
+            self.supervisor_kind(),
+            transition,
+        )
     }
 
     fn name(&self) -> &str {

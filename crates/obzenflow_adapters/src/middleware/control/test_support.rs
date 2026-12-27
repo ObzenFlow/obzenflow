@@ -103,3 +103,85 @@ fn limiter_measurements(record: ObservationRecord) -> Option<RateLimiterMeasurem
         _ => None,
     }
 }
+
+#[cfg(feature = "test-support")]
+pub(super) mod ticking_stage {
+    use obzenflow_core::event::observability::StageActivityKind;
+    use obzenflow_core::metrics::{ControlUnit, ControlUnitOwner, UnitActivity};
+    use obzenflow_core::StageId;
+    use obzenflow_runtime::effects::InputHolds;
+    use obzenflow_runtime::execution::{RuntimeExecution, RuntimeMode};
+    use obzenflow_runtime::metrics::instrumentation::StageInstrumentation;
+    use obzenflow_runtime::stages::{new_liveness_snapshots, HeartbeatConfig, LivenessSnapshots};
+    use obzenflow_runtime::testing::{spawn_heartbeat, HeartbeatHandle, HeartbeatState};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    pub(in crate::middleware::control) struct TickingStage {
+        stage: StageId,
+        snapshots: LivenessSnapshots,
+        pub(in crate::middleware::control) holds: InputHolds,
+        _heartbeat: HeartbeatHandle,
+    }
+
+    impl TickingStage {
+        pub(in crate::middleware::control) fn new() -> Self {
+            let stage = StageId::new();
+            let snapshots = new_liveness_snapshots();
+            let state = HeartbeatState::new(Vec::new());
+            let heartbeat = spawn_heartbeat(
+                stage,
+                "stage".to_string(),
+                Arc::new(StageInstrumentation::new()),
+                snapshots.clone(),
+                state.clone(),
+                HeartbeatConfig {
+                    interval: Duration::from_secs(1),
+                    ..HeartbeatConfig::default()
+                },
+                RuntimeExecution::new(RuntimeMode::Live, None),
+            );
+            Self {
+                stage,
+                snapshots,
+                holds: InputHolds::new(Vec::new(), Some(state)),
+                _heartbeat: heartbeat,
+            }
+        }
+
+        fn unit(&self, activity: UnitActivity) -> Option<(ControlUnit, bool)> {
+            self.snapshots
+                .get(self.stage)?
+                .unit_activity
+                .into_iter()
+                .find_map(|((unit, measured), open)| (measured == activity).then_some((unit, open)))
+        }
+
+        pub(in crate::middleware::control) fn reading(
+            &self,
+            activity: UnitActivity,
+        ) -> Option<bool> {
+            self.unit(activity).map(|(_, open)| open)
+        }
+
+        pub(in crate::middleware::control) fn unit_owner(
+            &self,
+            activity: UnitActivity,
+        ) -> Option<ControlUnitOwner> {
+            self.unit(activity).map(|(unit, _)| unit.owner)
+        }
+
+        pub(in crate::middleware::control) fn seconds(&self, activity: StageActivityKind) -> f64 {
+            self.snapshots
+                .get(self.stage)
+                .map_or(0.0, |snapshot| snapshot.activity_seconds.get(activity))
+        }
+    }
+
+    pub(in crate::middleware::control) async fn ticks(count: u32) {
+        for _ in 0..count {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            tokio::task::yield_now().await;
+        }
+    }
+}

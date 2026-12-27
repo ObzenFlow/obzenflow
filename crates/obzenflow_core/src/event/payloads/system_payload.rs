@@ -106,6 +106,12 @@ pub enum SystemPayload {
     SupervisorRegistered {
         descriptor: super::supervisor_descriptor::SupervisorDescriptor,
     },
+    /// `SupervisorTransition` is a transition that changed the state of a runtime supervisor.
+    SupervisorTransition {
+        kind: super::supervisor_descriptor::SupervisorKind,
+        #[serde(flatten)]
+        transition: super::supervisor_transition::SupervisorTransitionFact,
+    },
     /// Pipeline lifecycle events
     #[serde(rename = "pipeline_lifecycle")]
     PipelineLifecycle(PipelineLifecycleEvent),
@@ -372,8 +378,26 @@ impl SystemPayload {
     pub const SCHEMA_VERSION: std::num::NonZeroU32 = std::num::NonZeroU32::MIN;
 
     pub fn event_type(&self) -> std::borrow::Cow<'static, str> {
+        use super::supervisor_descriptor::{
+            supervisor_event_type, SupervisionMode, SupervisorKind,
+        };
+        use vocabulary::supervisor;
+
         match self {
             Self::SupervisorRegistered { descriptor } => descriptor.registered_event_type().into(),
+            Self::SupervisorTransition { kind, .. } => {
+                let author = match kind {
+                    SupervisorKind::Pipeline => supervisor::PIPELINE_NAME,
+                    SupervisorKind::MetricsAggregator => supervisor::METRICS_NAME,
+                    _ => return supervisor::TRANSITIONED.into(),
+                };
+                supervisor_event_type(
+                    author,
+                    SupervisionMode::SelfSupervised,
+                    supervisor::TRANSITIONED,
+                )
+                .into()
+            }
             Self::PipelineLifecycle(event) => event.event_type().into(),
             Self::MetricsCoordination(event) => event.event_type().into(),
             Self::IngressRefusal { .. } => vocabulary::ingress::ATTEMPT_REFUSED.into(),

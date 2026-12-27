@@ -159,8 +159,6 @@ impl SupervisorBuilder for MergeBuilder {
             backpressure_readers: self.resources.backpressure_readers.clone(),
             output_contract: self.resources.output_contract.clone(),
             pending: None,
-            backpressure_pulse:
-                crate::stages::common::backpressure_activity_pulse::BackpressureActivityPulse::new(),
             backpressure_stall: Default::default(),
             heartbeat,
             catch_up: CatchUpContext::producing(

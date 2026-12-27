@@ -4,7 +4,6 @@
 
 //! This module contains the components that all stage types use.
 
-pub(crate) mod backpressure_activity_pulse;
 pub mod control_strategies;
 pub(crate) mod cycle_guard;
 pub mod handler_error;
@@ -18,6 +17,7 @@ pub(crate) mod supervision;
 pub use heartbeat::new_liveness_snapshots;
 pub use heartbeat::HeartbeatConfig;
 pub use heartbeat::LivenessSnapshots;
+pub use heartbeat::StageLivenessSnapshot;
 
 // Re-export handler traits for convenience
 pub use handlers::{

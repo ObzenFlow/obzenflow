@@ -45,6 +45,7 @@ pub(crate) struct FlowHandleExtras {
     pub contract_attachments: Option<ContractAttachments>,
     pub ingress_evidence: Option<super::ingress::IngressEvidenceWriter>,
     pub source_phases: Option<SourceExecutionPhases>,
+    pub reproduced_transition: crate::execution::ReproducedTransition,
     pub metrics_journals: Option<crate::metrics::builder::MetricsJournals>,
     pub stage_journals: Vec<(StageId, Arc<dyn Journal<obzenflow_core::ChainEvent>>)>,
     pub system_journals: Vec<Arc<dyn Journal<SystemEvent>>>,
@@ -99,6 +100,7 @@ pub struct FlowHandle {
     /// Host ingress evidence published through this pipeline owner.
     ingress_evidence: Option<super::ingress::IngressEvidenceWriter>,
     source_phases: Option<SourceExecutionPhases>,
+    reproduced_transition: crate::execution::ReproducedTransition,
     metrics_journals: Option<crate::metrics::builder::MetricsJournals>,
     stage_journals: Vec<(StageId, Arc<dyn Journal<obzenflow_core::ChainEvent>>)>,
     system_journals: Vec<Arc<dyn Journal<SystemEvent>>>,
@@ -137,6 +139,11 @@ impl FlowHandle {
     pub fn source_phases(&self) -> Option<SourceExecutionPhases> {
         self.source_phases.clone()
     }
+    /// `FlowHandle::reproduced_transition` returns the mode of a journal reader for a fact that the
+    /// run reproduces. It returns `Skip` for a flow without a runtime execution.
+    pub fn reproduced_transition(&self) -> crate::execution::ReproducedTransition {
+        self.reproduced_transition
+    }
     /// Live journal handles for presentation consumers. Reading them never participates in coordination.
     pub fn stage_journals(&self) -> Vec<(StageId, Arc<dyn Journal<obzenflow_core::ChainEvent>>)> {
         self.stage_journals.clone()
@@ -170,6 +177,7 @@ impl FlowHandle {
             metrics_journals,
             ingress_evidence,
             source_phases,
+            reproduced_transition,
             pipeline_writer_id,
             observations,
             host_observations,
@@ -198,6 +206,7 @@ impl FlowHandle {
             metrics_journals,
             ingress_evidence,
             source_phases,
+            reproduced_transition,
             pipeline_writer_id,
             observations,
             host_observations,

@@ -49,6 +49,8 @@ pub mod builder;
 pub mod config;
 pub mod fsm;
 pub mod handle;
+#[cfg(test)]
+mod lifecycle_tests;
 pub mod supervisor;
 
 // FLOWIP-080c: Composable primitives

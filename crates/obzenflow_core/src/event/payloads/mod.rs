@@ -14,6 +14,7 @@ pub mod source_diagnostic;
 pub mod stage_fatal_payload;
 pub mod stage_processing_failed_payload;
 pub mod supervisor_descriptor;
+pub mod supervisor_transition;
 
 pub mod journal_payload;
 pub mod system_payload;

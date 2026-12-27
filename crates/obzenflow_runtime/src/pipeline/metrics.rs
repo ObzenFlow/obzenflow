@@ -75,23 +75,34 @@ pub(crate) fn control_units(
     let mut units = crate::metrics::control_fold::SeededUnits::default();
     let mut callers: HashMap<ControlUnit, BTreeSet<StageId>> = HashMap::new();
     for info in topology.stages() {
-        let Some(middleware) = info.middleware.as_ref() else {
-            continue;
-        };
         let stage = StageId::from_topology_id(info.id);
-        let owner = members
-            .get(&stage)
-            .map_or(ControlUnitOwner::Stage(stage), |composite| {
-                ControlUnitOwner::Composite(composite.clone())
-            });
-        for attachment in &middleware.attachments {
+        let composite = members.get(&stage);
+        let owner = composite.map_or(ControlUnitOwner::Stage(stage), |composite| {
+            ControlUnitOwner::Composite(composite.clone())
+        });
+        let call_surface = |effect_type: &str| {
+            ControlSurface::of_call(
+                core_stage_type(info.stage_type),
+                &EffectType::new(effect_type),
+            )
+        };
+        for effect_type in info.ports.iter().flat_map(called_effect_types) {
+            units.calls.insert(
+                ControlUnit::new(owner.clone(), call_surface(effect_type)),
+                composite
+                    .cloned()
+                    .unwrap_or_else(|| StageKey::from(info.name.as_str())),
+            );
+        }
+        for attachment in info
+            .middleware
+            .iter()
+            .flat_map(|middleware| &middleware.attachments)
+        {
             let surface = match &attachment.operation {
                 MiddlewareOperation::SourcePoll => ControlSurface::SourcePoll,
                 MiddlewareOperation::Ingress => ControlSurface::Ingress,
-                MiddlewareOperation::Effect { effect_type } => ControlSurface::of_call(
-                    core_stage_type(info.stage_type),
-                    &EffectType::new(effect_type.as_str()),
-                ),
+                MiddlewareOperation::Effect { effect_type } => call_surface(effect_type.as_str()),
                 MiddlewareOperation::SinkDelivery
                 | MiddlewareOperation::Handler
                 | MiddlewareOperation::Stateful
@@ -114,6 +125,21 @@ pub(crate) fn control_units(
         .map(|(unit, _)| unit)
         .collect();
     units
+}
+
+fn called_effect_types(port: &obzenflow_topology::ExternalPortInfo) -> Vec<&str> {
+    use obzenflow_topology::PortRelationInfo;
+    match &port.relation {
+        PortRelationInfo::Asks { requests, .. } => requests
+            .iter()
+            .map(|request| request.effect_type.as_str())
+            .collect(),
+        PortRelationInfo::Delivers { requests, .. } => requests
+            .iter()
+            .map(|request| request.effect_type.as_str())
+            .collect(),
+        PortRelationInfo::Reads { .. } | PortRelationInfo::Receives { .. } => Vec::new(),
+    }
 }
 
 fn core_stage_type(

@@ -271,7 +271,7 @@ impl<C: SinkRole<In>, In: TypedPayload + Send + Sync + 'static> OpenSinkBatch fo
                     .admit_sink_request(
                         &live.effect.identity,
                         core.ctx.parent.view(),
-                        core.input_holds(),
+                        core.call_holds(C::Request::EFFECT_TYPE),
                     )
                     .await
                 {
@@ -650,7 +650,7 @@ async fn group_call<R: SinkRequest>(
     let (holds, progress) = first.effect_recovery(
         &identity.first.cursor,
         head.live.effect.committed_waits,
-        first.recovery_unit(&EffectType::new(R::EFFECT_TYPE)),
+        R::EFFECT_TYPE,
     );
     let boundary = first.ctx.effect_boundary.as_ref();
     let parent = first.ctx.parent.view();

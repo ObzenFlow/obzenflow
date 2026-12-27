@@ -481,6 +481,22 @@ impl Supervisor for CompletionSupervisor {
             descriptor,
         )
     }
+    fn transition_record(
+        &self,
+        context: &Self::Context,
+        transition: obzenflow_core::event::payloads::supervisor_transition::SupervisorTransitionFact,
+    ) -> crate::supervised_base::base::TransitionRecord {
+        let journal: Arc<dyn Journal<ChainEvent>> = context.journal.clone();
+        crate::supervised_base::base::record_stage_transition(
+            journal,
+            obzenflow_core::event::provenance::FlowContext::new(
+                "terminal-worker",
+                StageId::new_const(1),
+            ),
+            transition,
+            Default::default(),
+        )
+    }
     fn name(&self) -> &str {
         "completion-worker"
     }

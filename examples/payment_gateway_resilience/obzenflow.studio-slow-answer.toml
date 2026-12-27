@@ -1,0 +1,73 @@
+# Studio config for a slow answer. Select it with
+#   --config examples/payment_gateway_resilience/obzenflow.studio-slow-answer.toml
+# This file is obzenflow.slow-answer.toml with the [server], [server.cors] and [studio] tables of
+# obzenflow.studio.toml. It keeps the window of 1000 on each edge, so validate_order does not stall
+# before authorize_payment shows stalled.
+# The runtime registers with the phonebook. The browser connects directly to the port of this
+# process. The phonebook never proxies the data path.
+
+[server]
+enabled = true
+host = "127.0.0.1"
+port = 9090
+startup_mode = "manual"
+# The server continues to operate after the run ends, so Studio continues to show the final stage
+# states, metrics and contract results. Use Ctrl-C to stop the server.
+on_terminal = "park"
+
+# The browser loads the Studio bundle from the phonebook origin, so each browser request to this
+# runtime is a cross-origin request. `allow_origins` contains both 127.0.0.1 and localhost because
+# they are different origins.
+[server.cors]
+mode = "allow-list"
+# Port 7010 is the origin of studiod, which serves the bundle. Port 8080 is the origin of
+# `trunk serve` for UI development. Both are loopback origins. 127.0.0.1 and localhost are
+# different origins.
+allow_origins = [
+    "http://127.0.0.1:7010",
+    "http://localhost:7010",
+    "http://127.0.0.1:8080",
+    "http://localhost:8080",
+]
+
+[studio]
+enabled = true
+phonebook_url = "http://127.0.0.1:7010"
+job_id = "payment_gateway"
+advertise_url = "http://127.0.0.1:9090"
+
+# Backpressure is runtime configuration that the operator owns. The runtime resolves it from this
+# file. flow.rs never contains it. The configuration sets the policy. The topology stays in the
+# Rust code. You do not write the topology again in this file.
+#
+# These are the tables for backpressure. The most specific table has priority.
+#   - [runtime.backpressure.flow] is the default for this flow. Use it in most cases.
+#   - [runtime.backpressure] is the default for the application. It applies to each flow in the
+#     process.
+#   - [runtime.backpressure.stages.<upstream>] is the override for one stage.
+#   - [runtime.backpressure.stages.<upstream>.edges.<downstream>] is the override for one edge.
+#
+# One policy for the flow applies to each edge. Add a more specific table only for an exception.
+# The runtime validates scoped keys against the topology. If a stage name or an edge name is not
+# in the topology, the build fails with UnknownStage or UnknownEdge. If you delete this section,
+# backpressure is off on each edge.
+
+[runtime.backpressure.flow]
+mode = "enforce"
+window = 1000
+stall_timeout_ms = 30000
+
+# This table is an exception. authorize_payment calls the slow external gateway, so the outgoing
+# edge of authorize_payment has a longer stall timeout. If a downstream stage is stuck for this
+# timeout, authorize_payment writes a backpressure.stalled fact and fails. The runtime resolves
+# the mode and the window from [runtime.backpressure.flow]. This table overrides only the stall
+# timeout.
+[runtime.backpressure.stages.authorize_payment]
+stall_timeout_ms = 120000
+
+# These are the settings of the application. flow.rs reads them as `PaymentSettings` when it builds
+# the flow. `processor` selects the system behind the payment gateway port. The simulated processor
+# keeps its call log at `processor_calls`.
+[app]
+processor = "slow_answer"
+processor_calls = "target/gateway-calls.jsonl"

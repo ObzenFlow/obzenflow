@@ -7,6 +7,9 @@
 use crate::pipeline::termination::ExecutionOutcome;
 use crate::pipeline::{FlowStopMode, PipelineControl, PipelineState};
 use crate::stages::common::stage_handle::{StageAck, StageExit, StageFailure};
+use obzenflow_core::event::payloads::supervisor_transition::{
+    SupervisorEventName, SupervisorStateName,
+};
 use obzenflow_fsm::{EventVariant, StateVariant};
 
 #[derive(Clone, Debug, PartialEq, StateVariant)]
@@ -86,6 +89,63 @@ pub(crate) enum PipelineFsmEvent {
         message: String,
     },
     ObservationEnded,
+}
+
+impl From<&PipelineFsmState> for SupervisorStateName {
+    fn from(state: &PipelineFsmState) -> Self {
+        match state {
+            PipelineFsmState::Created => Self::Created,
+            PipelineFsmState::Registering => Self::Registering,
+            PipelineFsmState::InitializingStages => Self::InitializingStages,
+            PipelineFsmState::StartingConsumers => Self::StartingConsumers,
+            PipelineFsmState::PublishingReady => Self::PublishingReady,
+            PipelineFsmState::ReadyForRun => Self::ReadyForRun,
+            PipelineFsmState::PublishingStart => Self::PublishingStart,
+            PipelineFsmState::StartingSources => Self::StartingSources,
+            PipelineFsmState::PublishingRunning => Self::PublishingRunning,
+            PipelineFsmState::Running => Self::Running,
+            PipelineFsmState::Draining => Self::Draining,
+            PipelineFsmState::CancellingChildren => Self::CancellingChildren,
+            PipelineFsmState::FailingChildren { .. } => Self::FailingChildren,
+            PipelineFsmState::PublishingTerminal => Self::PublishingTerminal,
+            PipelineFsmState::FinalizingMetrics => Self::FinalizingMetrics,
+            PipelineFsmState::PublishingFinalMarker => Self::PublishingFinalMarker,
+            PipelineFsmState::Finished { .. } => Self::Finished,
+        }
+    }
+}
+
+impl From<&PipelineFsmEvent> for SupervisorEventName {
+    fn from(event: &PipelineFsmEvent) -> Self {
+        match event {
+            PipelineFsmEvent::Bootstrap => Self::Bootstrap,
+            PipelineFsmEvent::RegistrationCompleted => Self::RegistrationCompleted,
+            PipelineFsmEvent::Start => Self::Start,
+            PipelineFsmEvent::GracefulStop { .. } => Self::GracefulStop,
+            PipelineFsmEvent::Cancel => Self::Cancel,
+            PipelineFsmEvent::Abort { .. } => Self::Abort,
+            PipelineFsmEvent::ChildAcknowledged(_) => Self::ChildAcknowledged,
+            PipelineFsmEvent::ChildFailed(_) => Self::ChildFailed,
+            PipelineFsmEvent::ChildExited(_) => Self::ChildExited,
+            PipelineFsmEvent::ChildHeld(_) => Self::ChildHeld,
+            PipelineFsmEvent::ChildCaughtUp(_) => Self::ChildCaughtUp,
+            PipelineFsmEvent::StagesCrossed => Self::StagesCrossed,
+            PipelineFsmEvent::RecordingEnded => Self::RecordingEnded,
+            PipelineFsmEvent::MetricsReady(_) => Self::MetricsReady,
+            PipelineFsmEvent::MetricsExited(_) => Self::MetricsExited,
+            PipelineFsmEvent::ReadyPublished => Self::ReadyPublished,
+            PipelineFsmEvent::StartPublished => Self::StartPublished,
+            PipelineFsmEvent::RunningPublished => Self::RunningPublished,
+            PipelineFsmEvent::TerminalPublished => Self::TerminalPublished,
+            PipelineFsmEvent::FinalizationCompleted { .. } => Self::FinalizationCompleted,
+            PipelineFsmEvent::GracefulStopExpired => Self::GracefulStopExpired,
+            PipelineFsmEvent::StageCleanupExpired => Self::StageCleanupExpired,
+            PipelineFsmEvent::MetricsExpired => Self::MetricsExpired,
+            PipelineFsmEvent::PhaseSatisfied => Self::PhaseSatisfied,
+            PipelineFsmEvent::OperationalFailure { .. } => Self::OperationalFailure,
+            PipelineFsmEvent::ObservationEnded => Self::ObservationEnded,
+        }
+    }
 }
 
 impl From<PipelineControl> for PipelineFsmEvent {

@@ -5,7 +5,7 @@
 //! Ordinary journal guarantees and acknowledgement admission.
 use super::support::{make_fsm_context, new_system_journal};
 use crate::pipeline::fsm::{
-    build_pipeline_fsm_with_initial, PipelineFsmEvent as E, PipelineFsmState as S,
+    build_pipeline_fsm_with_initial, PipelineAction, PipelineFsmEvent as E, PipelineFsmState as S,
 };
 use crate::stages::common::stage_handle::{StageAck, StageMilestone};
 use obzenflow_core::event::SystemEventFactory;
@@ -176,7 +176,16 @@ pub async fn initialization_requires_all_child_acknowledgements(
     }
     let actions = fsm.handle(E::PhaseSatisfied, &mut ctx).await.unwrap();
     assert_eq!(fsm.state(), &S::StartingConsumers);
-    assert_eq!(actions.len(), 1);
+    assert!(
+        matches!(
+            actions.as_slice(),
+            [
+                PipelineAction::RecordTransition(_),
+                PipelineAction::StartConsumers
+            ]
+        ),
+        "{actions:?}"
+    );
 }
 
 pub async fn child_acknowledgement_carries_causality_to_parent_publication(

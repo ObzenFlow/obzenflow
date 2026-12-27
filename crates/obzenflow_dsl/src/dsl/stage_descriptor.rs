@@ -3688,6 +3688,7 @@ mod tests {
             backpressure_readers: Default::default(),
             backpressure_registry,
             liveness_snapshots: LivenessSnapshots::new(),
+            unit_calls: obzenflow_runtime::metrics::unit_calls::UnitCalls::new("cb_source".into()),
             runtime_execution: obzenflow_runtime::execution::RuntimeExecution::new(
                 obzenflow_runtime::execution::RuntimeMode::Live,
                 None,

@@ -4,10 +4,12 @@
 
 use super::support::*;
 use crate::middleware::control::resilience::EffectPlanFactory;
+use crate::middleware::control::test_support::ticking_stage::{ticks, TickingStage};
 use crate::middleware::control::{
     circuit_breaker, rate_limit, retry, CircuitBreaker, OnRefusal, Retry,
 };
 use crate::middleware::MiddlewareFactory;
+use obzenflow_core::metrics::{ControlUnitOwner, UnitActivity};
 use obzenflow_runtime::backpressure::{BackpressurePlan, BackpressureRegistry};
 use obzenflow_runtime::effects::InputHolds;
 use obzenflow_runtime::runtime_config::{CIRCUIT_BREAKER_OPEN_FOR_MODE_KEY, RETRY_ON_REFUSAL_KEY};
@@ -458,6 +460,51 @@ async fn rate_limited_probe_waits_retry_after() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn probe_after_sibling_close_backs_off() {
+    for probes in [1, 2] {
+        let (_, _, map_boundary, _, reduce_boundary) =
+            composite_members(plan(breaker(10).probes(probes), quick_retry()).as_ref());
+        open_breaker(&map_boundary, 1).await;
+        tokio::time::advance(Duration::from_millis(10)).await;
+        let started = Instant::now();
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let answer = Arc::new(tokio::sync::Notify::new());
+        let throttled = {
+            let (calls, answer) = (calls.clone(), answer.clone());
+            RepeatableEffectOperation::new(move || {
+                let mut calls = calls.lock().unwrap();
+                calls.push(started.elapsed().as_millis());
+                let (call, answer) = (calls.len(), answer.clone());
+                async move {
+                    match call {
+                        1 => {
+                            answer.notified().await;
+                            Err(EffectError::RateLimited {
+                                message: "slow down".to_string(),
+                                retry_after: Duration::from_millis(50),
+                            })
+                        }
+                        2 => Err(timeout()),
+                        _ => Ok(Vec::new()),
+                    }
+                }
+            })
+        };
+        let throttled = tokio::spawn(async move { call(&map_boundary, 2, throttled).await });
+        if probes == 1 {
+            answer.notify_one();
+        }
+        tokio::task::yield_now().await;
+        assert!(call(&reduce_boundary, 3, ok_execute()).await.succeeded());
+        answer.notify_one();
+
+        assert!(throttled.await.expect("the throttled call").succeeded());
+
+        assert_eq!(*calls.lock().unwrap(), [0, 50, 60], "{probes} probes");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn closed_breaker_backoff_commits_one_group() {
     let boundary = waiting_boundary(circuit_breaker().consecutive_failures(5), quick_retry());
 
@@ -868,4 +915,112 @@ async fn fixed_mode_config_disables_growth() {
 
     assert!(waited.succeeded());
     assert_eq!(waited.cooldowns(), [10, 10]);
+}
+
+fn held_probe(release: Arc<tokio::sync::Notify>) -> RepeatableEffectOperation {
+    RepeatableEffectOperation::new(move || {
+        let release = release.clone();
+        async move {
+            release.notified().await;
+            Ok(Vec::new())
+        }
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn probe_mark_on_slot_release_ends() {
+    let boundary = waiting_boundary(breaker(10), quick_retry());
+    open_breaker(&boundary, 1).await;
+    tokio::time::advance(Duration::from_millis(10)).await;
+    let stage = TickingStage::new();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let operation = held_probe(release.clone()).with_input_holds(stage.holds.clone());
+    let probing = tokio::spawn(async move { call(&boundary, 2, operation).await });
+    tokio::task::yield_now().await;
+    ticks(2).await;
+    assert_eq!(
+        stage.reading(UnitActivity::ProbeInProgress),
+        Some(true),
+        "the probe holds its slot"
+    );
+
+    release.notify_one();
+    assert!(probing.await.expect("probe").succeeded());
+    ticks(1).await;
+
+    assert_eq!(stage.reading(UnitActivity::ProbeInProgress), Some(false));
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_open_breaker_marks_breaker_wait() {
+    let boundary = waiting_boundary(breaker(10_000), quick_retry());
+    open_breaker(&boundary, 1).await;
+    let stage = TickingStage::new();
+    let operation = ok_execute().with_input_holds(stage.holds.clone());
+    let waiting = tokio::spawn(async move { call(&boundary, 2, operation).await });
+    tokio::task::yield_now().await;
+
+    ticks(2).await;
+
+    assert_eq!(stage.reading(UnitActivity::WaitingForBreaker), Some(true));
+    tokio::time::advance(Duration::from_secs(10)).await;
+    assert!(waiting.await.expect("the waited call").succeeded());
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_backoff_marks_waiting_to_retry() {
+    let boundary = waiting_boundary(
+        circuit_breaker().consecutive_failures(5),
+        retry().fixed_delay(Duration::from_secs(5)).max_attempts(2),
+    );
+    let stage = TickingStage::new();
+    let operation = scripted_operation(Arc::new(AtomicUsize::new(0)), |call| {
+        if call == 1 {
+            Err(timeout())
+        } else {
+            Ok(Vec::new())
+        }
+    })
+    .with_input_holds(stage.holds.clone());
+    let retrying = tokio::spawn(async move { call(&boundary, 1, operation).await });
+    tokio::task::yield_now().await;
+
+    ticks(2).await;
+
+    assert_eq!(stage.reading(UnitActivity::WaitingToRetry), Some(true));
+    tokio::time::advance(Duration::from_secs(5)).await;
+    assert!(retrying.await.expect("the retried call").succeeded());
+}
+
+#[tokio::test(start_paused = true)]
+async fn breaker_change_during_wait_ends_mark() {
+    let (_, _, map_boundary, _, reduce_boundary) =
+        composite_members(plan(growing_breaker(), quick_retry()).as_ref());
+    open_breaker(&map_boundary, 1).await;
+    tokio::time::advance(Duration::from_millis(10)).await;
+    let release = Arc::new(tokio::sync::Notify::new());
+    let probe = held_probe(release.clone());
+    let probing = tokio::spawn(async move { call(&map_boundary, 2, probe).await });
+    tokio::task::yield_now().await;
+    let reduce = TickingStage::new();
+    let operation = ok_execute().with_input_holds(reduce.holds.clone());
+    let behind = tokio::spawn(async move { call(&reduce_boundary, 3, operation).await });
+    tokio::task::yield_now().await;
+    ticks(2).await;
+    assert_eq!(
+        reduce.reading(UnitActivity::WaitingForBreaker),
+        Some(true),
+        "the call waits behind the probe"
+    );
+    assert_eq!(
+        reduce.unit_owner(UnitActivity::WaitingForBreaker),
+        Some(ControlUnitOwner::Composite("digest".into()))
+    );
+
+    release.notify_one();
+    assert!(probing.await.expect("probe").succeeded());
+    assert!(behind.await.expect("call behind the probe").succeeded());
+    ticks(1).await;
+
+    assert_eq!(reduce.reading(UnitActivity::WaitingForBreaker), Some(false));
 }

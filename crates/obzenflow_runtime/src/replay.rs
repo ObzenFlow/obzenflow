@@ -40,6 +40,7 @@ pub struct ReplayMember {
 
 struct MemberCursor {
     member: ReplayMember,
+    head: Option<ReplayableRecord>,
     eof_kind: Option<EofKind>,
     exhausted: bool,
 }
@@ -98,6 +99,7 @@ pub struct ReplayDriver {
     /// The replayed archive's journal first, then the ancestors a resume
     /// merges with, nearest first (FLOWIP-134i B6).
     members: Vec<MemberCursor>,
+    ending: Vec<usize>,
     replayed_events: u64,
     skipped_events: u64,
     archived_eof_kind: Option<EofKind>,
@@ -130,10 +132,12 @@ impl ReplayDriver {
                 .chain(ancestors)
                 .map(|member| MemberCursor {
                     member,
+                    head: None,
                     eof_kind: None,
                     exhausted: false,
                 })
                 .collect(),
+            ending: Vec::new(),
             replayed_events: 0,
             skipped_events: 0,
             archived_eof_kind: None,
@@ -154,32 +158,37 @@ impl ReplayDriver {
         self.archived_eof_kind
     }
 
+    /// `ReplayDriver::next_replayed_event` returns the next record that the members agree on. When
+    /// its future drops before it returns, the next call returns the same record.
     pub async fn next_replayed_event(
         &mut self,
         flow_context: FlowContext,
     ) -> Result<Option<ReplayedEvent>, ReplayError> {
-        let mut copies = Vec::new();
-        let mut ending = Vec::new();
         for (index, cursor) in self.members.iter_mut().enumerate() {
-            if cursor.exhausted {
+            if cursor.exhausted || cursor.head.is_some() {
                 continue;
             }
-            match cursor.next_replayable(&mut self.skipped_events).await? {
-                Some(record) => copies.push((index, record)),
-                None => {
-                    cursor.exhausted = true;
-                    ending.push(index);
-                }
+            cursor.head = cursor.next_replayable(&mut self.skipped_events).await?;
+            if cursor.head.is_none() {
+                cursor.exhausted = true;
+                self.ending.push(index);
             }
         }
 
+        let copies: Vec<_> = self
+            .members
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(index, cursor)| Some((index, cursor.head.take()?)))
+            .collect();
         let mut copies = copies.into_iter();
         let Some((newest, record)) = copies.next() else {
-            if let Some(oldest) = ending.iter().max() {
+            if let Some(oldest) = self.ending.iter().max() {
                 self.archived_eof_kind = self.members[*oldest].eof_kind;
             }
             return Ok(None);
         };
+        self.ending.clear();
         for (index, copy) in copies {
             if copy.authored.id != record.authored.id {
                 return Err(self.members[index].corrupted(format!(

@@ -51,7 +51,7 @@ pub struct RateLimiterMeasurements {
     pub utilization: f64,
 }
 
-fn unit_fields<S: SerializeStruct>(
+pub(super) fn unit_fields<S: SerializeStruct>(
     fields: &mut S,
     unit: &StageKey,
     surface: &ControlSurface,

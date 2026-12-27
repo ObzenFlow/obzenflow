@@ -9,6 +9,9 @@ use obzenflow_core::event::context::StageType;
 use obzenflow_core::event::payloads::flow_control_payload::{
     EofCause, EofKind, FlowControlPayload,
 };
+use obzenflow_core::event::payloads::supervisor_transition::{
+    SupervisorEventName as V, SupervisorStateName as N,
+};
 use obzenflow_core::event::vector_clock::VectorClock;
 use obzenflow_core::event::{ChainEventFactory, ChainPayload};
 use obzenflow_core::journal::Journal;
@@ -26,7 +29,6 @@ use crate::feed_plan::OutcomeContract;
 use crate::messaging::upstream_subscription::ReaderFrontier;
 use crate::messaging::DeliveredRecord;
 use crate::metrics::instrumentation::StageInstrumentation;
-use crate::stages::common::backpressure_activity_pulse::BackpressureActivityPulse;
 use crate::stages::common::control_strategies::JonestownSignalStrategy;
 use crate::stages::common::supervision::catch_up::test_support::{
     caught_up_through, context, open_at, RecordingJournal,
@@ -71,7 +73,6 @@ impl Merge {
             backpressure_readers: HashMap::new(),
             output_contract: OutcomeContract::empty(),
             pending: None,
-            backpressure_pulse: BackpressureActivityPulse::new(),
             backpressure_stall: Default::default(),
             heartbeat: None,
             catch_up: context(stage_id, "trades", execution, Some(journal)),
@@ -112,9 +113,9 @@ impl Merge {
             .handle(MergeEvent::DrainComplete, &mut self.ctx)
             .await
             .expect("the merge drains");
-        match actions.into_iter().next() {
+        match actions.into_iter().nth(1) {
             Some(MergeAction::AuthorEof { kind, clock, .. }) => (kind, clock),
-            other => panic!("the merge authors its EOF first, found {other:?}"),
+            other => panic!("the merge authors its EOF after its record, found {other:?}"),
         }
     }
 
@@ -124,9 +125,9 @@ impl Merge {
             .handle(MergeEvent::DrainComplete, &mut self.ctx)
             .await
             .expect("the merge drains");
-        match actions.into_iter().next() {
+        match actions.into_iter().nth(1) {
             Some(MergeAction::AuthorEof { cause, .. }) => cause,
-            other => panic!("the merge authors its EOF first, found {other:?}"),
+            other => panic!("the merge authors its EOF after its record, found {other:?}"),
         }
     }
 
@@ -150,6 +151,9 @@ fn shape(action: &MergeAction) -> String {
         MergeAction::SendCompletion => "completion".to_string(),
         MergeAction::SendFailure { .. } => "failure".to_string(),
         MergeAction::Cleanup => "cleanup".to_string(),
+        MergeAction::Host(SupervisorAction::RecordTransition(fact)) => {
+            format!("record {:?}", fact.to_state)
+        }
         MergeAction::Host(SupervisorAction::CloseMailbox) => "close_mailbox".to_string(),
         MergeAction::Host(SupervisorAction::SettlePublications) => "settle".to_string(),
         MergeAction::Host(SupervisorAction::Emit(event)) => {
@@ -250,7 +254,7 @@ async fn a_first_phase_that_ends_naturally_reads_the_held_producers() {
     let actions = merge
         .send(eof(StageId::new(), EofKind::Natural, true, not_crossing()))
         .await;
-    assert_eq!(actions, ["forward"]);
+    assert_eq!(actions, ["record LastPhase", "forward"]);
     assert_eq!(merge.state().variant_name(), "LastPhase");
 }
 
@@ -330,7 +334,7 @@ async fn each_way_into_draining_releases_the_merge_inputs() {
         left_open
             .send(eof(StageId::new(), EofKind::Poison, true, not_crossing()))
             .await,
-        ["forward", "release"]
+        ["record Draining", "forward", "release"]
     );
     assert_eq!(left_open.state().variant_name(), "Draining");
 
@@ -339,7 +343,7 @@ async fn each_way_into_draining_releases_the_merge_inputs() {
         ended
             .send(eof(StageId::new(), EofKind::Natural, true, not_crossing()))
             .await,
-        ["forward", "release"]
+        ["record Draining", "forward", "release"]
     );
     assert_eq!(ended.state().variant_name(), "Draining");
 }
@@ -358,6 +362,7 @@ async fn the_drain_authors_the_merge_eof_then_completes() {
     assert_eq!(
         merge.send(MergeEvent::DrainComplete).await,
         [
+            "record Finalizing",
             "author_eof Truncated",
             "completion",
             "cleanup",
@@ -444,6 +449,84 @@ async fn every_merge_state_keeps_its_name() {
             "Failed",
             "Cancelling",
             "Cancelled",
+        ]
+    );
+}
+
+async fn transition_facts(merge: &mut Merge, events: Vec<MergeEvent>) -> Vec<(N, V, N)> {
+    let mut facts = Vec::new();
+    for event in events {
+        let actions = merge
+            .machine
+            .handle(event, &mut merge.ctx)
+            .await
+            .expect("the merge machine handles the fact");
+        facts.extend(actions.iter().filter_map(|action| match action {
+            MergeAction::Host(SupervisorAction::RecordTransition(fact)) => {
+                Some((fact.from_state, fact.event, fact.to_state))
+            }
+            _ => None,
+        }));
+    }
+    facts
+}
+
+#[tokio::test]
+async fn merge_transitions_write_ordered_facts() {
+    use crate::stages::common::stage_handle::FORCE_SHUTDOWN_MESSAGE;
+    let mut drained = Merge::resumed(MergeState::Created);
+    let mut facts = transition_facts(
+        &mut drained,
+        vec![
+            MergeEvent::Initialize,
+            MergeEvent::InitializationCompleted,
+            MergeEvent::Ready,
+            MergeEvent::ActivationCompleted,
+            eof(StageId::new(), EofKind::Natural, false, not_crossing()),
+            eof(StageId::new(), EofKind::Natural, true, not_crossing()),
+            eof(StageId::new(), EofKind::Natural, true, not_crossing()),
+            MergeEvent::DrainComplete,
+            MergeEvent::FinalizationCompleted,
+        ],
+    )
+    .await;
+    assert_eq!(drained.state().variant_name(), "Drained");
+    let mut failed = Merge::resumed(first_phase());
+    facts.extend(
+        transition_facts(
+            &mut failed,
+            vec![
+                eof(StageId::new(), EofKind::Poison, true, not_crossing()),
+                MergeEvent::Error("lost".into()),
+                MergeEvent::TerminationSettled,
+            ],
+        )
+        .await,
+    );
+    let mut cancelled = Merge::resumed(MergeState::LastPhase(MergeInputs::default()));
+    facts.extend(
+        transition_facts(
+            &mut cancelled,
+            vec![
+                MergeEvent::Error(FORCE_SHUTDOWN_MESSAGE.into()),
+                MergeEvent::TerminationSettled,
+            ],
+        )
+        .await,
+    );
+    assert_eq!(
+        facts,
+        [
+            (N::Created, V::Initialize, N::Initializing),
+            (N::Initializing, V::InitializationCompleted, N::Initialized),
+            (N::Initialized, V::Ready, N::Starting),
+            (N::Starting, V::ActivationCompleted, N::FirstPhase),
+            (N::FirstPhase, V::EofRead, N::LastPhase),
+            (N::LastPhase, V::EofRead, N::Draining),
+            (N::Draining, V::DrainComplete, N::Finalizing),
+            (N::FirstPhase, V::EofRead, N::Draining),
+            (N::Draining, V::Error, N::Failing),
+            (N::LastPhase, V::Error, N::Cancelling),
         ]
     );
 }

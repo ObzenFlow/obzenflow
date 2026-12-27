@@ -74,6 +74,9 @@ use obzenflow::systems::Port;
 use obzenflow_core::event::observability::{FlowLatency, ObservabilityContext};
 use obzenflow_core::event::payloads::execution_payload::{ReattachGuarantee, SourceReattachedFact};
 use obzenflow_core::event::payloads::flow_control_payload::EofKind;
+use obzenflow_core::event::payloads::supervisor_transition::{
+    SupervisorEventName, SupervisorTransitionFact,
+};
 use obzenflow_core::event::vector_clock::CausalOrderingService;
 use obzenflow_core::event::CorrelationContext;
 use obzenflow_core::EventId;
@@ -1407,6 +1410,25 @@ impl Archive {
             })
     }
 
+    fn transitions(&self) -> BTreeMap<String, Vec<SupervisorTransitionFact>> {
+        let mut transitions: BTreeMap<String, Vec<SupervisorTransitionFact>> = BTreeMap::new();
+        for record in &self.records {
+            if let (Some(stage), RunRecordData::Chain(row)) =
+                (&record.journal.stage, &record.record)
+            {
+                if let ChainPayload::Execution(ExecutionPayload::SupervisorTransition(fact)) =
+                    &row.payload
+                {
+                    transitions
+                        .entry(stage.key.clone())
+                        .or_default()
+                        .push(*fact);
+                }
+            }
+        }
+        transitions
+    }
+
     fn facts<'a, T: TypedPayload + DeserializeOwned + 'a>(
         &'a self,
         stage: &'a str,
@@ -1915,6 +1937,48 @@ impl History {
                     handoff[..at].last() == Some(&"catch_up")
                         && handoff[at + 1..].iter().all(|row| *row == "order"),
                     "{name} {dir}: {handoff:?}"
+                );
+            }
+            let transitions = archive.transitions();
+            let writers: BTreeSet<_> = archive
+                .records
+                .iter()
+                .filter_map(|record| record.journal.stage.as_ref())
+                .map(|stage| &stage.key)
+                .collect();
+            assert_eq!(
+                transitions.keys().collect::<BTreeSet<_>>(),
+                writers,
+                "{name} {dir}: each stage writes transition facts"
+            );
+            for (stage, facts) in transitions {
+                assert_eq!(
+                    facts.first().map(|fact| fact.event),
+                    Some(SupervisorEventName::Initialize),
+                    "{name} {dir}: {stage} opens on a transition fact of its own run"
+                );
+                assert!(
+                    facts
+                        .windows(2)
+                        .all(|pair| pair[0].to_state == pair[1].from_state),
+                    "{name} {dir}: the transition facts of {stage} form one chain"
+                );
+                assert_eq!(
+                    facts
+                        .iter()
+                        .filter(|fact| fact.event == SupervisorEventName::Initialize)
+                        .count(),
+                    1,
+                    "{name} {dir}: {stage} writes the transition facts of its own run only"
+                );
+            }
+            if let Some((parent, _)) = archive
+                .link()
+                .and_then(|link| self.runs.iter().find(|(run, _)| run.dir == link))
+            {
+                assert!(
+                    parent.transitions().values().any(|facts| !facts.is_empty()),
+                    "{name} {dir}: the parent run has transition facts to read past"
                 );
             }
         }
@@ -4399,6 +4463,18 @@ mod payment_demo {
             retry_recorded(&resumed_archive),
             "{name}: the payment.authorize entry counts the recovery facts of the archive"
         );
+        assert!(
+            resumed_archive
+                .rows("authorize_payment", RunJournalKind::Data)
+                .filter(|row| matches!(
+                    row.payload,
+                    ChainPayload::Execution(ExecutionPayload::Recovery(_))
+                ))
+                .all(|row| {
+                    row.envelope.provenance.event.recovery_unit.as_ref() == Some(&authorize_unit())
+                }),
+            "{name}: each recovery record of the resumed run carries its unit"
+        );
         let check = verify_call_logs(
             &[killed.clone(), resumed.clone()],
             &[gateway_calls(&scenario)],
@@ -4470,14 +4546,18 @@ mod payment_demo {
     }
 
     #[cfg(feature = "prometheus")]
-    mod scraped {
+    pub(super) mod scraped {
         use super::*;
         use obzenflow_core::event::payloads::execution_payload::{
-            RateLimiterFact, RateLimiterMode,
+            CircuitBreakerFact, RateLimiterFact, RateLimiterMode,
         };
 
         fn scraped(name: &str) -> Scenario {
-            let mut scenario = Scenario::for_graph(name, Graph::MeteredPaymentDemo);
+            served(name, Graph::MeteredPaymentDemo)
+        }
+
+        pub(crate) fn served(name: &str, graph: Graph) -> Scenario {
+            let mut scenario = Scenario::for_graph(name, graph);
             scenario.http = Some(
                 std::net::TcpListener::bind("127.0.0.1:0")
                     .and_then(|listener| listener.local_addr())
@@ -4487,26 +4567,43 @@ mod payment_demo {
             scenario
         }
 
-        fn parked(mut args: Vec<String>) -> Vec<String> {
+        pub(crate) fn parked(mut args: Vec<String>) -> Vec<String> {
             args.extend(["--server-on-terminal".into(), "park".into()]);
             args
         }
 
-        fn authorize_series(scrape: &str, family: &str) -> Option<f64> {
+        pub(crate) fn series(scrape: &str, family: &str, labels: &[&str]) -> Option<f64> {
             let prefix = format!("{family}{{");
             scrape
                 .lines()
                 .filter(|line| line.starts_with(&prefix))
-                .find(|line| {
-                    line.contains("stage=\"authorize_payment\"")
-                        && line.contains("surface=\"effect\"")
-                        && line.contains("effect_type=\"payment.authorize\"")
-                })
+                .find(|line| labels.iter().all(|label| line.contains(label)))
                 .and_then(|line| line.rsplit(' ').next())
                 .and_then(|value| value.parse().ok())
         }
 
+        fn authorize_series(scrape: &str, family: &str) -> Option<f64> {
+            let unit = [
+                "stage=\"authorize_payment\"",
+                "surface=\"effect\"",
+                "effect_type=\"payment.authorize\"",
+            ];
+            series(scrape, family, &unit)
+        }
+
         async fn scrape_parked(child: Child, scenario: &Scenario, name: &str) -> (PathBuf, String) {
+            scrape_settled(child, scenario, name, |scrape| {
+                authorize_series(scrape, "obzenflow_rate_limiter_delayed_total")
+            })
+            .await
+        }
+
+        pub(crate) async fn scrape_settled(
+            child: Child,
+            scenario: &Scenario,
+            name: &str,
+            measured: impl Fn(&str) -> Option<f64>,
+        ) -> (PathBuf, String) {
             let run = child.run().await;
             let deadline = Instant::now() + Duration::from_secs(120);
             while !Archive::try_read(&run)
@@ -4533,11 +4630,11 @@ mod payment_demo {
                     _ => None,
                 };
                 if let Some(text) = text {
-                    let delay = authorize_series(&text, "obzenflow_rate_limiter_delayed_total");
-                    if delay.is_some() && delay == previous {
+                    let current = measured(&text);
+                    if current.is_some() && current == previous {
                         break text;
                     }
-                    previous = delay;
+                    previous = current;
                 }
                 assert!(
                     Instant::now() < deadline,
@@ -4631,6 +4728,372 @@ mod payment_demo {
             assert!(
                 (seconds - delay_ms as f64 / 1000.0).abs() < 1e-6,
                 "{name}: the delay {seconds} is the {delay_ms} ms of the archive's waits"
+            );
+        }
+
+        fn reproduced_and_made_attempts(archive: &Archive) -> (usize, usize) {
+            let (reproduced, made): (Vec<_>, Vec<_>) = archive
+                .rows("authorize_payment", RunJournalKind::Data)
+                .filter(|row| {
+                    matches!(
+                        &row.payload,
+                        ChainPayload::Execution(ExecutionPayload::CircuitBreaker(
+                            CircuitBreakerFact::AttemptSettled { surface, .. },
+                        )) if *surface == authorize_unit()
+                    )
+                })
+                .map(|row| row.authored())
+                .partition(|event| event.replay_context.is_some());
+            (reproduced.len(), made.len())
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn resume_scrape_omits_reproduced_calls() {
+            let name = "payment_resume_calls";
+            let scenario = scraped(name);
+            let child = Child::spawn(&scenario, Vec::new(), None);
+            let killed = child.run().await;
+            until(&killed, name, |archive: &Archive| {
+                reproduced_and_made_attempts(archive).1 > 1
+            })
+            .await;
+            child.signal(Signal::Kill);
+            assert!(!child.exit().await.success(), "{name}: the kill lands");
+
+            let (resumed, scrape) = scrape_parked(
+                Child::spawn(&scenario, parked(resume(&killed)), None),
+                &scenario,
+                name,
+            )
+            .await;
+
+            let (reproduced, made) = reproduced_and_made_attempts(&Archive::read(&resumed).await);
+            assert!(
+                reproduced > 0,
+                "{name}: the resume reproduces the calls of the killed run"
+            );
+            let ended: f64 = ["succeeded", "failed"]
+                .iter()
+                .filter_map(|outcome| {
+                    series(
+                        &scrape,
+                        "obzenflow_effect_duration_seconds_count",
+                        &[
+                            "stage=\"authorize_payment\"",
+                            &format!("outcome=\"{outcome}\""),
+                        ],
+                    )
+                })
+                .sum();
+            assert_eq!(
+                ended, made as f64,
+                "{name}: the families count the calls of the resumed process:\n{scrape}"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn replay_scrape_returns_zero_calls() {
+            let (_, live_scrape, replay_scrape) =
+                live_and_replay_scrapes("payment_replay_calls").await;
+            let totals = |scrape: &str| -> Vec<f64> {
+                scrape
+                    .lines()
+                    .filter(|line| line.starts_with("obzenflow_effect_calls_total{"))
+                    .map(|line| line.rsplit(' ').next().unwrap().parse().unwrap())
+                    .collect()
+            };
+            assert!(
+                totals(&live_scrape).iter().any(|total| *total > 0.0),
+                "the live run counts its calls:\n{live_scrape}"
+            );
+            let replayed = totals(&replay_scrape);
+            assert_eq!(replayed.len(), totals(&live_scrape).len());
+            assert!(
+                replayed.iter().all(|total| *total == 0.0),
+                "the replay makes no call:\n{replay_scrape}"
+            );
+        }
+
+        const UNIT_ACTIVITY_FAMILIES: [&str; 4] = [
+            "obzenflow_circuit_breaker_probe_in_progress",
+            "obzenflow_circuit_breaker_waiting",
+            "obzenflow_rate_limiter_waiting",
+            "obzenflow_retry_waiting",
+        ];
+
+        fn unit_activity_lines(scrape: &str) -> Vec<&str> {
+            scrape
+                .lines()
+                .filter(|line| {
+                    UNIT_ACTIVITY_FAMILIES.iter().any(|family| {
+                        line.strip_prefix(family)
+                            .is_some_and(|rest| rest.starts_with('{'))
+                    })
+                })
+                .collect()
+        }
+
+        async fn scrapes_while_running(
+            child: &Child,
+            run: &Path,
+            scenario: &Scenario,
+            name: &str,
+        ) -> Vec<String> {
+            let url = format!(
+                "http://127.0.0.1:{}/metrics",
+                scenario.http.expect("a scraped scenario")
+            );
+            let client = reqwest::Client::new();
+            let deadline = Instant::now() + Duration::from_secs(120);
+            let mut scrapes = Vec::new();
+            loop {
+                let complete = Archive::try_read(run)
+                    .await
+                    .is_some_and(|archive| archive.outcome.is_some());
+                if let Ok(response) = client.get(&url).send().await {
+                    if let Ok(text) = response.text().await {
+                        scrapes.push(text);
+                    }
+                }
+                if complete {
+                    return scrapes;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{name}: the run never completed\n{}",
+                    log_tail(&child.log)
+                );
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn unit_activity_families_replay_omitted() {
+            let name = "payment_unit_activity";
+            let scenario = scraped(name);
+            let live_child = Child::spawn(&scenario, parked(Vec::new()), None);
+            let live = live_child.run().await;
+            let live_scrapes = scrapes_while_running(&live_child, &live, &scenario, name).await;
+            live_child.signal(Signal::Kill);
+            assert!(!live_child.exit().await.success(), "{name}: the kill lands");
+            assert!(
+                live_scrapes.iter().any(|scrape| scrape.lines().any(|line| {
+                    line.starts_with("obzenflow_rate_limiter_waiting{")
+                        && line.contains("stage=\"authorize_payment\"")
+                })),
+                "{name}: the live run exports the limiter wait of authorize_payment"
+            );
+
+            let replay_child = Child::spawn(&scenario, parked(replay(&live)), None);
+            let replayed = replay_child.run().await;
+            let replay_scrapes =
+                scrapes_while_running(&replay_child, &replayed, &scenario, name).await;
+            replay_child.signal(Signal::Kill);
+            assert!(
+                !replay_child.exit().await.success(),
+                "{name}: the kill lands"
+            );
+
+            let exported: Vec<&str> = replay_scrapes
+                .iter()
+                .flat_map(|scrape| unit_activity_lines(scrape))
+                .collect();
+            assert!(
+                exported.is_empty(),
+                "{name}: the replay exports no unit activity: {exported:?}"
+            );
+        }
+
+        fn stage_policy<'a>(scrape: &'a str, stage: &str) -> Option<&'a str> {
+            let stage = format!("stage=\"{stage}\"");
+            scrape
+                .lines()
+                .filter(|line| line.starts_with("obzenflow_stage_heartbeat_policy{"))
+                .find(|line| line.contains(&stage))
+                .and_then(|line| line.split("policy=\"").nth(1))
+                .and_then(|rest| rest.split('"').next())
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn resumed_stage_crossing_exports_active_policy() {
+            let name = "payment_resume_policy";
+            let scenario = scraped(name);
+            let child = Child::spawn(&scenario, Vec::new(), None);
+            let killed = child.run().await;
+            until(&killed, name, |archive: &Archive| waits(archive).0 > 0).await;
+            child.signal(Signal::Kill);
+            assert!(!child.exit().await.success(), "{name}: the kill lands");
+
+            let (_, scrape) = scrape_parked(
+                Child::spawn(&scenario, parked(resume(&killed)), None),
+                &scenario,
+                name,
+            )
+            .await;
+
+            assert_eq!(
+                stage_policy(&scrape, "authorize_payment"),
+                Some("active"),
+                "{name}: the stage that crossed to live exports its live policy:\n{scrape}"
+            );
+        }
+
+        async fn studio_frames_parked(
+            child: Child,
+            scenario: &Scenario,
+            name: &str,
+        ) -> (PathBuf, Vec<(String, serde_json::Value)>) {
+            let run = child.run().await;
+            let deadline = Instant::now() + Duration::from_secs(120);
+            while !Archive::try_read(&run)
+                .await
+                .is_some_and(|archive| archive.outcome.is_some())
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "{name}: the run never completed\n{}",
+                    log_tail(&child.log)
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let url = format!(
+                "http://127.0.0.1:{}/api/flow/events",
+                scenario.http.expect("a scraped scenario")
+            );
+            let mut response = reqwest::Client::new()
+                .get(&url)
+                .header("Last-Event-ID", "jr1:{}")
+                .send()
+                .await
+                .expect("the Studio stream answers");
+            assert!(
+                response.status().is_success(),
+                "{name}: the Studio stream opens"
+            );
+            let mut buffer = String::new();
+            let mut frames: Vec<(String, serde_json::Value)> = Vec::new();
+            loop {
+                let ended = frames.iter().any(|(event, body)| {
+                    event == "flow_lifecycle"
+                        && [
+                            "flow_completed",
+                            "flow_drained",
+                            "flow_failed",
+                            "flow_cancelled",
+                        ]
+                        .contains(&body["event_type"].as_str().unwrap_or_default())
+                });
+                let wait = if ended {
+                    Duration::from_secs(3)
+                } else {
+                    deadline.saturating_duration_since(Instant::now())
+                };
+                match tokio::time::timeout(wait, response.chunk()).await {
+                    Ok(Ok(Some(chunk))) => buffer.push_str(&String::from_utf8_lossy(&chunk)),
+                    Ok(Ok(None)) => break,
+                    Ok(Err(error)) => panic!("{name}: the Studio stream fails: {error}"),
+                    Err(_) if ended => break,
+                    Err(_) => panic!(
+                        "{name}: the Studio stream never sent the end of the flow\n{}",
+                        log_tail(&child.log)
+                    ),
+                }
+                while let Some(end) = buffer.find("\n\n") {
+                    let block: String = buffer.drain(..end + 2).collect();
+                    let event = block
+                        .lines()
+                        .find_map(|line| line.strip_prefix("event:"))
+                        .map(|event| event.trim().to_owned());
+                    let data = block
+                        .lines()
+                        .find_map(|line| line.strip_prefix("data:"))
+                        .map(str::trim);
+                    if let (Some(event), Some(data)) = (event, data) {
+                        frames.push((
+                            event,
+                            serde_json::from_str(data).expect("a Studio frame holds JSON"),
+                        ));
+                    }
+                }
+            }
+            child.signal(Signal::Kill);
+            assert!(
+                !child.exit().await.success(),
+                "{name}: the kill stops the parked run"
+            );
+            (run, frames)
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn resume_crossing_streams_one_catch_up_phase() {
+            let name = "payment_resume_phase";
+            let scenario = scraped(name);
+            let child = Child::spawn(&scenario, Vec::new(), None);
+            let killed = child.run().await;
+            until(&killed, name, |archive: &Archive| waits(archive).0 > 0).await;
+            child.signal(Signal::Kill);
+            assert!(!child.exit().await.success(), "{name}: the kill lands");
+
+            let (resumed, frames) = studio_frames_parked(
+                Child::spawn(&scenario, parked(resume(&killed)), None),
+                &scenario,
+                name,
+            )
+            .await;
+            let authorize = Archive::read(&resumed)
+                .await
+                .rows("authorize_payment", RunJournalKind::Data)
+                .next()
+                .expect("authorize_payment writes rows")
+                .envelope
+                .provenance
+                .event
+                .flow_context
+                .stage_id
+                .to_string();
+            let crossings = frames
+                .iter()
+                .filter(|(event, body)| {
+                    event == "stage_phase"
+                        && body["phase"] == "catch_up_completed"
+                        && body["stage_id"] == authorize.as_str()
+                })
+                .count();
+            assert_eq!(
+                crossings, 1,
+                "{name}: the stream sends one crossing of authorize_payment"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn replay_retry_frame_keeps_unit() {
+            let name = "payment_replay_retry_unit";
+            let scenario = served(name, Graph::PaymentDemo);
+            let live = Child::spawn(&scenario, Vec::new(), None).completed().await;
+            let (_, frames) = studio_frames_parked(
+                Child::spawn(&scenario, parked(replay(&live)), None),
+                &scenario,
+                name,
+            )
+            .await;
+            let retries: Vec<&serde_json::Value> = frames
+                .iter()
+                .filter(|(event, body)| {
+                    event == "middleware_lifecycle" && body["middleware"] == "retry"
+                })
+                .map(|(_, body)| body)
+                .collect();
+            assert!(
+                !retries.is_empty(),
+                "{name}: the replay streams the reproduced retry facts"
+            );
+            assert!(
+                retries
+                    .iter()
+                    .all(|body| body["unit"] == "authorize_payment"
+                        && body["surface"] == "effect"
+                        && body["effect_type"] == "payment.authorize"),
+                "{name}: each retry frame names the unit of the call: {retries:?}"
             );
         }
 
@@ -7885,6 +8348,49 @@ mod csv_register {
             .collect();
         files.sort();
         files
+    }
+
+    #[cfg(feature = "prometheus")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rebuild_scrape_counts_delivered_calls() {
+        use super::payment_demo::scraped::{parked, scrape_settled, series, served};
+        let name = "register_rebuild_calls";
+        let scenario = served(name, Graph::CsvRegister);
+        write_entries(&input(&scenario), &ENTRIES);
+        let unserved = Scenario {
+            http: None,
+            ..scenario.clone()
+        };
+        let recorded = Child::spawn(&unserved, Vec::new(), None).completed().await;
+        let config = scenario.root.join("metered-rebuild.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "[metrics]\nenabled = true\n\n[runtime.observability]\nexport_interval_ms = 200\n\n\
+                 [runtime.sink_batches.flow]\nsize = 1\nmax_wait_ms = 30000\n\n\
+                 {ALLOW_REGISTER_REBUILD}"
+            ),
+        )
+        .unwrap();
+        let mut args = rebuild(&recorded, &["register"]);
+        args.extend(["--config".into(), config.display().to_string()]);
+        let delivered = |scrape: &str| {
+            series(
+                scrape,
+                "obzenflow_effect_calls_total",
+                &["stage=\"register\"", "outcome=\"succeeded\""],
+            )
+        };
+
+        let (_, scrape) = scrape_settled(
+            Child::spawn(&scenario, parked(args), None),
+            &scenario,
+            name,
+            delivered,
+        )
+        .await;
+
+        assert_eq!(delivered(&scrape), Some(ENTRIES.len() as f64), "{scrape}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

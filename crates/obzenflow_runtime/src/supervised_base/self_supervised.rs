@@ -96,6 +96,13 @@ impl<S: SelfSupervised> Supervisor for SelfRunner<S> {
     ) -> crate::supervised_base::base::Registration {
         self.0.registration(context, descriptor)
     }
+    fn transition_record(
+        &self,
+        context: &Self::Context,
+        transition: obzenflow_core::event::payloads::supervisor_transition::SupervisorTransitionFact,
+    ) -> crate::supervised_base::base::TransitionRecord {
+        self.0.transition_record(context, transition)
+    }
 }
 
 #[async_trait::async_trait]

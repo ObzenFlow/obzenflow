@@ -133,6 +133,7 @@ pub mod supervisor {
         FAILED => "failed",
         CANCELLED => "cancelled",
         NOT_STARTED => "not_started",
+        TRANSITIONED => "transitioned",
     );
 
     pub(crate) mod command {
