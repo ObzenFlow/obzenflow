@@ -302,7 +302,7 @@ impl RateLimiterCore {
         }
     }
 
-    fn try_reserve_at(
+    pub(super) fn try_reserve_at(
         self: &Arc<Self>,
         cost: f64,
         now: Instant,
@@ -519,77 +519,6 @@ impl RateLimiterCore {
     #[cfg(test)]
     pub(crate) fn stats_for_test(&self) -> &Mutex<RateLimiterStats> {
         &self.stats
-    }
-}
-
-/// Invariants: it holds no bucket, stats, or lifecycle lock across `await`; it
-/// emits the one-shot `Delayed` fact through `on_first_delay` before the first
-/// sleep; and if the future is dropped before admission completes, no token is
-/// consumed after the drop and no terminal accounting beyond the already-emitted
-/// delay fact occurs.
-pub(crate) async fn acquire_admission<F>(core: &RateLimiterCore, mut on_first_delay: F)
-where
-    F: FnMut(RateLimitDelayEvent),
-{
-    let cost = core.cost_per_event;
-    let mut delayed_this_acquire = false;
-    loop {
-        match core.try_admit_at(cost, Instant::now()) {
-            AdmissionDecision::Admitted => {
-                core.record_admitted(cost);
-                return;
-            }
-            AdmissionDecision::WouldWait { retry_after } => {
-                if !delayed_this_acquire {
-                    delayed_this_acquire = true;
-                    let delay_ms = retry_after.as_millis() as u64;
-                    let current_rate = core.note_first_delay(delay_ms);
-                    on_first_delay(RateLimitDelayEvent {
-                        delay_ms,
-                        current_rate,
-                        limit_rate: core.limit_rate,
-                    });
-                }
-
-                let wait_start = Instant::now();
-                tokio::time::sleep(retry_after).await;
-                core.record_waited(wait_start.elapsed());
-            }
-        }
-    }
-}
-
-/// Acquire cancellable capacity without accounting it as an admitted call.
-/// The returned affine handle must be committed immediately before the
-/// physical call; cancellation or breaker rejection simply drops it.
-pub(super) async fn acquire_reservation<F>(
-    core: &Arc<RateLimiterCore>,
-    mut on_first_delay: F,
-) -> RateLimitReservation
-where
-    F: FnMut(RateLimitDelayEvent),
-{
-    let cost = core.cost_per_event;
-    let mut delayed_this_acquire = false;
-    loop {
-        match core.try_reserve_at(cost, Instant::now()) {
-            Ok(reservation) => return reservation,
-            Err(retry_after) => {
-                if !delayed_this_acquire {
-                    delayed_this_acquire = true;
-                    let delay_ms = retry_after.as_millis() as u64;
-                    let current_rate = core.note_first_delay(delay_ms);
-                    on_first_delay(RateLimitDelayEvent {
-                        delay_ms,
-                        current_rate,
-                        limit_rate: core.limit_rate,
-                    });
-                }
-                let wait_start = Instant::now();
-                tokio::time::sleep(retry_after).await;
-                core.record_waited(wait_start.elapsed());
-            }
-        }
     }
 }
 

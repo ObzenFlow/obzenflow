@@ -1438,7 +1438,7 @@ mod tests {
                 .wait_for_limiter(
                     &"limited".into(),
                     &ControlSurface::SourcePoll,
-                    tokio::time::sleep(Duration::from_secs(3)),
+                    Duration::from_secs(3),
                 )
                 .await
         });
@@ -1786,9 +1786,9 @@ mod tests {
         let snapshots = new_liveness_snapshots();
         let (holds, handle) = ticking_holds(stage_id, &snapshots).await;
         let wait = tokio::spawn(async move {
-            let permit = tokio::time::sleep(Duration::from_secs(5));
+            let delay = Duration::from_secs(5);
             holds
-                .wait_for_limiter(&"source".into(), &ControlSurface::SourcePoll, permit)
+                .wait_for_limiter(&"source".into(), &ControlSurface::SourcePoll, delay)
                 .await
         });
         tokio::task::yield_now().await;
@@ -1838,30 +1838,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn limiter_ready_permit_skips_mark() {
-        let stage_id = StageId::new();
-        let snapshots = new_liveness_snapshots();
-        let (holds, handle) = ticking_holds(stage_id, &snapshots).await;
-        holds
-            .wait_for_limiter(
-                &"source".into(),
-                &ControlSurface::SourcePoll,
-                std::future::ready(()),
-            )
-            .await;
-
-        ticks(1).await;
-
-        let snapshot = snapshots.get(stage_id).expect("liveness snapshot");
-        assert!(
-            snapshot.unit_activity.is_empty(),
-            "{:?}",
-            snapshot.unit_activity
-        );
-        handle.cancel();
-    }
-
-    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn probe_mark_after_drop_returns_zero() {
         let stage_id = StageId::new();
         let snapshots = new_liveness_snapshots();
@@ -1889,15 +1865,15 @@ mod tests {
         let (holds, handle) = ticking_holds(stage_id, &snapshots).await;
         let email = holds.clone();
         let sms = tokio::spawn(async move {
-            let permit = tokio::time::sleep(Duration::from_secs(10));
+            let delay = Duration::from_secs(10);
             holds
-                .wait_for_limiter(&"source".into(), &effect_surface("notify.sms"), permit)
+                .wait_for_limiter(&"source".into(), &effect_surface("notify.sms"), delay)
                 .await
         });
         let email = tokio::spawn(async move {
-            let permit = tokio::time::sleep(Duration::from_millis(500));
+            let delay = Duration::from_millis(500);
             email
-                .wait_for_limiter(&"source".into(), &effect_surface("notify.email"), permit)
+                .wait_for_limiter(&"source".into(), &effect_surface("notify.email"), delay)
                 .await
         });
         tokio::task::yield_now().await;

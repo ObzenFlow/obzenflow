@@ -60,7 +60,7 @@ impl EffectBoundary for WaitingBoundary {
     ) -> SinkAdmission {
         let surface = ControlSurface::of_call(StageType::Sink, &identity.effect_type.into());
         holds
-            .wait_for_limiter(&"effect_stage".into(), &surface, tokio::time::sleep(WAIT))
+            .wait_for_limiter(&"effect_stage".into(), &surface, WAIT)
             .await;
         SinkAdmission::Admitted(SinkPermit {
             closes_group: false,
@@ -83,9 +83,7 @@ impl EffectBoundary for WaitingBoundary {
                 EffectBoundaryOutcome::Executed(operation.execute().await)
             }
             PolicyWait::BeforeCall => {
-                holds
-                    .wait_for_limiter(&unit, &surface, tokio::time::sleep(WAIT))
-                    .await;
+                holds.wait_for_limiter(&unit, &surface, WAIT).await;
                 EffectBoundaryOutcome::Executed(operation.execute().await)
             }
             PolicyWait::BetweenAttempts => loop {
