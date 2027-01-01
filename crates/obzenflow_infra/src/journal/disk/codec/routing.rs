@@ -7,7 +7,8 @@
 use super::primitives::{bytes, text, unsigned, Cursor};
 use super::{invalid, Result};
 use obzenflow_core::event::{JournalCommitRef, JournalRecord};
-use obzenflow_core::{EventId, FlowId, JournalId, JournalPayload};
+use obzenflow_core::{EventId, FlowId, JournalId, JournalPayload, JournalWriterId};
+use std::ops::Range;
 
 pub(super) struct Member<'a> {
     pub id: EventId,
@@ -31,10 +32,16 @@ fn id(input: &mut Cursor<'_>) -> Result<ulid::Ulid> {
     Ok(ulid::Ulid::from_bytes(input.take(16)?.try_into().unwrap()))
 }
 
-impl<'a> Envelope<'a> {
-    pub fn parse(body: &'a [u8]) -> Result<Self> {
-        let mut body = Cursor::new(body);
-        let mut route = Cursor::new(body.bytes()?);
+struct RouteHead {
+    group: Option<String>,
+    count: usize,
+    run_id: FlowId,
+    journal_writer_id: JournalWriterId,
+    sequence: u64,
+}
+
+impl RouteHead {
+    fn parse(route: &mut Cursor<'_>) -> Result<Self> {
         let group = match route.byte()? {
             0 => None,
             1 => {
@@ -53,12 +60,49 @@ impl<'a> Envelope<'a> {
         {
             return Err(invalid("invalid routing member count"));
         }
-        let run_id = FlowId::from_ulid(id(&mut route)?);
-        let journal_writer_id = JournalId::from_ulid(id(&mut route)?).into();
+        let run_id = FlowId::from_ulid(id(route)?);
+        let journal_writer_id = JournalId::from_ulid(id(route)?).into();
         let sequence = route.unsigned()?;
         if sequence == 0 || sequence.checked_add(count as u64 - 1).is_none() {
             return Err(invalid("invalid routing sequence"));
         }
+        Ok(Self {
+            group,
+            count,
+            run_id,
+            journal_writer_id,
+            sequence,
+        })
+    }
+}
+
+pub(crate) fn routing_end(body: &[u8]) -> Result<usize> {
+    let mut body = Cursor::new(body);
+    let length = body.length()?;
+    body.position()
+        .checked_add(length)
+        .ok_or_else(|| invalid("length overflow"))
+}
+
+pub(crate) fn claimed_positions(body: &[u8]) -> Result<Range<u64>> {
+    let mut route = Cursor::new(body);
+    route.length()?;
+    let head = RouteHead::parse(&mut route)?;
+    let first = head.sequence - 1;
+    Ok(first..first + head.count as u64)
+}
+
+impl<'a> Envelope<'a> {
+    pub fn parse(body: &'a [u8]) -> Result<Self> {
+        let mut body = Cursor::new(body);
+        let mut route = Cursor::new(body.bytes()?);
+        let RouteHead {
+            group,
+            count,
+            run_id,
+            journal_writer_id,
+            sequence,
+        } = RouteHead::parse(&mut route)?;
         let previous = if sequence == 1 {
             None
         } else {

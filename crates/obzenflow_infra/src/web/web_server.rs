@@ -40,6 +40,8 @@ pub(crate) struct ManagedHostInput {
     pub contract_attachments: Option<ContractAttachments>,
     #[cfg(feature = "prometheus")]
     pub metrics_endpoint: Option<super::endpoints::PrometheusMetricsEndpoint>,
+    #[cfg(feature = "studio-registration")]
+    pub served_journals: Option<super::endpoints::journal_records::ServedJournals>,
     pub flow_handle: Arc<FlowHandle>,
     pub extra_endpoints: Vec<Box<dyn HttpEndpoint>>,
     pub surface_metrics: Option<Arc<HttpSurfaceMetricsCollector>>,
@@ -268,6 +270,8 @@ pub(crate) async fn bind_managed_host(
         contract_attachments,
         #[cfg(feature = "prometheus")]
         metrics_endpoint,
+        #[cfg(feature = "studio-registration")]
+        served_journals,
         flow_handle,
         extra_endpoints,
         surface_metrics,
@@ -388,9 +392,14 @@ pub(crate) async fn bind_managed_host(
     server.register_endpoint(Box::new(
         FlowControlEndpoint::new(flow_handle.clone()).with_target(control_target),
     ))?;
-    server.register_endpoint(Box::new(
-        super::endpoints::journal_tail::JournalTailEndpoint::new(flow_handle.run_journals()),
-    ))?;
+    #[cfg(feature = "studio-registration")]
+    if let Some(served) = served_journals.map(Arc::new) {
+        use super::endpoints::journal_records::JournalRecordsEndpoint;
+        use super::endpoints::journal_search::JournalSearchEndpoint;
+
+        server.register_endpoint(Box::new(JournalRecordsEndpoint::new(served.clone())))?;
+        server.register_endpoint(Box::new(JournalSearchEndpoint::new(served)))?;
+    }
 
     for endpoint in extra_endpoints {
         server.register_endpoint(endpoint)?;

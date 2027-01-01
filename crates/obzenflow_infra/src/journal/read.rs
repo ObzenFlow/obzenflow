@@ -725,7 +725,7 @@ async fn open_streams(
     Ok(streams)
 }
 
-fn run_record(
+pub(crate) fn run_record(
     run: &RunIdentity,
     journal: RunJournal,
     position: JournalPosition,
@@ -806,4 +806,4 @@ fn classify(journal: &RunJournal, record: &RunRecordData) -> RunRecordKind {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

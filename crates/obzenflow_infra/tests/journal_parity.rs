@@ -852,3 +852,75 @@ async fn discarded_command_facts_survive_disk_reopen_and_json_round_trip() {
         assert_eq!(serde_json::to_value(decoded).unwrap(), json);
     }
 }
+
+#[tokio::test]
+async fn range_disk_memory_returns_same_records() {
+    let temp_dir = TempDir::new().unwrap();
+    let owner = JournalOwner::stage(StageId::new());
+    let log_path = temp_dir.path().join("range_parity.log");
+    let disk: Arc<dyn Journal<ChainEvent>> =
+        Arc::new(DiskJournal::with_owner(log_path, owner.clone(), JournalSync::Off).unwrap());
+    let memory: Arc<dyn Journal<ChainEvent>> = Arc::new(MemoryJournal::with_owner(owner));
+    let writer = WriterId::from(StageId::new());
+    let events: Vec<_> = (0..20)
+        .map(|index| {
+            ChainEventFactory::data_event(
+                writer,
+                "test.range",
+                std::num::NonZeroU32::MIN,
+                json!({ "index": index }),
+            )
+        })
+        .collect();
+    for journal in [&disk, &memory] {
+        for event in &events[..7] {
+            journal
+                .append(event.clone(), Default::default())
+                .await
+                .unwrap();
+        }
+        journal
+            .append_group("batch", events[7..12].to_vec(), Default::default())
+            .await
+            .unwrap();
+        for event in &events[12..] {
+            journal
+                .append(event.clone(), Default::default())
+                .await
+                .unwrap();
+        }
+    }
+
+    let ranges = [
+        (0, 64),
+        (0, 1),
+        (3, 6),
+        (8, 2),
+        (11, 4),
+        (19, 1),
+        (18, 9),
+        (20, 5),
+        (u64::MAX, 5),
+        (4, 0),
+    ];
+    for (position, count) in ranges {
+        let mut found = Vec::new();
+        for journal in [&disk, &memory] {
+            let records = journal.read_range(position, count).await.unwrap();
+            found.push(
+                records
+                    .iter()
+                    .map(|record| (record.local_sequence() - 1, *record.id()))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        let expected: Vec<_> = events
+            .iter()
+            .enumerate()
+            .map(|(index, event)| (index as u64, event.id))
+            .skip(usize::try_from(position).unwrap())
+            .take(count)
+            .collect();
+        assert_eq!(found, [expected.clone(), expected], "{position} {count}");
+    }
+}

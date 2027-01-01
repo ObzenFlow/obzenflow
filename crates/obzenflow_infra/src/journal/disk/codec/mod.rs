@@ -31,6 +31,7 @@ use obzenflow_core::event::payloads::JournalPayload;
 use obzenflow_core::event::provenance::JournalGroupMember;
 use obzenflow_core::event::JournalEvent;
 use primitives::{bytes, Cursor};
+pub(crate) use routing::{claimed_positions, routing_end};
 use std::path::{Path, PathBuf};
 
 use super::log_record::{LogFrame, LogRecord};

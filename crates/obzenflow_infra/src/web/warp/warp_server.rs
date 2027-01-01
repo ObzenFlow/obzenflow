@@ -18,6 +18,7 @@ use warp::sse::Event as SseEvent;
 use warp::{filters::BoxedFilter, Filter, Rejection, Reply};
 
 use crate::web::endpoint_tags::SURFACE_NAME_TAG_PREFIX;
+use crate::web::endpoints::{refusal, JOURNAL_RECORDS_PATH, JOURNAL_SEARCH_PATH};
 use crate::web::host_config::{HostConfig, HostCorsMode};
 use crate::web::host_error::ManagedWebHostError;
 use crate::web::routing::{matchit_template_to_public, public_template_to_matchit};
@@ -71,24 +72,26 @@ impl WarpWebHost {
         let query = warp::filters::query::query::<HashMap<String, String>>()
             .or(warp::any().map(HashMap::new))
             .unify();
-        let headers = warp::header::headers_cloned();
+        let head = warp::header::headers_cloned()
+            .and(warp::host::optional().or(warp::any().map(|| None)).unify())
+            .map(|headers, authority| RequestHead { headers, authority });
 
         let get_host_policy = host_policy.clone();
         let get_route = warp::get()
             .and(warp::path::full())
             .and(query)
-            .and(headers)
+            .and(head)
             .and_then({
                 let router = router.clone();
                 move |path: warp::path::FullPath,
                       query_params: HashMap<String, String>,
-                      headers: warp::http::HeaderMap| {
+                      head: RequestHead| {
                     dispatch_request(
                         router.clone(),
                         get_host_policy.clone(),
                         HttpMethod::Get,
                         path,
-                        headers,
+                        head,
                         query_params,
                         None,
                     )
@@ -99,18 +102,18 @@ impl WarpWebHost {
         let head_route = warp::head()
             .and(warp::path::full())
             .and(query)
-            .and(headers)
+            .and(head)
             .and_then({
                 let router = router.clone();
                 move |path: warp::path::FullPath,
                       query_params: HashMap<String, String>,
-                      headers: warp::http::HeaderMap| {
+                      head: RequestHead| {
                     dispatch_request(
                         router.clone(),
                         head_host_policy.clone(),
                         HttpMethod::Head,
                         path,
-                        headers,
+                        head,
                         query_params,
                         None,
                     )
@@ -121,18 +124,18 @@ impl WarpWebHost {
         let delete_route = warp::delete()
             .and(warp::path::full())
             .and(query)
-            .and(headers)
+            .and(head)
             .and_then({
                 let router = router.clone();
                 move |path: warp::path::FullPath,
                       query_params: HashMap<String, String>,
-                      headers: warp::http::HeaderMap| {
+                      head: RequestHead| {
                     dispatch_request(
                         router.clone(),
                         delete_host_policy.clone(),
                         HttpMethod::Delete,
                         path,
-                        headers,
+                        head,
                         query_params,
                         None,
                     )
@@ -143,18 +146,18 @@ impl WarpWebHost {
         let options_route = warp::options()
             .and(warp::path::full())
             .and(query)
-            .and(headers)
+            .and(head)
             .and_then({
                 let router = router.clone();
                 move |path: warp::path::FullPath,
                       query_params: HashMap<String, String>,
-                      headers: warp::http::HeaderMap| {
+                      head: RequestHead| {
                     dispatch_request(
                         router.clone(),
                         options_host_policy.clone(),
                         HttpMethod::Options,
                         path,
-                        headers,
+                        head,
                         query_params,
                         None,
                     )
@@ -165,7 +168,7 @@ impl WarpWebHost {
         let post_route = warp::post()
             .and(warp::path::full())
             .and(query)
-            .and(headers)
+            .and(head)
             .and(warp::body::content_length_limit(
                 host_policy.max_body_size_bytes,
             ))
@@ -174,14 +177,14 @@ impl WarpWebHost {
                 let router = router.clone();
                 move |path: warp::path::FullPath,
                       query_params: HashMap<String, String>,
-                      headers: warp::http::HeaderMap,
+                      head: RequestHead,
                       body: bytes::Bytes| {
                     dispatch_request(
                         router.clone(),
                         post_host_policy.clone(),
                         HttpMethod::Post,
                         path,
-                        headers,
+                        head,
                         query_params,
                         Some(body),
                     )
@@ -192,7 +195,7 @@ impl WarpWebHost {
         let put_route = warp::put()
             .and(warp::path::full())
             .and(query)
-            .and(headers)
+            .and(head)
             .and(warp::body::content_length_limit(
                 host_policy.max_body_size_bytes,
             ))
@@ -201,14 +204,14 @@ impl WarpWebHost {
                 let router = router.clone();
                 move |path: warp::path::FullPath,
                       query_params: HashMap<String, String>,
-                      headers: warp::http::HeaderMap,
+                      head: RequestHead,
                       body: bytes::Bytes| {
                     dispatch_request(
                         router.clone(),
                         put_host_policy.clone(),
                         HttpMethod::Put,
                         path,
-                        headers,
+                        head,
                         query_params,
                         Some(body),
                     )
@@ -219,7 +222,7 @@ impl WarpWebHost {
         let patch_route = warp::patch()
             .and(warp::path::full())
             .and(query)
-            .and(headers)
+            .and(head)
             .and(warp::body::content_length_limit(
                 host_policy.max_body_size_bytes,
             ))
@@ -228,14 +231,14 @@ impl WarpWebHost {
                 let router = router.clone();
                 move |path: warp::path::FullPath,
                       query_params: HashMap<String, String>,
-                      headers: warp::http::HeaderMap,
+                      head: RequestHead,
                       body: bytes::Bytes| {
                     dispatch_request(
                         router.clone(),
                         patch_host_policy.clone(),
                         HttpMethod::Patch,
                         path,
-                        headers,
+                        head,
                         query_params,
                         Some(body),
                     )
@@ -449,12 +452,42 @@ impl RouteDispatch {
     }
 }
 
+struct RequestHead {
+    headers: warp::http::HeaderMap,
+    authority: Option<warp::host::Authority>,
+}
+
+impl RequestHead {
+    fn named_host(&self) -> Option<&str> {
+        let repeated = self.headers.get_all("host").iter().nth(1).is_some();
+        self.authority
+            .as_ref()
+            .filter(|_| !repeated)
+            .map(|authority| authority.host())
+    }
+}
+
+fn refuse_foreign_host(head: &RequestHead) -> Option<Response> {
+    let named = match head.named_host() {
+        Some(host) if is_loopback_host(host.trim_matches(['[', ']'])) => return None,
+        Some(host) => format!("names the host '{}'", host.escape_debug()),
+        None => "names no valid host".to_owned(),
+    };
+    Some(refusal(
+        403,
+        &format!(
+            "The server gives records only at a loopback host, such as localhost. \
+             This request {named}."
+        ),
+    ))
+}
+
 async fn dispatch_request(
     router: Arc<MatchItRouter<RouteDispatch>>,
     host_policy: HostPolicy,
     method: HttpMethod,
     path: warp::path::FullPath,
-    headers: warp::http::HeaderMap,
+    head: RequestHead,
     query_params: HashMap<String, String>,
     body: Option<bytes::Bytes>,
 ) -> Result<Box<dyn Reply>, Rejection> {
@@ -470,6 +503,14 @@ async fn dispatch_request(
         Some(routed) => routed,
         None => return Err(warp::reject::not_found()),
     };
+    if matches!(
+        dispatch.template.as_ref(),
+        JOURNAL_RECORDS_PATH | JOURNAL_SEARCH_PATH
+    ) {
+        if let Some(refusal) = refuse_foreign_host(&head) {
+            return reply_from_response(refusal);
+        }
+    }
 
     let mut path_params: HashMap<String, String> = HashMap::new();
     for (k, v) in matched.params.iter() {
@@ -482,7 +523,7 @@ async fn dispatch_request(
         path: raw_path,
         matched_route: dispatch.template.to_string(),
         path_params,
-        headers: headers_to_owned_map(&headers),
+        headers: headers_to_owned_map(&head.headers),
         query_params,
         body: body.map(|body| body.to_vec()).unwrap_or_default(),
     };
@@ -1372,6 +1413,10 @@ impl WarpWebHost {
 #[cfg(test)]
 #[path = "auth_tests.rs"]
 mod auth_tests;
+
+#[cfg(test)]
+#[path = "records_tests.rs"]
+mod records_tests;
 
 #[cfg(test)]
 #[path = "response_tests.rs"]

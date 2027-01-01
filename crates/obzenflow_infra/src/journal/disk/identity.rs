@@ -184,10 +184,14 @@ pub(crate) struct CommitmentAdmission {
 
 impl CommitmentAdmission {
     pub(super) fn new(identity: JournalIdentity) -> Self {
-        Self {
-            identity,
-            previous: None,
-        }
+        Self::after(identity, None)
+    }
+
+    pub(super) fn after(
+        identity: JournalIdentity,
+        previous: Option<obzenflow_core::event::JournalCommitRef>,
+    ) -> Self {
+        Self { identity, previous }
     }
 
     pub(crate) fn open(path: &Path) -> Result<Self, JournalError> {

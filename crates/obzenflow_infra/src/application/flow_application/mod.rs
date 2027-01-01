@@ -1105,6 +1105,13 @@ impl FlowApplication {
                         .map(|model| {
                             crate::web::endpoints::PrometheusMetricsEndpoint::new(model.clone())
                         }),
+                    #[cfg(feature = "studio-registration")]
+                    config.studio.as_ref().map(|_| {
+                        crate::web::endpoints::journal_records::ServedJournals::new(
+                            flow_handle.run_journals(),
+                            flow_handle.pipeline_writer_id(),
+                        )
+                    }),
                     HostLifecycle {
                         throughput: metrics_model.as_ref().map(|model| {
                             model.clone() as Arc<dyn obzenflow_core::metrics::ThroughputSource>
@@ -1573,6 +1580,9 @@ impl FlowApplication {
         #[cfg(feature = "prometheus")] metrics_endpoint: Option<
             crate::web::endpoints::PrometheusMetricsEndpoint,
         >,
+        #[cfg(feature = "studio-registration")] served_journals: Option<
+            crate::web::endpoints::journal_records::ServedJournals,
+        >,
         lifecycle: HostLifecycle,
     ) -> Result<crate::web::managed_host::ManagedWebHost, ApplicationError> {
         use crate::web::web_server::{bind_managed_host, ManagedHostInput};
@@ -1598,6 +1608,8 @@ impl FlowApplication {
                 contract_attachments,
                 #[cfg(feature = "prometheus")]
                 metrics_endpoint,
+                #[cfg(feature = "studio-registration")]
+                served_journals,
                 flow_handle: flow_handle.clone(),
                 extra_endpoints,
                 surface_metrics,

@@ -27,6 +27,8 @@ mod lifecycle;
 mod liveness;
 #[cfg(feature = "prometheus")]
 mod prometheus;
+#[cfg(feature = "studio-registration")]
+mod records;
 mod startup;
 mod write_health;
 

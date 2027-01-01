@@ -12,6 +12,8 @@ mod recovery;
 #[cfg(test)]
 use super::codec;
 use super::codec::{Decoder, DefinitionStore};
+use super::identity::JournalIdentity;
+use super::range::{self, CommittedPrefix};
 use super::reader::DiskJournalReader;
 use super::reverse_reader::ReverseFrameReader;
 use super::scanner::{
@@ -483,6 +485,33 @@ impl<T: JournalEvent + 'static> obzenflow_core::journal::JournalStorage<T> for D
             .await?
             .with_initial_end(end),
         ))
+    }
+
+    async fn storage_read_range(
+        &self,
+        position: u64,
+        count: usize,
+    ) -> Result<Vec<JournalRecord<T::Payload>>, JournalError> {
+        let records = self.storage_committed_position().await?;
+        let bytes = self
+            .observations
+            .confirmed_end()
+            .ok_or(JournalError::InitialPrefixUnsupported)?;
+        let committed = CommittedPrefix { bytes, records };
+        let identity = JournalIdentity {
+            run_id: self.run_id,
+            journal_id: self.journal_id,
+        };
+        let path = self.path.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut decoder = Decoder::new(&path);
+            range::read_range::<T>(&path, identity, committed, position, count, &mut decoder)
+        })
+        .await
+        .map_err(|error| JournalError::Implementation {
+            message: "The task that reads a range of the journal failed".into(),
+            source: Box::new(error),
+        })?
     }
 
     async fn storage_read_metrics_tail(

@@ -12,6 +12,9 @@ encrypt connections.
   `/api/topology`, `/api/config/*`, `/api/flow/*`, and SSE. Non-loopback
   exposure requires API-key or HMAC authentication. `/health` and `/ready`
   are exempt.
+- **Records:** `/api/flow/journals/{journal_id}/records` gives each record in
+  full. Only a run with Studio has this route, and it refuses a request that
+  does not name a loopback host.
 - **Managed surfaces and routes:** application-authored endpoints. A protected
   surface applies its policy to every route beneath it, including custom health routes.
 - **Ingress-local authentication:** independently configured for ingestion.

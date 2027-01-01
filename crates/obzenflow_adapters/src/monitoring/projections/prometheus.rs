@@ -2317,7 +2317,7 @@ impl PrometheusProjection {
         let flow_id = escape_label(&flow_id.to_string());
         writeln!(
             output,
-            "# HELP obzenflow_journal_reader_position The number of records of the journal that the reader took"
+            "# HELP obzenflow_journal_reader_position The number of records of the journal that the reader took. After the reader receives the end of its input, the series shows the committed records of the journal."
         )?;
         writeln!(output, "# TYPE obzenflow_journal_reader_position gauge")?;
         for reader in readers {
@@ -4811,6 +4811,14 @@ mod tests {
             "{output}"
         );
         assert!(output.contains("# TYPE obzenflow_journal_reader_position gauge"));
+        assert!(
+            output.contains(
+                "# HELP obzenflow_journal_reader_position The number of records of the journal \
+                 that the reader took. After the reader receives the end of its input, the \
+                 series shows the committed records of the journal.\n"
+            ),
+            "{output}"
+        );
     }
 
     #[test]

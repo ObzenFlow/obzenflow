@@ -18,18 +18,18 @@ use obzenflow_core::{Journal, JournalOwner, SystemId};
 use obzenflow_runtime::runtime_config::JournalSync;
 use std::io::Write;
 
-struct Run {
-    dir: tempfile::TempDir,
+pub(crate) struct Run {
+    pub(crate) dir: tempfile::TempDir,
     manifest: RunManifest,
-    system: DiskJournal<SystemEvent>,
-    data: DiskJournal<ChainEvent>,
+    pub(crate) system: DiskJournal<SystemEvent>,
+    pub(crate) data: DiskJournal<ChainEvent>,
     error: DiskJournal<ChainEvent>,
     factory: SystemEventFactory,
-    stage: StageId,
+    pub(crate) stage: StageId,
 }
 
 impl Run {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let pipeline = SystemId::new();
         let run_id = FlowId::new();
@@ -125,7 +125,7 @@ impl Run {
         )
     }
 
-    async fn data(&self, index: u64) {
+    pub(crate) async fn data(&self, index: u64) {
         self.data
             .append(self.event(index), Default::default())
             .await
