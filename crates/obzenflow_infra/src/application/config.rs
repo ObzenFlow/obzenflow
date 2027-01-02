@@ -1676,7 +1676,13 @@ fn resolve_studio(
         )
     })?;
     match server.cors_mode {
-        CorsModeArg::AllowAnyOrigin => {}
+        CorsModeArg::AllowAnyOrigin => {
+            return Err(ConfigError::at(
+                "server.cors.mode",
+                "allow-any-origin lets every web page read this run; use allow-list \
+                 containing the phonebook origin",
+            ));
+        }
         CorsModeArg::AllowList => {
             if !server
                 .cors_allow_origin
@@ -2435,15 +2441,21 @@ advertise_url = "http://127.0.0.1:9090"
             .replace("allow_origins = [\"http://127.0.0.1:7010\"]\n", "");
         let error = resolve_studio_file(&contents, &[]).unwrap_err();
         assert!(error.to_string().contains("server.cors.mode"));
+    }
 
-        // allow-any-origin passes.
+    #[cfg(feature = "studio-registration")]
+    #[test]
+    fn studio_cors_any_origin_refused() {
+        let _lock = env_lock();
         let contents = studio_config_toml()
             .replace("mode = \"allow-list\"", "mode = \"allow-any-origin\"")
             .replace("allow_origins = [\"http://127.0.0.1:7010\"]\n", "");
-        assert!(resolve_studio_file(&contents, &[])
-            .unwrap()
-            .studio
-            .is_some());
+        let error = resolve_studio_file(&contents, &[]).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "config error at server.cors.mode: allow-any-origin lets every web page read this \
+             run; use allow-list containing the phonebook origin"
+        );
     }
 
     #[test]

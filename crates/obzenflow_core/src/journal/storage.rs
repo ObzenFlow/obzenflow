@@ -5,6 +5,7 @@
 //! Trusted storage implementation port. Runtime consumers use [`Journal`].
 
 use super::journal_owner::JournalOwner;
+use super::journal_trait::read_forward;
 use super::{AppendOptions, Journal, JournalConfig, JournalError, JournalReader};
 use crate::event::{CausalError, JournalEvent, JournalRecord};
 use crate::{EventId, JournalId};
@@ -68,6 +69,16 @@ pub trait JournalStorage<T: JournalEvent>: Send + Sync {
         &self,
         count: usize,
     ) -> Result<Vec<JournalRecord<T::Payload>>, JournalError>;
+
+    /// `JournalStorage::storage_read_range` returns the committed records from `position`,
+    /// oldest first, for [`Journal::read_range`].
+    async fn storage_read_range(
+        &self,
+        position: u64,
+        count: usize,
+    ) -> Result<Vec<JournalRecord<T::Payload>>, JournalError> {
+        read_forward(self.storage_reader_from(position).await?, count).await
+    }
 
     async fn storage_committed_position(&self) -> Result<u64, JournalError> {
         Ok(self
@@ -179,6 +190,17 @@ impl<T: JournalEvent, S: JournalStorage<T> + ?Sized> Journal<T> for S {
     }
     async fn reader_from(&self, position: u64) -> Result<Box<dyn JournalReader<T>>, JournalError> {
         self.storage_reader_from(position).await
+    }
+    async fn read_range(
+        &self,
+        position: u64,
+        count: usize,
+    ) -> Result<Vec<JournalRecord<T::Payload>>, JournalError> {
+        self.storage_read_range(position, count)
+            .await?
+            .into_iter()
+            .map(|record| Ok(admit::<T>(record, self.storage_id())?))
+            .collect()
     }
     async fn read_last_n(
         &self,

@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::str::FromStr;
 use ulid::Ulid;
 
 /// Identifies a specific journal instance
@@ -63,3 +64,15 @@ impl AsRef<Ulid> for JournalId {
         &self.0
     }
 }
+
+impl FromStr for JournalId {
+    type Err = ulid::DecodeError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let ulid = text.strip_prefix("journal_").unwrap_or(text);
+        Ok(JournalId(Ulid::from_str(ulid)?))
+    }
+}
+
+#[cfg(test)]
+mod tests;

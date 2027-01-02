@@ -181,6 +181,16 @@ where
     /// resuming from a checkpoint.
     async fn reader_from(&self, position: u64) -> Result<Box<dyn JournalReader<T>>, JournalError>;
 
+    /// `Journal::read_range` returns the committed records from `position`, oldest first.
+    /// It returns at most `count` records, and an error if one of them is damaged.
+    async fn read_range(
+        &self,
+        position: u64,
+        count: usize,
+    ) -> Result<Vec<JournalRecord<T::Payload>>, JournalError> {
+        read_forward(self.reader_from(position).await?, count).await
+    }
+
     /// Read the last N events from the journal by scanning backwards from EOF.
     ///
     /// This is useful for efficiently getting recent events without loading the entire journal.
@@ -193,4 +203,18 @@ where
         &self,
         count: usize,
     ) -> Result<Vec<JournalRecord<T::Payload>>, JournalError>;
+}
+
+pub(super) async fn read_forward<T: JournalEvent>(
+    mut reader: Box<dyn JournalReader<T>>,
+    count: usize,
+) -> Result<Vec<JournalRecord<T::Payload>>, JournalError> {
+    let mut records = Vec::new();
+    while records.len() < count {
+        let Some(record) = reader.next().await? else {
+            break;
+        };
+        records.push(record);
+    }
+    Ok(records)
 }

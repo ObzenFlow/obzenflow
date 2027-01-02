@@ -44,13 +44,13 @@ All fixed-width integers are little endian. A frame consists of:
 
 | Position | Bytes | Meaning |
 |---|---:|---|
-| 0 | 7 | Magic `OJF` followed by `JOURNAL_SCHEMA_VERSION` (`OJF32.0`) |
+| 0 | 7 | Magic `OJF` followed by `JOURNAL_SCHEMA_VERSION` (`OJF33.0`) |
 | 7 | 8 | Body length |
 | 15 | 4 | CRC32 of magic and body length |
 | 19 | body length | Compact body |
 | after body | 4 | CRC32 of header and body |
 | after checksum | 8 | Complete frame length, including header and trailer |
-| final | 7 | Reversed header magic (`0.52FJO`) |
+| final | 7 | Reversed header magic (`0.33FJO`) |
 
 The 19-byte trailer commits the entire ordinary record or atomic group. A reader
 validates both lengths, magic values and checksums before exposing members.
@@ -59,6 +59,9 @@ offset to establish the physical tail boundary, then use terminal lengths.
 This prevents a torn payload ending with an embedded frame from inventing a
 boundary. Reopened journals rebuild the disposable index through the same
 forward scanner. No reader uses newline discovery.
+A read of a position range starts at the nearer end of the committed bytes. It
+follows frame lengths and positions to the range, and decodes only the frames of
+the range and the frames that hold their definitions.
 A live reader retries an incomplete final frame, and a strict read refuses any
 damaged one. A read that tolerates a torn tail ends at the first frame that fails
 to validate when no later frame validates, and refuses it otherwise. Another

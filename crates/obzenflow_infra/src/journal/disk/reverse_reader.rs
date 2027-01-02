@@ -79,10 +79,8 @@ impl<R: AsyncRead + AsyncSeek + Unpin> ReverseFrameReader<R> {
             let mut trailer = [0u8; frame::TRAILER_LEN];
             self.read_at(self.end - frame::TRAILER_LEN as u64, &mut trailer)
                 .await?;
-            let length = u64::from_le_bytes(trailer[4..12].try_into().unwrap());
-            if trailer[12..] == frame::COMMIT_MAGIC
-                && length >= (frame::HEADER_LEN + frame::TRAILER_LEN) as u64
-                && length <= self.end
+            if let Some(length) =
+                frame::trailer_length(&trailer).filter(|length| *length <= self.end)
             {
                 let candidate = self.end - length;
                 let mut header = [0u8; frame::HEADER_LEN];

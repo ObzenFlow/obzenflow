@@ -3,8 +3,7 @@
 // https://obzenflow.dev
 
 use obzenflow_core::journal::JOURNAL_SCHEMA_VERSION;
-#[cfg(any(test, feature = "test-support"))]
-use std::io;
+use std::io::{self, Read};
 
 // The complete schema version is part of every frame. No independent format
 // epoch can drift from the manifest, including on a minor schema bump.
@@ -31,6 +30,7 @@ pub(crate) const COMMIT_MAGIC: [u8; MAGIC.len()] = {
 };
 pub(crate) const HEADER_LEN: usize = MAGIC.len() + 12;
 pub(crate) const TRAILER_LEN: usize = COMMIT_MAGIC.len() + 12;
+const CHECKSUM_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FrameProblem {
@@ -100,6 +100,29 @@ pub(crate) fn frame_length(header: &[u8]) -> Result<usize, FrameProblem> {
         .ok()
         .and_then(|length| length.checked_add(HEADER_LEN + TRAILER_LEN))
         .ok_or_else(|| FrameProblem::Corrupt("frame length overflow".into()))
+}
+
+pub(crate) fn trailer_length(trailer: &[u8; TRAILER_LEN]) -> Option<u64> {
+    let length = u64::from_le_bytes(trailer[4..12].try_into().unwrap());
+    (trailer[12..] == COMMIT_MAGIC && length >= (HEADER_LEN + TRAILER_LEN) as u64).then_some(length)
+}
+
+pub(crate) fn checksum_matches(input: &mut impl Read, length: u64) -> io::Result<bool> {
+    let mut covered = input.by_ref().take(length - TRAILER_LEN as u64);
+    let mut hasher = crc32fast::Hasher::new();
+    let mut chunk = vec![0; CHECKSUM_CHUNK_BYTES];
+    loop {
+        match covered.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => hasher.update(&chunk[..read]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let mut trailer = [0; TRAILER_LEN];
+    input.read_exact(&mut trailer)?;
+    let checksum = u32::from_le_bytes(trailer[..4].try_into().unwrap());
+    Ok(trailer_length(&trailer) == Some(length) && hasher.finalize() == checksum)
 }
 
 pub(crate) fn validate(bytes: &[u8]) -> Result<&[u8], FrameProblem> {
